@@ -160,6 +160,48 @@ agent not started): a `*actio.CallError`. A peer's error answer comes back insid
 not return at once: the cancellation is written and the response waited for, up to `CancelWaitTimeout`, then
 the exchange ends `cancelled` or `abandoned`.
 
+### Attachments (D-25)
+
+Attachments are files an exchange carries in `forum`, next to its envelopes. **Items go in, paths come out:**
+the library writes what you hand it, and hands you absolute paths for what a peer wrote, because the forum's
+location is private to the agent.
+
+```go
+// In: three kinds of item (D-25 I1). Exactly one of Path, Data, Generate is set; a Path item's
+// name defaults to its basename.
+out, err := a.Request(ctx, "beta", "summarise", params, actio.RequestOptions{
+    Timeout:     30 * time.Second,
+    Attachments: []actio.Attachment{
+        actio.FileAttachment("/tmp/notes.md"),
+        actio.DataAttachment("table.csv", csv),
+        actio.GeneratedAttachment("chart.png", func(ctx context.Context) ([]byte, error) {
+            return renderChart(ctx) // called exactly once; only ctx bounds it
+        }),
+    },
+    // A1/A2: called with the response's attachments while they are still in forum, strictly before
+    // the outreq line and the .con.json write. The ctx is Done at the deadline (A3) or at Stop
+    // (A6); it is not the request's ctx. There is no cutoff: the library waits however long it takes.
+    OnAttachments: actio.CopyAttachmentsTo("/tmp/my-copies"), // the ready helper, or your own callback
+})
+out.Attachments       // []string: the forum-relative names the response listed, in order, never nil
+out.AttachmentsError  // "" unless the callback failed; a failure never stops the protocol (A4)
+```
+
+A handler reads the request's attachments through `CallContext`: `Attachments` are the forum-relative names
+and `AttachmentPaths` the same names as absolute paths, in the same order. The library never copies them. The
+window: those paths are guaranteed until the handler returns — **unless the request was cancelled**, after
+which the requestor may give up and delete them (spec `B2`). A handler publishes with
+`call.PublishAttachment(actio.DataAttachment("out/report.txt", b))`, which writes `forum/<rid>.res/<name>` and
+returns that forum-relative name; it fails, and writes nothing, when the name breaks the containment rule, the
+name was already published in this exchange (no silent overwrite), or the item's generator fails. Published
+names go into the response's `attachments` list, so the requestor's callback sees them.
+
+The layout is the protocol's recommended one and it is not negotiable at the wire level: `forum/<rid>.req/`
+for the request's, `forum/<rid>.res/` for the response's, `/`-separated in the envelope on every OS. Each side
+deletes only what it published, folder included. A request whose listed attachment is not a regular file inside
+`forum` is refused at `A0` with code `109 attachment_unavailable` (a **required** check) and its handler never
+runs. Commands carry no attachments: their list is always `[]`.
+
 The rest: `Agmen()` and `Refresh()` for the discovery view, `Fail()` and `Stop()`, `Diarium()` and
 `ReadDiarium()`, `HealthOf()`, `Scan()` and the eight callability rules, `CheckParams()`, `Call` and
 `SendCommand` and `Broadcast` for the CLI-shaped exchanges, `Validate` for the file contract, and the
@@ -209,6 +251,22 @@ their tests:
   until stop, so `performStop` always runs: handlers are cancelled, exchanges settle, and a code-300 answer
   still goes out. A request whose answer cannot be written stays unsettled with one `log` line naming its rid
   — `dropped` belongs to commands alone (protocol, *Final status*: "a request is never dropped").
+- **D-25, attachments: items in, paths out.** One item type goes out (`Attachment{Path, Name, Data, Generate}`
+  with `FileAttachment`, `DataAttachment`, `GeneratedAttachment`; exactly one source set, and a name is required
+  except for a path, where it defaults to the basename). Items are processed in list order, each generator called
+  exactly once, each item written atomically, and every request item **before** the request file — into
+  `forum/<rid>.req/<name>`, which is what the envelope lists; a published response item goes to
+  `forum/<rid>.res/<name>`. A refusal (a name that breaks containment or repeats inside one call, a path that
+  names no file, a generator that fails, the caller's cancellation during that phase) is a local error before the
+  envelope is written, and it removes every file the call wrote and its folder. Inbound, the handler gets the
+  names **and** their absolute paths, and the requestor gets a callback that runs strictly before the `outreq`
+  line and the confirmation, because writing the confirmation releases the response attachments to the receiver's
+  archive. There is no cutoff on that callback (the user's decision), so it also gets a deadline signal —
+  `response.ts + ConfirmTimeout − 15 s`, measured with the agent's clock, fired at once if that instant passed and
+  fired again by `Stop`; a callback error is one `log` event plus a field in the outcome, never a broken exchange.
+  `attachments.go` owns those rules, as `actio-ts` does in `src/attachments.ts`; `requestor.go` and `receiver.go`
+  hold the call sites. `109 attachment_unavailable` is a required `A0` check, and cleanup deletes the folder the
+  exchange created (`B5`/give-up for `.req/`, `A4` for `.res/`), never anything else.
 - **Four mutexes, not five.** The publication mutex, the `OnEvent` dispatch mutex, the outbound-exchange
   count mutex (`requestor.go`), the watcher's folder-table mutex (`watch.go`). No agent-lifecycle mutex: the
   lifecycle is a channel, and `onEvent` queues callbacks instead of holding a mutex across them.
@@ -228,6 +286,7 @@ record. The protocol's own behaviour is not in this list.
 | **`restart` clamps its delay at 60 s, and a stop or a start cancels the pending restart** (D-10). | The reference sleeps for whatever `delay` says and nothing cancels the sleep, so `delay: 100000` parks an agent and a stop during it is ignored. The clamp (`maxRestartDelay`) and the cancellation are ours. | `TestAgentClampedRestartDelay`, `TestAgentRestartFractionalDelayIsHonoured`, `TestAgentStopDuringRestartDelayLeavesDown` |
 | **A broken peer response is reported once per `(path, content hash)`, not `(path, mtime)`** (D-11). | A byte-identical rewrite is not new news. The key only limits repeated reports; nothing is skipped that was not already reported. | `TestRequestIgnoredRewriteReportedAgain`: one report through many looks, a second when the bytes change, still two when the same bytes are re-sent under a new mtime |
 | **Capability schemas are RE2.** No lookahead, no backreferences; Ajv's other strict checks (`strictTypes`, `strictRequired`) are not ported (D-19). | Go's `regexp` cannot express those constructs. An own schema using one is a registration error; a peer's schema that fails to compile skips the parameter checks and logs once — the same path Ajv's unknown-keyword failure takes. | `TestCompileCapability`, `TestBadSchemaFailsAtCompile`, `TestNilCapabilitySchemasSkipChecks` |
+| **Six exports D-25 added on top of the reference's surface, in Go shapes:** `Attachment`, `FileAttachment`, `DataAttachment`, `GeneratedAttachment`, `AttachmentsCallback`, `CopyAttachmentsTo`, plus the `Outcome`/`CallContext`/`RequestOptions` fields. | The reference (which has D-25 too) spells one item as a **union** — `string \| {path,name?} \| {name, data: bytes \| () => bytes}` — because a bare path must keep working in TypeScript. Go has tagged unions nowhere, so it is one struct with exactly one source set, checked at the call, and three constructors that say which. The callback is the same rule in Go's idiom: `(ctx, rid, names, paths) error` instead of `(paths, info) => Promise<void>`, with the deadline signal carried by the `ctx`. The reference also exports its containment helpers (`isSafeAttachmentName`, `resolveAttachment`); ours are internal, because nothing outside the module may resolve a forum path. | `TestRequestAttachmentRefusalLeavesNothing`, `TestRecvPublishAttachmentRules`, and the `D25` rows in `CONFORMANCE.md` |
 | **Five exports the reference does not have:** `Call`, `SendCommand`, `Broadcast`, `Validate`, `KindOf`. | Go gives `cmd/actio` no way to reach package internals, and the reference's CLI reaches its own helpers. `KindOf` is the protocol's name→kind table in one place: two copies of that inference once disagreed, and both were wrong. | the CLI tests, and `TestKindOfRoundTripsTheNamesTheLibraryWrites` |
 | **`validate` without `--as` decides by the name, as the reference does; our library export decides name-then-bytes.** | The CLI's rule is the reference's, including its last line — `if (base.endsWith(".json")) return "request"` (`actio-ts/src/cli.ts:312`) — so a valid request file named `copy.json` is `OK request` (exit 0) in both, and a valid **response** file under that name is refused by both (the reference refuses it too, because it guesses `request`). `Validate(path, "")`, which TS has no counterpart for, still settles a nameless file by its bytes. | `TestValidateResolvesNameThenBytes`, the seven-row `validate` table in `cmd/actio/main_test.go` |
 | **A zero timer in an override means "not set" in Go and "zero" in the reference.** | Go's `Config` cannot distinguish an explicit zero from an unset field; that is accepted because no key needs an explicit zero — nothing in `actio-ts` passes one either. The environment path agrees on both sides (`ACTIO_*` must be a positive number of seconds). | `TestConfigZeroOverrideMeansNotSet`, `TestConfigSetButEmptyTimerIsNotAnOverride` |
