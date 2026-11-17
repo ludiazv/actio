@@ -801,15 +801,14 @@ func TestRequestAttachmentsPublishedAndDeleted(t *testing.T) {
 	if err := os.WriteFile(src, []byte("data"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	forumFile := filepath.Join(x.root, FolderForum, "a.txt")
-
-	done := runRequest(t, x.r, "peer", "cap", nil, RequestOptions{Attachments: []string{src}})
+	done := runRequest(t, x.r, "peer", "cap", nil, RequestOptions{Attachments: []Attachment{FileAttachment(src)}})
 	rid := waitForRequest(t, x.inbox)
+	forumFile := filepath.Join(x.root, FolderForum, string(rid)+".req", "a.txt") // I3: forum/<rid>.req/<name>
 	waitForFile(t, forumFile)
 	x.answer(rid, okBody())
 	<-done
-	if _, err := os.Stat(forumFile); err == nil {
-		t.Fatal("the attachment survived the exchange")
+	if _, err := os.Stat(filepath.Join(x.root, FolderForum, string(rid)+".req")); !os.IsNotExist(err) {
+		t.Fatal("the <rid>.req/ folder survived the exchange")
 	}
 	raw, err := os.ReadFile(filepath.Join(x.inbox, string(rid)+".json"))
 	if err != nil {
@@ -823,8 +822,9 @@ func TestRequestAttachmentsPublishedAndDeleted(t *testing.T) {
 	if jerr := json.Unmarshal(file.Request, &body); jerr != nil {
 		t.Fatal(jerr)
 	}
-	if len(body.Attachments) != 1 || body.Attachments[0] != "a.txt" {
-		t.Fatalf("the envelope's attachments: %v", body.Attachments)
+	want := string(rid) + ".req/a.txt"
+	if len(body.Attachments) != 1 || body.Attachments[0] != want {
+		t.Fatalf("the envelope's attachments: %v (want %q)", body.Attachments, want)
 	}
 }
 
@@ -977,12 +977,12 @@ func TestRequestAbandonLogsAttachmentDeletionFailure(t *testing.T) {
 	done := make(chan struct{})
 	var out Outcome
 	go func() {
-		out, _ = x.r.request(ctx, "peer", "cap", nil, RequestOptions{Attachments: []string{src}})
+		out, _ = x.r.request(ctx, "peer", "cap", nil, RequestOptions{Attachments: []Attachment{FileAttachment(src)}})
 		close(done)
 	}()
 	rid := waitForRequest(t, x.inbox)
 	forum := filepath.Join(x.root, FolderForum)
-	waitForFile(t, filepath.Join(forum, "att.bin"))
+	waitForFile(t, filepath.Join(forum, string(rid)+".req", "att.bin")) // I3: forum/<rid>.req/<name>
 	// The attachment is published: make the forum read-only so B5's deletion fails with a real
 	// error (a removed forum would not do: removePath treats a missing file as success).
 	if err := os.Chmod(forum, 0o500); err != nil {
@@ -1094,4 +1094,107 @@ func TestRequestD13ArchivedBeforeConfirm(t *testing.T) {
 		t.Fatal("the diarium line does not carry con: null")
 	}
 	settleGoroutines(t, before)
+}
+
+// T6 (I4): a refusal on the request side leaves nothing behind. Four refusals — two items with the
+// same name, a path that names no file, a generator that fails after a valid item, and a call
+// cancelled while a generator waits — each one leaves the peer's inbox without an envelope and the
+// forum without anything from that call.
+func TestRequestAttachmentRefusalLeavesNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		items  []Attachment
+		ctx    context.Context
+		cancel func()
+	}{
+		{
+			name:  "two items with the same name",
+			items: []Attachment{FileAttachment("/tmp/same.txt"), FileAttachment("/tmp/other/same.txt")},
+		},
+		{
+			name:  "a path that names no file",
+			items: []Attachment{FileAttachment("/tmp/does-not-exist-xyz.txt")},
+		},
+		{
+			name: "a generator that fails after a valid item",
+			items: []Attachment{
+				GeneratedAttachment("valid.txt", func(ctx context.Context) ([]byte, error) { return []byte("ok"), nil }),
+				GeneratedAttachment("fail.txt", func(ctx context.Context) ([]byte, error) { return nil, errors.New("the generator failed") }),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := make(chan Event, 64)
+			x := newReqTest(t, "me", "peer", events)
+			// The valid item's source must exist for the first refusal's valid item.
+			if tc.name == "two items with the same name" {
+				for _, p := range []string{"/tmp/same.txt", "/tmp/other/same.txt"} {
+					if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(p, []byte("data"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			out, err := x.r.request(context.Background(), "peer", "cap", nil, RequestOptions{Attachments: tc.items})
+			if err == nil {
+				t.Fatalf("the request was not refused; outcome: %+v", out)
+			}
+			// The peer's inbox holds no envelope.
+			entries, _ := os.ReadDir(x.inbox)
+			for _, e := range entries {
+				if strings.HasSuffix(e.Name(), ".json") {
+					t.Fatalf("the refusal left an envelope in the inbox: %s", e.Name())
+				}
+			}
+			// The forum holds nothing from that call.
+			forumEntries, _ := os.ReadDir(filepath.Join(x.root, FolderForum))
+			for _, e := range forumEntries {
+				if e.IsDir() && strings.HasSuffix(e.Name(), ".req") {
+					t.Fatalf("the refusal left a <rid>.req/ folder in the forum: %s", e.Name())
+				}
+			}
+		})
+	}
+	// The call cancelled while a generator waits.
+	t.Run("a call cancelled while a generator waits", func(t *testing.T) {
+		events := make(chan Event, 64)
+		x := newReqTest(t, "me", "peer", events)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		done := make(chan struct{})
+		go func() {
+			_, _ = x.r.request(ctx, "peer", "cap", nil, RequestOptions{Attachments: []Attachment{
+				GeneratedAttachment("slow.txt", func(ctx context.Context) ([]byte, error) {
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-time.After(500 * time.Millisecond):
+						return []byte("slow"), nil
+					}
+				}),
+			}})
+			close(done)
+		}()
+		time.Sleep(50 * time.Millisecond) // let the generator start waiting
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the request never returned after the cancellation")
+		}
+		entries, _ := os.ReadDir(x.inbox)
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".json") {
+				t.Fatalf("the cancellation left an envelope in the inbox: %s", e.Name())
+			}
+		}
+		forumEntries, _ := os.ReadDir(filepath.Join(x.root, FolderForum))
+		for _, e := range forumEntries {
+			if e.IsDir() && strings.HasSuffix(e.Name(), ".req") {
+				t.Fatalf("the cancellation left a <rid>.req/ folder in the forum: %s", e.Name())
+			}
+		}
+	})
 }

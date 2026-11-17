@@ -5,10 +5,10 @@
 // Accepted work runs on its own goroutine with a cancellable context and sends its result back over a
 // channel; it recovers a panic and answers as for any other failure.
 //
-// The rules it enforces: the acceptance checks (100, 101, 102, 103 required; 105, 106, 107, 108 made
-// here; 104 not) at A0; the four envelopes of an exchange matched by rid and body key; a response
-// written once; the confirmation wait (A2); and the archive (A4) that empties the inbox and writes
-// the inreq diarium event with the envelopes as exchanged.
+// The rules it enforces: the acceptance checks (100, 101, 102, 103, 109 required; 105, 106, 107,
+// 108 made here; 104 not) at A0; the four envelopes of an exchange matched by rid and body key; a
+// response written once; the confirmation wait (A2); and the archive (A4) that empties the inbox
+// and writes the inreq diarium event with the envelopes as exchanged.
 package actio
 
 import (
@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -774,6 +775,17 @@ func (r *receiver) accept(src AgentID, body *RequestBody) (entry *capabilityEntr
 	if body.Timeout != 0 && body.TS+int64(body.Timeout) < r.st.now().Unix() {
 		return nil, CodeRequestExpired, "request_expired: the timeout passed before acceptance"
 	}
+	// H1 (a required check, code 109): every listed request attachment must pass C1 and be an
+	// existing regular file (a directory does not count). The handler is never called; the same
+	// check runs for requests found pending at startup.
+	for _, name := range body.Attachments {
+		if !attachmentNameOk(name) {
+			return nil, CodeAttachmentUnavailable, "attachment_unavailable: " + name
+		}
+		if !r.st.files.isRegularFile(filepath.Join(r.st.folders.forum, filepath.FromSlash(name))) {
+			return nil, CodeAttachmentUnavailable, "attachment_unavailable: " + name
+		}
+	}
 	return e, 0, ""
 }
 
@@ -797,13 +809,31 @@ func (r *receiver) startWork(ex *exchange, entry *capabilityEntry, body *Request
 					err = fmt.Errorf("actio: the handler for %q panicked: %v", body.Name, p)
 				}
 			}()
-			call := &CallContext{RID: ex.rid, Src: ex.header.Src, Attachments: body.Attachments, PublishAttachment: func(name string, data []byte) (string, error) {
-				if err := r.writeAttachment(name, data); err != nil {
-					return "", err
-				}
-				atts = append(atts, name)
-				return name, nil
-			}}
+			call := &CallContext{
+				RID: ex.rid, Src: ex.header.Src, Attachments: body.Attachments,
+				AttachmentPaths: attachmentPaths(body.Attachments, r.st.folders.forum), // H2: the absolute paths
+				PublishAttachment: func(a Attachment) (string, error) { // I5: the handler's publish
+					name, err := attachmentNameOf(a)
+					if err != nil {
+						return "", err
+					}
+					if !attachmentNameOk(name) {
+						return "", fmt.Errorf("actio: the attachment name %q breaks the containment rule (C1)", name)
+					}
+					rel := path.Join(string(ex.rid)+".res", name)
+					for _, published := range atts {
+						if published == rel { // no silent overwrite: the name was already published
+							return "", fmt.Errorf("actio: the attachment name %q was already published in this exchange", name)
+						}
+					}
+					written, err := writeAttachmentItem(ctx, r.st.files, r.st.folders.forum, string(ex.rid)+".res", r.st.folders.agent, a)
+					if err != nil {
+						return "", err
+					}
+					atts = append(atts, written)
+					return written, nil
+				},
+			}
 			result, err = entry.handler(ctx, body.Parameters, call)
 		}()
 		var raw json.RawMessage
@@ -976,9 +1006,13 @@ func (r *receiver) archive(ex *exchange) {
 	for _, suffix := range []string{".json", ".can.json", ".res.json", ".con.json"} {
 		_ = r.st.files.removePath(filepath.Join(r.st.folders.inbox, string(ex.rid)+suffix))
 	}
+	// C3: delete each published response attachment, then the <rid>.res/ folder. This includes
+	// attachments published by a handler whose exchange ended in a cancellation or an error
+	// response (that response lists []). A file or folder that is already gone is not an error.
 	for _, name := range ex.responseAttachments {
-		_ = r.st.files.removePath(filepath.Join(r.st.folders.forum, name))
+		_ = r.st.files.removePath(filepath.Join(r.st.folders.forum, filepath.FromSlash(name)))
 	}
+	_ = r.st.files.removePath(filepath.Join(r.st.folders.forum, string(ex.rid)+".res"))
 	delete(r.exchanges, ex.rid)
 	if ex.res != nil {
 		r.st.emit(InreqEvent{RID: ex.rid, FinalStatus: finalStatus})
@@ -1055,15 +1089,6 @@ func cancellationNameOK(ex *exchange, file *CancellationFile) bool {
 	_ = json.Unmarshal(ex.request.Request, &req)
 	_ = json.Unmarshal(file.Cancellation, &can)
 	return nameMatches(&req, &can)
-}
-
-// writeAttachment is CallContext.publishAttachment: write to forum (atomic, tmpDir = the agent
-// folder). It runs on the work goroutine and touches no loop state.
-func (r *receiver) writeAttachment(name string, data []byte) error {
-	if err := r.st.files.makeDir(r.st.folders.forum); err != nil {
-		return err
-	}
-	return r.st.files.writeBytesAtomic(filepath.Join(r.st.folders.forum, name), data, r.st.folders.agent)
 }
 
 // ignore is D-14/D-15: an ignored <path>: <reason>, once per (path, marker), + the ignored event and

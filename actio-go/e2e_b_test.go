@@ -238,10 +238,10 @@ func TestE16AttachmentsCleaned(t *testing.T) {
 	}
 	alpha := newE2EAgent(t, root, "alpha", nil)
 	if err := alpha.Capability(e2eEchoCap(), func(ctx context.Context, p json.RawMessage, c *CallContext) (any, error) {
-		if len(c.Attachments) != 1 || c.Attachments[0] != "req-attachment.txt" {
+		if len(c.Attachments) != 1 || !strings.HasSuffix(c.Attachments[0], "req-attachment.txt") {
 			return nil, &Error{Code: 1000, Message: "the request attachment is missing: " + strings.Join(c.Attachments, ",")}
 		}
-		if _, err := c.PublishAttachment("res-attachment.txt", []byte("response attachment")); err != nil {
+		if _, err := c.PublishAttachment(DataAttachment("res-attachment.txt", []byte("response attachment"))); err != nil {
 			return nil, err
 		}
 		return map[string]any{"echoed": true}, nil
@@ -255,7 +255,7 @@ func TestE16AttachmentsCleaned(t *testing.T) {
 	mustStart(t, alpha)
 	mustStart(t, beta)
 	e2eSee(t, beta, "beta", "alpha")
-	out, err := beta.Request(startCtx(t), "alpha", "echo", map[string]any{}, RequestOptions{Timeout: 5 * time.Second, Attachments: []string{reqAtt}})
+	out, err := beta.Request(startCtx(t), "alpha", "echo", map[string]any{}, RequestOptions{Timeout: 5 * time.Second, Attachments: []Attachment{FileAttachment(reqAtt)}})
 	if err != nil {
 		t.Fatalf("Request: %v", err)
 	}

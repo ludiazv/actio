@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -482,7 +483,8 @@ func TestRecvCode106NamespaceMismatch(t *testing.T) {
 	}
 }
 
-// 7.7 (I-11, D-7): code 106 is computed against the requestor's spec as DISCOVERED by the last
+// 7.7 (the namespace item, D-7): code 106 is computed against the requestor's spec as
+// DISCOVERED by the last
 // scan — the unfiltered map the agent keeps for the setPeerSpec hook — and not against the
 // callable view. Both peers below fail callability rule 6 as seen from us (no usable capability:
 // its accepts_from excludes us; no commands for us), so both are absent from Agmen() while their
@@ -1442,7 +1444,7 @@ func TestRecvRetrackKeepsEnvelopes(t *testing.T) {
 func TestRecvStaleResponseAtStartDoesNotRunWork(t *testing.T) {
 	tt := newRecvTest(t, 300*time.Millisecond) // the archive lands on the confirmation timeout
 	tt.registerCap(echoCap(), func(ctx context.Context, params json.RawMessage, call *CallContext) (any, error) {
-		if _, err := call.PublishAttachment("leak.bin", []byte("leak")); err != nil {
+		if _, err := call.PublishAttachment(DataAttachment("leak.bin", []byte("leak"))); err != nil {
 			return nil, err
 		}
 		return map[string]any{}, nil
@@ -1582,5 +1584,116 @@ func TestRecvIgnoredRequestDropsDeferred(t *testing.T) {
 	}
 	if ex.can != nil {
 		t.Errorf("the dropped deferred .can was resurrected onto the later exchange")
+	}
+}
+
+// T11 (I5): the response-side publish. Publishing ../x fails and writes nothing; the same name
+// twice fails the second time and leaves the first file unchanged; a failing generator writes
+// nothing; a local-file item publishes its bytes.
+func TestRecvPublishAttachmentRules(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(tt *recvTest, t *testing.T)
+	}{
+		{
+			name: "publishing ../x fails and writes nothing",
+			run: func(tt *recvTest, t *testing.T) {
+				tt.registerCap(echoCap(), func(ctx context.Context, params json.RawMessage, call *CallContext) (any, error) {
+					if _, err := call.PublishAttachment(DataAttachment("../x", []byte("x"))); err == nil {
+						t.Error("publishing ../x should have failed")
+					}
+					return map[string]any{}, nil
+				})
+				tt.writeRequest(t, tt.newRID(), "echo", json.RawMessage(`{}`), 0)
+				tt.start()
+				tt.waitForInreqLines(t, 1, 3*time.Second)
+				entries, _ := os.ReadDir(tt.st.folders.forum)
+				if len(entries) != 0 {
+					t.Errorf("publishing ../x wrote to the forum: %v", entries)
+				}
+			},
+		},
+		{
+			name: "the same name twice fails the second time and leaves the first file unchanged",
+			run: func(tt *recvTest, t *testing.T) {
+				tt.registerCap(echoCap(), func(ctx context.Context, params json.RawMessage, call *CallContext) (any, error) {
+					published, err := call.PublishAttachment(DataAttachment("a.txt", []byte("first")))
+					if err != nil {
+						t.Errorf("first publish: %v", err)
+						return map[string]any{}, nil
+					}
+					data, err := os.ReadFile(filepath.Join(tt.st.folders.forum, filepath.FromSlash(published)))
+					if err != nil {
+						t.Errorf("reading the first file: %v", err)
+					} else if string(data) != "first" {
+						t.Errorf("the first file has the wrong bytes: %q", string(data))
+					}
+					if _, err := call.PublishAttachment(DataAttachment("a.txt", []byte("second"))); err == nil {
+						t.Error("second publish should have failed")
+					}
+					data, err = os.ReadFile(filepath.Join(tt.st.folders.forum, filepath.FromSlash(published)))
+					if err != nil {
+						t.Errorf("reading the first file after the second publish: %v", err)
+					} else if string(data) != "first" {
+						t.Errorf("the first file was changed by the second publish: %q", string(data))
+					}
+					return map[string]any{}, nil
+				})
+				tt.writeRequest(t, tt.newRID(), "echo", json.RawMessage(`{}`), 0)
+				tt.start()
+				tt.waitForInreqLines(t, 1, 3*time.Second)
+			},
+		},
+		{
+			name: "a failing generator writes nothing",
+			run: func(tt *recvTest, t *testing.T) {
+				tt.registerCap(echoCap(), func(ctx context.Context, params json.RawMessage, call *CallContext) (any, error) {
+					if _, err := call.PublishAttachment(GeneratedAttachment("gen.txt", func(ctx context.Context) ([]byte, error) {
+						return nil, errors.New("gen failed")
+					})); err == nil {
+						t.Error("the failing generator should have failed")
+					}
+					return map[string]any{}, nil
+				})
+				tt.writeRequest(t, tt.newRID(), "echo", json.RawMessage(`{}`), 0)
+				tt.start()
+				tt.waitForInreqLines(t, 1, 3*time.Second)
+				entries, _ := os.ReadDir(tt.st.folders.forum)
+				if len(entries) != 0 {
+					t.Errorf("the failing generator wrote to the forum: %v", entries)
+				}
+			},
+		},
+		{
+			name: "a local-file item publishes its bytes",
+			run: func(tt *recvTest, t *testing.T) {
+				src := filepath.Join(t.TempDir(), "local.txt")
+				if err := os.WriteFile(src, []byte("local data"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				tt.registerCap(echoCap(), func(ctx context.Context, params json.RawMessage, call *CallContext) (any, error) {
+					published, err := call.PublishAttachment(FileAttachment(src))
+					if err != nil {
+						t.Errorf("publishing the local file: %v", err)
+						return map[string]any{}, nil
+					}
+					data, err := os.ReadFile(filepath.Join(tt.st.folders.forum, filepath.FromSlash(published)))
+					if err != nil {
+						t.Errorf("reading the published file: %v", err)
+					} else if string(data) != "local data" {
+						t.Errorf("the published file has the wrong bytes: %q", string(data))
+					}
+					return map[string]any{}, nil
+				})
+				tt.writeRequest(t, tt.newRID(), "echo", json.RawMessage(`{}`), 0)
+				tt.start()
+				tt.waitForInreqLines(t, 1, 3*time.Second)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tt := newRecvTest(t, 300*time.Millisecond)
+			tc.run(tt, t)
+		})
 	}
 }

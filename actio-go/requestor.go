@@ -30,13 +30,16 @@ type requestor struct {
 	stopCh   chan struct{}
 
 	// The mutex of the outbound-exchange count (D-8): the third of the four the concurrency
-	// contract allows. It also guards the two dedup sets and the stopped flag; nothing else in
-	// this file takes a lock.
+	// contract allows. It also guards the two dedup sets, the stopped flag, and the live deadline
+	// signals (A6); nothing else in this file takes a lock.
 	mu      sync.Mutex
 	out     int
 	stopped bool
 	ignored map[string]struct{} // D-11: the paths already reported
 	skipped map[string]struct{} // D-19: the peer schemas whose compile failure is already logged
+	// A6: the live deadline signals of the callbacks in flight, under mu. Firing one is a
+	// non-blocking send on a capacity-1 channel; stop() fires every one of them.
+	deadlineSignals map[chan struct{}]struct{}
 
 	// Test-only seams: the production values are the frozen discovery functions.
 	scanFn     func(root string) (ScanResult, error)
@@ -49,7 +52,8 @@ func newRequestor(st *agentState) *requestor {
 	return &requestor{
 		st: st, stopCh: make(chan struct{}),
 		ignored: map[string]struct{}{}, skipped: map[string]struct{}{},
-		scanFn: Scan, callableFn: callable,
+		deadlineSignals: map[chan struct{}]struct{}{},
+		scanFn:          Scan, callableFn: callable,
 	}
 }
 
@@ -88,7 +92,7 @@ func (r *requestor) request(ctx context.Context, dst AgentID, name string, param
 	}
 	defer r.st.watch.unsubscribe(sub)
 
-	ex, err := r.beginOutbound(dst, name, params, TypeRequest, opts.Timeout, opts.Attachments)
+	ex, err := r.beginOutbound(ctx, dst, name, params, TypeRequest, opts.Timeout, opts.Attachments)
 	if err != nil {
 		return Outcome{}, err
 	}
@@ -122,16 +126,16 @@ func (r *requestor) request(ctx context.Context, dst AgentID, name string, param
 	// on that event, and B4 has the same shape.
 	for {
 		if resRaw, body, ok := r.capture(ex); ok {
-			return r.finishAnswered(ex, capObj, resRaw, body)
+			return r.finishAnswered(ex, capObj, resRaw, body, opts)
 		}
 		select {
 		case <-sub.changed():
 		case err := <-sub.lost():
 			return r.finishLost(inbox, err, ex), nil
 		case <-timedOut:
-			return r.cancelAndWait(sub, ex, capObj)
+			return r.cancelAndWait(sub, ex, capObj, opts)
 		case <-ctx.Done():
-			return r.cancelAndWait(sub, ex, capObj)
+			return r.cancelAndWait(sub, ex, capObj, opts)
 		case <-r.stopCh:
 			return r.abandon(ex), nil
 		}
@@ -155,8 +159,9 @@ func (r *requestor) command(ctx context.Context, dst AgentID, name string, param
 	if view != nil && !view.Commands {
 		return "", &CallError{Dst: dst, Name: name, Reason: "peer does not accept our commands"}
 	}
-	// B1 for a command: the envelope, then the diarium right after, then the live signal.
-	ex, err := r.beginOutbound(dst, name, params, TypeCommand, 0, nil)
+	// B1 for a command: the envelope, then the diarium right after, then the live signal. Commands
+	// carry no attachments (I6): the list is empty.
+	ex, err := r.beginOutbound(ctx, dst, name, params, TypeCommand, 0, nil)
 	if err != nil {
 		return "", err
 	}
@@ -168,14 +173,22 @@ func (r *requestor) command(ctx context.Context, dst AgentID, name string, param
 }
 
 // stop releases the watchers and timers of the exchanges still going: every in-flight exchange
-// selects on stopCh and ends, and nothing is armed after it (D-9).
+// selects on stopCh and ends, and nothing is armed after it (D-9). A6: it also fires the deadline
+// signal of every callback in flight (a non-blocking send under mu); the callback runs inside the
+// inflight WaitGroup, so the agent's stop already waits for it within the stop bound.
 func (r *requestor) stop() {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if !r.stopped {
 		r.stopped = true
 		close(r.stopCh)
 	}
+	for sig := range r.deadlineSignals {
+		select {
+		case sig <- struct{}{}:
+		default:
+		}
+	}
+	r.mu.Unlock()
 }
 
 // outboundCount is the number of outbound exchanges waiting for a response (for busy, D-8).
@@ -221,18 +234,16 @@ func (r *requestor) callablePeer(dst AgentID, name string) (*Capability, error) 
 }
 
 // beginOutbound is B1: copy the attachments into forum, build the envelope, self-validate it (G-5)
-// and write <rid>.json in the destination inbox.
-func (r *requestor) beginOutbound(dst AgentID, name string, params any, typ string, timeout time.Duration, attachments []string) (*outbound, error) {
+// and write <rid>.json in the destination inbox. The attachments are the outbound items (I1); a
+// refusal (I4) removes every file the call wrote and its <rid>.req/ folder, so nothing is left
+// behind.
+func (r *requestor) beginOutbound(ctx context.Context, dst AgentID, name string, params any, typ string, timeout time.Duration, attachments []Attachment) (*outbound, error) {
 	st := r.st
 	now := st.now()
 	rid := newULID(now)
-	published := []string{}
-	for _, p := range attachments {
-		base := filepath.Base(p)
-		if err := st.files.copyFile(p, filepath.Join(st.folders.forum, base), st.folders.agent); err != nil {
-			return nil, err
-		}
-		published = append(published, base)
+	published, err := writeRequestAttachments(st, ctx, rid, attachments) // I4: the items, before the envelope
+	if err != nil {
+		return nil, err
 	}
 	paramsRaw, err := marshalJSON(params) // nil encodes to null, which the schema allows
 	if err != nil {
@@ -290,12 +301,12 @@ func (r *requestor) capture(ex *outbound) (resRaw []byte, body *ResponseBody, ok
 
 // finishAnswered is B3 with the D-13 guard, then B5, then the result-schema check. The final status
 // is cancelled when B4 ran, confirmed otherwise.
-func (r *requestor) finishAnswered(ex *outbound, capObj *Capability, resRaw []byte, body *ResponseBody) (Outcome, error) {
+func (r *requestor) finishAnswered(ex *outbound, capObj *Capability, resRaw []byte, body *ResponseBody, opts RequestOptions) (Outcome, error) {
 	final := FinalConfirmed
 	if ex.canRaw != nil {
 		final = FinalCancelled
 	}
-	out, err := r.confirm(ex, resRaw, body, final)
+	out, err := r.confirm(ex, resRaw, body, final, opts)
 	if err != nil {
 		return out, err
 	}
@@ -315,11 +326,29 @@ func (r *requestor) finishAnswered(ex *outbound, capObj *Capability, resRaw []by
 	return out, nil
 }
 
-// confirm is B3 (+D-13) and B5: the diarium first (with the confirmation about to be written), then
-// the live signal, then the confirmation file, then the attachment cleanup.
-func (r *requestor) confirm(ex *outbound, resRaw []byte, body *ResponseBody, final string) (Outcome, error) {
+// confirm is B3 (+D-13) and B5: the attachments callback (A2, strictly before the outreq line and
+// the .con.json write), then the diarium, then the live signal, then the confirmation file, then the
+// attachment cleanup (C2). A callback error never stops the protocol (A4): one log event, the
+// message in the outcome, confirm as usual.
+func (r *requestor) confirm(ex *outbound, resRaw []byte, body *ResponseBody, final string, opts RequestOptions) (Outcome, error) {
 	st := r.st
 	out := Outcome{FinalStatus: final, Response: body}
+	// A7: the outcome's attachments are the response's attachments, never nil, in order. Names that
+	// break C1 are left out of both the outcome and the callback, and each one is logged once.
+	cbNames, cbPaths := attachmentsOutcome(st, ex.rid, body)
+	out.Attachments = cbNames
+	// A2: the callback runs strictly before the outreq line and the .con.json write. It is not called
+	// when there is no callback, an empty list, or the request was cancelled. There is no cutoff:
+	// the library waits for the callback however long it takes (bounded only by the caller's ctx and
+	// by stop()).
+	if opts.OnAttachments != nil && len(cbNames) > 0 && final != FinalCancelled {
+		ctx, cancel := r.callbackCtx(ex, body) // A3: the deadline signal; A6: stop fires it
+		if err := opts.OnAttachments(ctx, ex.rid, cbNames, cbPaths); err != nil {
+			out.AttachmentsError = err.Error()
+			st.emit(LogEvent{Message: fmt.Sprintf("the attachments callback for %s failed: %v", ex.rid, err)})
+		}
+		cancel()
+	}
 	env := ExchangeEnvelopes{Req: ex.reqRaw, Can: ex.canRaw, Res: resRaw}
 	if st.files.exists(filepath.Join(r.inboxOf(ex.dst), string(ex.rid)+".json")) { // the D-13 guard: confirm before the archive, not after
 		conRaw, err := r.buildConfirmation(ex.header)
@@ -341,6 +370,35 @@ func (r *requestor) confirm(ex *outbound, resRaw []byte, body *ResponseBody, fin
 		werr = derr
 	}
 	return out, werr
+}
+
+// callbackCtx is A3 and A6: the callback's context. It is Done at the deadline (response.ts +
+// ConfirmTimeout - attachmentsDeadlineMargin, read through the agent's clock) or at stop (A6). If
+// the deadline instant has passed, the signal fires at once. The deadline signal is a capacity-1
+// channel registered under mu (the outbound-count mutex); firing it is a non-blocking send. The
+// callback runs on the exchange's own goroutine (A5), with mu not held; the exchange is tracked in
+// inflight, so stop() already waits for it within the stop bound (Config.StopGrace).
+func (r *requestor) callbackCtx(ex *outbound, body *ResponseBody) (context.Context, context.CancelFunc) {
+	st := r.st
+	sig, stopTimer := deadlineSignal(st.now(), st.config.ConfirmTimeout, body.TS)
+	r.mu.Lock()
+	r.deadlineSignals[sig] = struct{}{}
+	r.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		select {
+		case <-sig:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, func() {
+		stopTimer()
+		r.mu.Lock()
+		delete(r.deadlineSignals, sig)
+		r.mu.Unlock()
+		cancel()
+	}
 }
 
 // abandon ends the exchange without a response (D-6/D-22): the outreq line, the live signal, the
@@ -368,8 +426,10 @@ func (r *requestor) finishLost(inbox string, err error, ex *outbound) Outcome {
 }
 
 // cancelAndWait is B4: write the cancellation, then keep waiting for the response up to
-// CancelWaitTimeout before abandoning (D-6). The cancellation is not a return.
-func (r *requestor) cancelAndWait(sub *folderWatch, ex *outbound, capObj *Capability) (Outcome, error) {
+// CancelWaitTimeout before abandoning (D-6). The cancellation is not a return, and it deletes
+// nothing (B4); the request attachments are deleted at B5 (after the response) or at the give-up
+// (B2), never here.
+func (r *requestor) cancelAndWait(sub *folderWatch, ex *outbound, capObj *Capability, opts RequestOptions) (Outcome, error) {
 	st := r.st
 	canRaw, err := r.buildCancellation(ex.header, ex.name)
 	if err != nil {
@@ -383,7 +443,7 @@ func (r *requestor) cancelAndWait(sub *folderWatch, ex *outbound, capObj *Capabi
 	defer timer.Stop()
 	for {
 		if resRaw, body, ok := r.capture(ex); ok {
-			return r.finishAnswered(ex, capObj, resRaw, body)
+			return r.finishAnswered(ex, capObj, resRaw, body, opts)
 		}
 		select {
 		case <-sub.changed():
@@ -480,14 +540,17 @@ func (r *requestor) fireAfter(d time.Duration) (<-chan struct{}, *time.Timer) {
 	return fired, timer
 }
 
+// deleteAttachments is C2: B5 and the give-up path (B2, "abandoned") delete the request items and
+// then the <rid>.req/ folder. A file or folder that is already gone is not an error. A cancellation
+// (B4) deletes nothing: it is not called from B4.
 func (r *requestor) deleteAttachments(ex *outbound) error {
 	for _, name := range ex.attachments {
-		if err := r.st.files.removePath(filepath.Join(r.st.folders.forum, name)); err != nil {
+		if err := r.st.files.removePath(filepath.Join(r.st.folders.forum, filepath.FromSlash(name))); err != nil {
 			return err
 		}
 	}
 	ex.attachments = nil
-	return nil
+	return r.st.files.removePath(filepath.Join(r.st.folders.forum, string(ex.rid)+".req"))
 }
 
 func (r *requestor) inboxOf(dst AgentID) string {

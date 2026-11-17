@@ -71,19 +71,20 @@ const (
 	BroadcastID   = "broadcast" // the id in nuntium/nuntium.json: only a tool writes that file
 )
 
-// Acceptance error codes (*Acceptance errors*). Required checks: 100, 101, 102, 103. 105, 106, 107
-// and 108 are optional and this implementation makes them (104 is not made). Capability errors are
-// the agent's own, 1000 and up.
+// Acceptance error codes (*Acceptance errors*). Required checks: 100, 101, 102, 103 and 109. 105,
+// 106, 107 and 108 are optional and this implementation makes them (104 is not made). Capability
+// errors are the agent's own, 1000 and up.
 const (
-	CodeAgentDisabled       = 100
-	CodeUnknownCapability   = 101
-	CodeCapabilityDisabled  = 102
-	CodeRequestorNotAllowed = 103 // the protocol names it requestor_not_allowed
-	CodeInvalidParameters   = 105
-	CodeNamespaceMismatch   = 106
-	CodeCapacityExceeded    = 107
-	CodeRequestExpired      = 108
-	CodeAgentStopping       = 300 // work error (*Acceptance errors*, work error codes)
+	CodeAgentDisabled         = 100
+	CodeUnknownCapability     = 101
+	CodeCapabilityDisabled    = 102
+	CodeRequestorNotAllowed   = 103 // the protocol names it requestor_not_allowed
+	CodeInvalidParameters     = 105
+	CodeNamespaceMismatch     = 106
+	CodeCapacityExceeded      = 107
+	CodeRequestExpired        = 108
+	CodeAttachmentUnavailable = 109 // a listed request attachment is not a file inside forum (a required check)
+	CodeAgentStopping         = 300 // work error (*Acceptance errors*, work error codes)
 )
 
 // Header is the envelope header: the top-level fields of an envelope file, not a nested "header"
