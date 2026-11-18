@@ -3,9 +3,9 @@ items (I1-I4), the forum removal (C2, C3), and the copy helper (A8).
 
 Both sides of an exchange use these — the requestor writes and deletes the request items, the
 receiver publishes and deletes the response items — so the rule lives here, once, and the lane
-modules keep only their call sites. The file I/O goes through the file layer; the one exception is
-`os.rmdir`, which C2 and C3 require: it removes only an empty folder, which is exactly what makes a
-recursive delete of a foreign tree impossible.
+modules keep only their call sites. The file I/O goes through the file layer, including the
+empty-folder removal (`remove_empty_dir`), which C2 and C3 lean on: it removes only an empty folder,
+which is exactly what makes a recursive delete of a foreign tree impossible.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from typing import Any
 
-from ._files import copy_file, io_hop, list_dir, make_dirs, remove, write_bytes_atomic
+from ._files import copy_file, list_dir, make_dirs, remove, remove_empty_dir, write_bytes_atomic
 from ._sync import _NopProvider
 from ._types import SyncProvider
 
@@ -81,13 +81,6 @@ async def _is_dir(folder: str) -> bool:
         return True
     except OSError:
         return False  # missing, or a file stands where the folder should be
-
-
-async def _rmdir_empty(folder: str) -> None:
-    try:
-        await io_hop(os.rmdir, folder)
-    except OSError:
-        pass  # gone, or not empty: a folder that holds a file this call did not list survives
 
 
 async def _generated_data(data: Any, name: str) -> bytes:
@@ -165,7 +158,7 @@ async def write_items(
         for rel in written:
             await remove(forum_path(forum, rel))
         for folder in sorted(created, key=len, reverse=True):
-            await _rmdir_empty(folder)
+            await remove_empty_dir(folder)
         raise
     return written
 
@@ -173,8 +166,8 @@ async def write_items(
 async def remove_names(forum: str, names: Sequence[str]) -> None:
     """C2, C3: remove the listed files, then the folders that held them, deepest first.
 
-    A missing file or folder is not an error. A folder is removed with `os.rmdir`, which only takes
-    an empty folder, so a folder that still holds a file this call did not list — another
+    A missing file or folder is not an error. A folder is removed with `remove_empty_dir`, which
+    only takes an empty folder, so a folder that still holds a file this call did not list — another
     exchange's, a sibling's — survives, and a recursive delete of a foreign tree is impossible here.
     """
     for name in names:
@@ -185,7 +178,7 @@ async def remove_names(forum: str, names: Sequence[str]) -> None:
         for i in range(1, len(parts)):
             folders.add(os.path.join(forum, *parts[:i]))
     for folder in sorted(folders, key=len, reverse=True):
-        await _rmdir_empty(folder)
+        await remove_empty_dir(folder)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)

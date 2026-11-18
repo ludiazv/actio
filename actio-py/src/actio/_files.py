@@ -360,3 +360,22 @@ async def remove(path: str) -> None:
             os.remove(path)
 
     await io_hop(_remove)
+
+
+async def remove_empty_dir(path: str) -> bool:
+    """Remove a folder only if it is empty (D-25's cleanup); never descend into one.
+
+    `True` when it removed the folder, `False` when the path is missing or the folder is not empty
+    — a symlink to a folder is not a directory to `os.rmdir`, so it is left standing and its target
+    untouched. One call, no probe: `os.rmdir` is already the empty test, and a probe and the removal
+    could see different folders.
+    """
+
+    def _remove() -> bool:
+        try:
+            os.rmdir(path)
+            return True
+        except OSError:
+            return False
+
+    return await io_hop(_remove)

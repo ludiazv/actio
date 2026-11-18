@@ -29,6 +29,7 @@ from actio._files import (
     read_text_with_mtime,
     read_tree,
     remove,
+    remove_empty_dir,
     scan_tree,
     unreadable_reason,
     write_bytes_atomic,
@@ -311,3 +312,42 @@ class ReadTreeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows["broken"]["status.json"][0], "unparsable")
         self.assertEqual(rows["broken"]["status.json"][1], "not valid JSON")  # the flat reason: a
         # peer's publication is named, not quoted (the parser's detail belongs to the inbox)
+
+
+class RemoveEmptyDirTest(unittest.IsolatedAsyncioTestCase):
+    """`remove_empty_dir`: the empty-only removal D-25's cleanup takes — never a descent."""
+
+    async def test_an_empty_folder_is_removed_and_true(self) -> None:
+        with actio_tree() as root:
+            folder = root / "empty"
+            folder.mkdir()
+            self.assertTrue(await remove_empty_dir(str(folder)))
+            self.assertFalse(folder.exists())
+
+    async def test_a_folder_holding_a_file_is_kept_and_false(self) -> None:
+        with actio_tree() as root:
+            folder = root / "full"
+            folder.mkdir()
+            file = folder / "kept.txt"
+            file.write_text("kept", encoding="utf-8")
+            self.assertFalse(await remove_empty_dir(str(folder)))
+            self.assertEqual(file.read_text(encoding="utf-8"), "kept")
+
+    async def test_a_missing_path_is_false(self) -> None:
+        with actio_tree() as root:
+            self.assertFalse(await remove_empty_dir(str(root / "ghost")))
+
+    async def test_a_symlink_to_a_folder_is_not_followed(self) -> None:
+        # Observed on this system: `os.rmdir` on the link raises `NotADirectoryError` — the link is
+        # left standing and the target untouched, so the answer is `False` and nothing moves.
+        with actio_tree() as root:
+            target = root / "real"
+            target.mkdir()
+            (target / "f.txt").write_text("f", encoding="utf-8")
+            link = root / "link"
+            link.symlink_to(target)
+            self.assertFalse(await remove_empty_dir(str(link)))
+            self.assertTrue(link.exists())  # the link itself survives
+            self.assertEqual(
+                (target / "f.txt").read_text(encoding="utf-8"), "f"
+            )  # and so does the target
