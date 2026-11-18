@@ -806,11 +806,13 @@ func (r *receiver) startWork(ex *exchange, entry *capabilityEntry, body *Request
 		var err error
 		var atts []string
 		// I5: a handler may publish from its own goroutines. This per-exchange mutex guards `atts`
-		// (the published names) only. It is created in the handler goroutine's closure, is not
+		// (the published names) only — plan §5 names it as the fifth place a mutex is allowed, and the
+		// rule is that it stays a leaf. It is created in the handler goroutine's closure, is not
 		// reachable from the receiver loop, never takes another lock, and is never held across
-		// writeAttachmentItem: it is held only for the check-and-reserve, the release on a failed
-		// write, and the snapshot for the completion. Reserving the name before the write is what
-		// makes a concurrent publish of the same name refuse, not the mutex alone.
+		// writeAttachmentItem or across anything that runs user code or does file I/O: it is held only
+		// for the check-and-reserve, the release on a failed write, and the snapshot for the
+		// completion. Reserving the name before the write is what makes a concurrent publish of the
+		// same name refuse, not the mutex alone.
 		var attsMu sync.Mutex
 		func() {
 			defer func() {

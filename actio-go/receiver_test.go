@@ -1876,6 +1876,7 @@ func TestRecvPublishAttachmentConcurrent(t *testing.T) {
 		tt := newRecvTest(t, 5*time.Second)
 		var successMu sync.Mutex
 		successes := 0
+		winner := -1 // the generator index of the publish that succeeded, recorded with the count
 		tt.registerCap(echoCap(), func(ctx context.Context, params json.RawMessage, call *CallContext) (any, error) {
 			var wg sync.WaitGroup
 			for i := 0; i < 2; i++ {
@@ -1892,6 +1893,7 @@ func TestRecvPublishAttachmentConcurrent(t *testing.T) {
 					}
 					successMu.Lock()
 					successes++
+					winner = i
 					successMu.Unlock()
 				}(i)
 			}
@@ -1910,14 +1912,16 @@ func TestRecvPublishAttachmentConcurrent(t *testing.T) {
 		if successes != 1 {
 			t.Fatalf("exactly one publish of the shared name should succeed, got %d (a silent overwrite)", successes)
 		}
-		// The file keeps the winner's bytes: one of the two generators' payloads, not a mix.
+		// The file keeps the bytes of the writer whose publish succeeded — not merely one of the two
+		// payloads. A refusal that still wrote its bytes would pass "writer-0 or writer-1"; it cannot
+		// pass this.
 		filePath := filepath.Join(tt.st.folders.forum, string(rid)+".res", "shared.bin")
 		raw, err := os.ReadFile(filePath)
 		if err != nil {
 			t.Fatalf("the shared attachment file is missing: %v", err)
 		}
-		if string(raw) != "writer-0" && string(raw) != "writer-1" {
-			t.Fatalf("the file does not keep the winner's bytes: %q", string(raw))
+		if want := fmt.Sprintf("writer-%d", winner); string(raw) != want {
+			t.Fatalf("the file holds %q, want %q: the surviving bytes must be the succeeding writer's", string(raw), want)
 		}
 	})
 }
