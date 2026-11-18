@@ -27,7 +27,7 @@ import referencing
 from jsonschema import Draft202012Validator
 
 from actio import ActioAgent, Capability, CapabilityHandler, CommandHandler, LogEvent
-from actio._attachments import Attachment
+from actio._attachments import Attachment, AttachmentsInfo
 from actio._config import ActioConfig
 from actio._protocol import DiariumEntry
 from actio._receiver import HANDLER_CANCEL_WAIT
@@ -2144,6 +2144,72 @@ class TwoAgentTest(AgentTest):
                 timeout=WATCH_SETTLE,
             )
             self.assertFalse(forum_file.exists())
+
+    async def test_the_request_facade_carries_the_d25_items_and_the_callback(self) -> None:
+        """*Public API*: `agent.request` takes D-25 items and an `on_attachments` callback, and passes
+        both through to the lane. The item is an `Attachment`, not a bare path: against the pre-D-25
+        signature (`Sequence[str]`) this call site does not type-check. The callback gets the captured
+        response's attachment path, in order, before the confirmation - so a facade that drops the
+        callback fails this row on the first assertion after the call, and one that drops the item type
+        fails it at the type-check.
+
+        Waits for: the request file in `beta`'s inbox — the handler parks after publishing, so the file
+        stays there until the row has read it — then the call's confirmation.
+        """
+        got: list[list[str]] = []
+        released = asyncio.Event()
+
+        async def cb(paths: list[str], info: AttachmentsInfo) -> None:
+            got.append(list(paths))
+
+        async def publishing(params: Any, ctx: Any) -> dict[str, Any]:
+            await ctx.publish_attachment(Attachment(name="out.txt", data=b"the answer's own file"))
+            await (
+                released.wait()
+            )  # park: the request file stays in the inbox until the row reads it
+            return {"text": "done"}
+
+        async with self.tree() as root:
+            alpha, _ = await self.boot(root, confirm_timeout=0.2)
+            beta, _ = self.build_peer(root, caps={"notes": publishing}, confirm_timeout=0.2)
+            await beta.start()
+            await self._see(alpha, "notes")
+            call = asyncio.create_task(
+                alpha.request(
+                    PEER,
+                    "notes",
+                    {},
+                    attachments=[Attachment(name="in.txt", data=b"the request's own file")],
+                    on_attachments=cb,
+                    timeout=0,
+                )
+            )
+
+            def request_rid() -> str | None:
+                for path in inbox_dir(root, PEER).iterdir():
+                    if path.name.endswith(".json") and path.name.count(".") == 1:
+                        return path.name[: -len(".json")]
+                return None
+
+            await wait_for(
+                "the request file in the peer's inbox",
+                lambda: request_rid() is not None,
+                timeout=WATCH_SETTLE,
+            )
+            rid = cast(str, request_rid())
+            req = json.loads((inbox_dir(root, PEER) / f"{rid}.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                req["request"]["attachments"], [f"{rid}.req/in.txt"]
+            )  # the item, on the wire
+            released.set()
+            outcome = await asyncio.wait_for(call, self.CALL_BOUND)
+            self.assertEqual(outcome.final_status, "confirmed")
+            self.assertEqual(
+                got, [[str(root / "forum" / f"{rid}.res" / "out.txt")]]
+            )  # in order, before the confirmation
+            self.assertEqual(
+                outcome.attachments, [f"{rid}.res/out.txt"]
+            )  # A7: what the response listed
 
     # --- semantics 6: the protocol's I/O has a thread pool of its own --------------------------------
 

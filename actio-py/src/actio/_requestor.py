@@ -28,7 +28,7 @@ from ._attachments import (
     write_items,
 )
 from ._diarium import log_event, outreq_event
-from ._files import loads, read_text_with_mtime, write_json_atomic
+from ._files import inside, loads, read_text_with_mtime, write_json_atomic
 from ._protocol import (
     AgentId,
     CancellationFile,
@@ -508,12 +508,22 @@ class Requestor:
 
     async def _on_attachments(self, ex: _Outbound) -> None:
         """A1-A5: the `on_attachments` callback, on the names the captured response lists."""
+        forum = self._ctx.folders.forum
+        kept: list[str] = []
         for name in ex.outcome_attachments:
             if contained_name(name) is None:  # A1: a name that breaks C1 is left out, logged once
                 message = f"attachment of {ex.rid} leaves the forum (C1): {name!r}"
                 self._ctx.emit(LogEvent(message=message))
                 await self._ctx.append_diarium(log_event(self._ctx.id, self._ctx.now(), message))
-        kept = [n for n in ex.outcome_attachments if contained_name(n) is not None]
+                continue
+            if not await inside(
+                forum, forum_path(forum, name)
+            ):  # A1: it resolves outside the forum
+                message = f"attachment of {ex.rid} resolves out of the forum (A1): {name!r}"
+                self._ctx.emit(LogEvent(message=message))
+                await self._ctx.append_diarium(log_event(self._ctx.id, self._ctx.now(), message))
+                continue
+            kept.append(name)
         if not kept:
             return
         body = ex.response_body

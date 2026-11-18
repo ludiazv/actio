@@ -233,6 +233,20 @@ async def regular_file_inside(root: str, path: str) -> bool:
     return await io_hop(_check)
 
 
+async def inside(root: str, path: str) -> bool:
+    """Whether `path`, once resolved (every symlink followed), is inside `root`, in one hop.
+
+    Containment alone, for a check that is not also about being a regular file: a folder or a special
+    file inside `root` passes, and a missing path is judged by where it resolves. The containment is on
+    the resolved path, not the name: a link inside `root` that points outside it fails, as does a link
+    in `root`'s own tree that leads out."""
+
+    def _check() -> bool:
+        return Path(path).resolve().is_relative_to(Path(root).resolve())
+
+    return await io_hop(_check)
+
+
 async def read_text_with_mtime(path: str) -> tuple[int, str] | None:
     """`(mtime_ns, text)` of one file in a single thread hop.
 

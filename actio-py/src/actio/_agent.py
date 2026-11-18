@@ -21,6 +21,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast, overload
 
+from ._attachments import AttachmentItem, AttachmentsCallback
 from ._config import ActioConfig, load_config
 from ._diarium import append, log_event, read_diarium, status_event
 from ._discovery import agent_view as _peer_view
@@ -669,13 +670,15 @@ class ActioAgent:
         params: Any = None,
         *,
         timeout: float = 0,
-        attachments: Sequence[str] = (),
+        attachments: Sequence[AttachmentItem] = (),
+        on_attachments: AttachmentsCallback | None = None,
         cancel: asyncio.Event | None = None,
     ) -> RequestOutcome:
         """Lane B. Raises `ActioCallError` when the callability rules refuse it locally, before writing.
 
         `timeout == 0` means wait until the answer or the cancel; the caller's own task being cancelled
-        still ends the exchange correctly in the background.
+        still ends the exchange correctly in the background. `attachments` takes D-25 items, and
+        `on_attachments` gets the captured response's attachment paths, on the lane's rules.
         """
         view = self._view.get(dst)
         if view is None:
@@ -686,7 +689,13 @@ class ActioAgent:
         if run is None or run.requestor is None:
             raise ActioCallError(dst, name, "the agent is not started")
         outcome = await run.requestor.request(
-            dst, name, params, timeout=timeout, attachments=attachments, cancel=cancel
+            dst,
+            name,
+            params,
+            timeout=timeout,
+            attachments=attachments,
+            on_attachments=on_attachments,
+            cancel=cancel,
         )
         self._check_result(dst, name, view, outcome.response)
         return outcome

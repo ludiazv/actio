@@ -959,6 +959,45 @@ class AttachmentsCallbackTest(RequestorTestCase):
         )  # the callback ran; under `-W error` an unawaited coroutine errors
         self.assertIsNone(outcome.attachments_error)
 
+    async def test_a_response_name_that_resolves_out_of_the_forum_is_left_out(self) -> None:
+        # A1: a name whose path resolves outside the forum is left out of the callback and logged once;
+        # the other names still reach it, and the exchange confirms
+        seen: list[list[str]] = []
+
+        async def cb(paths: list[str], info: AttachmentsInfo) -> None:
+            seen.append(list(paths))
+
+        outside = self.root / "outside.txt"
+        outside.write_text("top secret", encoding="utf-8")
+        t = asyncio.create_task(
+            self.requestor.request("summarizer", "summarize", on_attachments=cb)
+        )
+        rid = await self._one_request_rid()
+        req = read_envelope(self.peer_inbox, rid)
+        res_dir = self.root / "forum" / f"{rid}.res"
+        res_dir.mkdir(parents=True)
+        (res_dir / "ok.txt").write_bytes(b"the answer")
+        (res_dir / "link.txt").symlink_to(outside)  # resolves out of the forum
+        await write_response(
+            self.peer_inbox, req, attachments=[f"{rid}.res/ok.txt", f"{rid}.res/link.txt"]
+        )
+        outcome = await asyncio.wait_for(t, WAKE)
+        self.assertEqual(outcome.final_status, "confirmed")
+        self.assertEqual(
+            seen, [[str(self.root / "forum" / f"{rid}.res" / "ok.txt")]]
+        )  # the inner name only
+        self.assertEqual(
+            outcome.attachments, [f"{rid}.res/ok.txt", f"{rid}.res/link.txt"]
+        )  # A7: what the captured response listed
+        logs = [e for e in self.ctx.events if isinstance(e, LogEvent) and "link.txt" in e.message]
+        self.assertEqual(len(logs), 1)  # the log line names it once
+        diarium_logs = [
+            entry
+            for entry, _ in self.ctx.diarium
+            if entry["event"] == "log" and "link.txt" in str(entry["event_data"])
+        ]
+        self.assertEqual(len(diarium_logs), 1)
+
 
 class D16Test(RequestorTestCase):
     """D-16, C2: the removal is by name, never a listing of the forum. A file this exchange did not
