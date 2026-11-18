@@ -9,9 +9,14 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import inspect
+import os
+import shutil
+import tempfile
 import typing
 import unittest
-from typing import Any
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, cast
 
 import actio
 from actio._types import AgentContext, AgentFolders
@@ -346,7 +351,14 @@ class ShapeTest(unittest.TestCase):
         for cls, members in (
             (
                 actio.CapabilityContext,
-                ["rid", "src", "cancelled", "attachments", "publish_attachment"],
+                [
+                    "rid",
+                    "src",
+                    "cancelled",
+                    "attachments",
+                    "attachment_paths",
+                    "publish_attachment",
+                ],
             ),
             (actio.CommandContext, ["rid", "src"]),
         ):
@@ -391,6 +403,123 @@ class ExceptionTest(unittest.TestCase):
         response = {"result": {"nope": 1}}
         error = actio.ActioResultError("the result failed the schema", response)  # type: ignore[arg-type]
         self.assertIs(error.response, response)
+
+
+class OutsideConsumerTest(unittest.IsolatedAsyncioTestCase):
+    """*Public API* from the outside: a user who imports only `actio` drives real exchanges
+    between two live agents. A row that needs a name besides `actio.*` here is an incomplete API:
+    stop and say so, never reach past the surface."""
+
+    BOUND = 15.0  # every wait in this class, named
+
+    @staticmethod
+    def _agent(
+        root: Path, agent_id: str, *, accepts: list[str], config: actio.ActioConfig
+    ) -> actio.ActioAgent:
+        return actio.ActioAgent(
+            id=agent_id,
+            description=agent_id,
+            accepts_commands_from=accepts,
+            config=config,
+        )
+
+    async def _until(self, what: str, pred: Callable[[], bool]) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.BOUND
+        while not pred():
+            if loop.time() > deadline:
+                self.fail(f"the row gave up waiting for: {what}")
+            await asyncio.sleep(0.05)
+
+    async def test_an_outside_consumer_sends_and_reads_three_attachment_items(self) -> None:
+        """D-25 (T1) through the public surface: the three item kinds — a bare path, a data item,
+        an async callable — land at `forum/<rid>.req/<name>`, the request's envelope lists them,
+        the handler reads them back through its context's paths, the source file survives the
+        copy, and the forum's files and folder are gone once the outcome resolves."""
+        root = Path(tempfile.mkdtemp(prefix="actio-api-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        config = actio.load_config(root=str(root), sync="none")
+        readatt: dict[str, Any] = {
+            "name": "readatt",
+            "description": "reads its attachments",
+            "parameters": {"type": "object", "properties": {}},
+            "actio": {
+                "result": {
+                    "type": "object",
+                    "properties": {"contents": {"type": "array", "items": {"type": "string"}}},
+                    "required": ["contents"],
+                }
+            },
+        }
+
+        async def readatt_handler(params: Any, ctx: actio.CapabilityContext) -> dict[str, Any]:
+            await asyncio.sleep(0.3)  # keep the B1-to-B5 window open for the row
+            return {"contents": [Path(p).read_bytes().hex() for p in ctx.attachment_paths]}
+
+        beta = self._agent(root, "beta", accepts=["alpha"], config=config)
+        beta.capability(cast("actio.Capability", readatt), readatt_handler)
+        alpha = self._agent(root, "alpha", accepts=[], config=config)
+        self.addAsyncCleanup(beta.stop)
+        self.addAsyncCleanup(alpha.stop)
+        await asyncio.wait_for(beta.start(), self.BOUND)
+        await asyncio.wait_for(alpha.start(), self.BOUND)
+        await self._until("alpha's view to gain beta", lambda: "beta" in alpha.agmen())
+
+        a, b, c = b"one", b"two", b"three"
+        src = root / "alpha" / "f1.bin"
+        src.parent.mkdir(parents=True, exist_ok=True)
+        src.write_bytes(a)
+
+        async def gen() -> bytes:
+            return c
+
+        items: list[actio.Attachment | str] = [
+            str(src),
+            actio.Attachment(name="f2.bin", data=b),
+            actio.Attachment(name="f3.bin", data=gen),
+        ]
+        call = asyncio.create_task(
+            alpha.request(
+                "beta",
+                "readatt",
+                {},
+                attachments=items,  # type: ignore[arg-type]  # D-25 items; the agent's `request` type is not updated
+            )
+        )
+        inbox = root / "beta" / "inbox"
+        await self._until(
+            "the request file in beta's inbox",
+            lambda: any(n.endswith(".json") and n.count(".") == 1 for n in os.listdir(inbox)),
+        )
+        rid = next(
+            n[: -len(".json")]
+            for n in os.listdir(inbox)
+            if n.endswith(".json") and n.count(".") == 1
+        )
+        req_dir = root / "forum" / f"{rid}.req"
+        await self._until(
+            "the three items in the forum under the rid folder",
+            lambda: all((req_dir / n).exists() for n in ("f1.bin", "f2.bin", "f3.bin")),
+        )
+        out = await asyncio.wait_for(call, self.BOUND)
+        self.assertEqual(out.final_status, "confirmed")
+        result = cast("dict[str, Any]", cast("dict[str, Any]", out.response)["result"])
+        self.assertEqual(result["contents"], [a.hex(), b.hex(), c.hex()])
+        # the wire, read through the public diarium reader: the envelope lists the forum names
+        sent = await actio.read_diarium(str(root / "alpha"))
+        reqs = [
+            cast("dict[str, Any]", e["event_data"])["req"]["request"]
+            for e in sent.lines
+            if e["event"] == "outreq"
+        ]
+        self.assertEqual(
+            reqs[0]["attachments"],
+            [f"{rid}.req/f1.bin", f"{rid}.req/f2.bin", f"{rid}.req/f3.bin"],
+        )
+        self.assertFalse(
+            req_dir.exists(), "the <rid>.req folder is removed once the outcome resolves"
+        )
+        self.assertTrue(src.exists(), "the source file survives the copy")
 
 
 if __name__ == "__main__":

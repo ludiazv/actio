@@ -28,6 +28,7 @@ from typing import Any, cast
 from actio import (
     ActioAgent,
     ActioConfig,
+    Attachment,
     Capability,
     CapabilityContext,
     CapabilityHandler,
@@ -127,6 +128,79 @@ OFF = cap("off", _EMPTY_PARAMS, _OK_RESULT, disabled=True)  # E3's 102: disabled
 PRIVATE = cap("private", _EMPTY_PARAMS, _OK_RESULT, accepts_from=[GAMMA])  # E3's 103: gamma only
 STRICT = cap("strict", _TEXT_PARAMS, _OK_RESULT)  # E3's 105: `text` is required
 HOLD = cap("hold", _EMPTY_PARAMS, _OK_RESULT)  # E7: the test releases the handler
+
+# The standard set `pair` and the rows register by name; a row that needs a capability of its
+# own passes `caps` to `make_agent`.
+STANDARD_CAPS: dict[str, Capability] = {
+    "echo": ECHO,
+    "sleep": SLEEP,
+    "off": OFF,
+    "private": PRIVATE,
+    "strict": STRICT,
+    "hold": HOLD,
+}
+
+# --- the attachment rows' capabilities: read the request's attachments, publish the answer's own
+
+# `readatt` answers with the hex of every attachment it is given, in the handler's order (H2).
+READATT = cap(
+    "readatt",
+    _EMPTY_PARAMS,
+    {
+        "type": "object",
+        "properties": {"contents": {"type": "array", "items": {"type": "string"}}},
+        "required": ["contents"],
+    },
+)
+
+# `cancelread` parks on the peer's cancel flag until the exchange is cancelled.
+CANCELREAD = cap("cancelread", _EMPTY_PARAMS, _OK_RESULT)
+
+# `pubatt` publishes the answer's own file (I5) and then parks until the exchange ends.
+PUBATT = cap("pubatt", _EMPTY_PARAMS, _OK_RESULT)
+
+REPORT = b"the answer's own file"
+
+
+def make_readatt(sleep: float = 0.0) -> CapabilityHandler:
+    """Read the request's attachments through the handler's paths (H2) and answer with their
+    hex, in order. The `sleep` keeps the B1-to-B5 window open for the row to observe it."""
+
+    async def readatt(params: Any, ctx: CapabilityContext) -> dict[str, Any]:
+        if sleep:
+            await asyncio.sleep(sleep)
+        return {"contents": [Path(p).read_bytes().hex() for p in ctx.attachment_paths]}
+
+    return readatt
+
+
+def make_cancel_reader(started: asyncio.Event, records: list[tuple[int, int]]) -> CapabilityHandler:
+    """Park on the peer's cancel flag; at the moment of the cancellation read the attachments
+    (they must still be there — the removal is the requestor's B5, after the cancellation) and
+    record `(listed, present)`, then end cancelled."""
+
+    async def cancel_read(params: Any, ctx: CapabilityContext) -> dict[str, Any]:
+        started.set()
+        try:
+            await ctx.cancelled.wait()
+        except asyncio.CancelledError:
+            pass  # the peer's cancellation reached the work at its await
+        paths = ctx.attachment_paths
+        records.append((len(paths), sum(1 for p in paths if os.path.exists(p))))
+        raise asyncio.CancelledError()
+
+    return cancel_read
+
+
+def make_publisher(park: asyncio.Event) -> CapabilityHandler:
+    """Publish `out/report.txt` (I5), then park until the exchange is cancelled or answered."""
+
+    async def publish_park(params: Any, ctx: CapabilityContext) -> dict[str, Any]:
+        await ctx.publish_attachment(Attachment(name="out/report.txt", data=REPORT))
+        await park.wait()
+        return {"ok": True}
+
+    return publish_park
 
 
 async def echo_handler(params: Any, ctx: CapabilityContext) -> dict[str, Any]:
@@ -441,6 +515,7 @@ class E2ETest(ActioTestCase):
         *,
         accepts: list[str] | None = None,
         handlers: dict[str, CapabilityHandler] | None = None,
+        caps: dict[str, Capability] | None = None,
         namespaces: list[str | None] | None = None,
         **cfg: Any,
     ) -> ActioAgent:
@@ -452,17 +527,7 @@ class E2ETest(ActioTestCase):
             config=self.e2e_config(root, **cfg),
         )
         for name, handler in (handlers or {}).items():
-            agent.capability(
-                {
-                    "echo": ECHO,
-                    "sleep": SLEEP,
-                    "off": OFF,
-                    "private": PRIVATE,
-                    "strict": STRICT,
-                    "hold": HOLD,
-                }[name],
-                handler,
-            )
+            agent.capability((caps or STANDARD_CAPS)[name], handler)
         self.addAsyncCleanup(agent.stop)
         return agent
 
@@ -471,19 +536,42 @@ class E2ETest(ActioTestCase):
         root: Path,
         *,
         handlers: dict[str, CapabilityHandler] | None = None,
+        caps: dict[str, Capability] | None = None,
         nuntium_debounce: float = 0.2,
     ) -> tuple[ActioAgent, ActioAgent]:
         """`alpha` and `beta`, both serving the full set, mutually discovered. `beta` starts
         first: `alpha`'s initial scan (start step 4) is the discovery that runs in time, and it
         needs `beta` already published."""
         beta = self.make_agent(
-            root, BETA, accepts=[ALPHA], handlers=handlers, nuntium_debounce=nuntium_debounce
+            root,
+            BETA,
+            accepts=[ALPHA],
+            handlers=handlers,
+            caps=caps,
+            nuntium_debounce=nuntium_debounce,
         )
-        alpha = self.make_agent(root, ALPHA, handlers=handlers, nuntium_debounce=nuntium_debounce)
+        alpha = self.make_agent(
+            root, ALPHA, handlers=handlers, caps=caps, nuntium_debounce=nuntium_debounce
+        )
         await bounded(beta.start(), START_BOUND, "beta's start")
         await bounded(alpha.start(), START_BOUND, "alpha's start")
         await until(f"{ALPHA}'s view to gain {BETA}", lambda: BETA in alpha.agmen(), SETTLE)
         return alpha, beta
+
+    async def _rid_of(self, root: Path, receiver: str, bound: float) -> str:
+        """The rid of the single in-flight request, from the wire: the request file is
+        `<rid>.json` in the receiver's inbox, and it lands at B1 — before the work runs."""
+
+        def found() -> str | None:
+            for name in os.listdir(root / receiver / "inbox"):
+                if name.endswith(".json") and name.count(".") == 1:
+                    return name[: -len(".json")]
+            return None
+
+        await until(
+            "the request file in the receiver's inbox (B1)", lambda: found() is not None, bound
+        )
+        return cast(str, found())
 
     @staticmethod
     def _finals(read: DiariumRead, event: str, rid: str) -> list[str]:
@@ -1195,14 +1283,19 @@ class E2ETest(ActioTestCase):
         self.assertEqual(data["final_status"], "abandoned")
         self.assertEqual(
             cast("dict[str, Any]", cast("dict[str, Any]", data["req"])["request"])["attachments"],
-            ["att.txt"],
+            [f"{rid}.req/att.txt"],
         )
         self.assertIsNone(data["res"])
-        # (d) the request attachment was copied into the forum and removed again at the
-        # abandon: E9's scenario HAS one
+        # (d) the request attachment was copied into the forum's `<rid>.req/` folder and removed
+        # again at the abandon: E9's scenario HAS one — files and folder both gone
+        req_dir = root / "forum" / f"{rid}.req"
         self.assertFalse(
-            (root / "forum" / "att.txt").exists(),
+            (req_dir / "att.txt").exists(),
             "the attachment is cleaned even on abandon",
+        )
+        self.assertFalse(
+            req_dir.exists(),
+            "the <rid>.req folder is cleaned even on abandon",
         )
         # (b, the exception) the envelope files REMAIN in beta's inbox for its next start
         await self.assert_exchange(
@@ -1214,7 +1307,7 @@ class E2ETest(ActioTestCase):
             inbox_order=("req", "can"),
             in_final=None,
             out_final="abandoned",
-            attachments=("att.txt",),
+            attachments=(f"{rid}.req/att.txt",),
             inbox_must_keep=(f"{rid}.json", f"{rid}.can.json"),
         )
 
@@ -1840,12 +1933,14 @@ class E2ETest(ActioTestCase):
         self.addAsyncCleanup(rec.stop)
         att = root / ALPHA / "att.txt"
         att.write_text("attachment payload", encoding="utf-8")
-        forum_att = root / "forum" / "att.txt"
         call = asyncio.ensure_future(
             alpha.request(BETA, "sleep", {"seconds": 1.0}, attachments=[str(att)])
         )
-        # B1 copies the attachment into the forum before the request file is written;
-        # the 1 s of work keeps the window open, and the wait is the fact
+        rid = await self._rid_of(root, BETA, CALL_BOUND)
+        req_dir = root / "forum" / f"{rid}.req"
+        forum_att = req_dir / "att.txt"
+        # B1 copies the attachment into the forum's `<rid>.req/` folder before the request file
+        # is written; the 1 s of work keeps the window open, and the wait is the fact
         await until(
             "the attachment to reach the forum (B1)",
             lambda: forum_att.exists(),
@@ -1854,15 +1949,15 @@ class E2ETest(ActioTestCase):
         out = await bounded(call, CALL_BOUND, "the confirmed outcome")
         self.assertEqual(out.final_status, "confirmed")
         self.assertIsNotNone(out.response)
-        rid = rec.rids()[0]
         # B5: the `confirmed` record and the attachment's deletion are one fact here —
-        # the record lands first, the deletions follow, and the wait takes both
+        # the record lands first, the deletions follow, and the wait takes both. The stronger
+        # fact is the folder: the files are gone, and `<rid>.req/` with them (I3's layout)
         await until(
             "the confirmed archive and the attachment's deletion (B5)",
             lambda: (
                 inreq_final(root, BETA, rid) == "confirmed"
                 and outreq_final(root, ALPHA, rid) == "confirmed"
-                and not forum_att.exists()
+                and not req_dir.exists()
             ),
             SETTLE,
         )
@@ -1875,7 +1970,7 @@ class E2ETest(ActioTestCase):
             inbox_order=("req", "res", "con"),
             in_final="confirmed",
             out_final="confirmed",
-            attachments=("att.txt",),
+            attachments=(f"{rid}.req/att.txt",),
         )
 
     # --- E17 ------------------------------------------------------------------------
@@ -2027,4 +2122,192 @@ class E2ETest(ActioTestCase):
             rec.appeared(rid),
             ["req"],
             "the destination inbox saw the request and nothing else",
+        )
+
+    # --- the attachment rows (D-25): items in, paths out, the shared forum, the two owners ---
+
+    async def test_a_request_carries_three_item_kinds_and_the_folder_leaves_at_b5(self) -> None:
+        """D-25 (T1): the three item kinds — a bare path, a data item, an async callable — land
+        at `forum/<rid>.req/<name>` (I3), the request's envelope lists them in order, the handler
+        reads them through `attachment_paths` (H2), and the files and the `<rid>.req/` folder are
+        gone once the `confirmed` outcome resolves (C2)."""
+        root = self.enterContext(actio_tree())
+        handlers = {"readatt": make_readatt(0.3)}
+        alpha, beta = await self.pair(
+            root, handlers=handlers, caps={**STANDARD_CAPS, "readatt": READATT}
+        )
+        a, b, c = b"one", b"two", b"three"
+        src = root / ALPHA / "f1.bin"
+        src.write_bytes(a)
+
+        async def gen() -> bytes:
+            return c
+
+        items: list[str | Attachment] = [
+            str(src),
+            Attachment(name="f2.bin", data=b),
+            Attachment(name="f3.bin", data=gen),
+        ]
+        call = asyncio.ensure_future(
+            alpha.request(
+                BETA,
+                "readatt",
+                {},
+                attachments=items,  # type: ignore[arg-type]  # the agent's `request` is not D-25's `attachments` type yet
+            )
+        )
+        rid = await self._rid_of(root, BETA, CALL_BOUND)
+        req_dir = root / "forum" / f"{rid}.req"
+        await until(
+            "the three items in the forum under the rid folder (B1)",
+            lambda: all((req_dir / n).exists() for n in ("f1.bin", "f2.bin", "f3.bin")),
+            CALL_BOUND,
+        )
+        out = await bounded(call, CALL_BOUND, "the confirmed outcome")
+        self.assertEqual(out.final_status, "confirmed")
+        result = cast("dict[str, Any]", cast("dict[str, Any]", out.response)["result"])
+        self.assertEqual(result["contents"], [a.hex(), b.hex(), c.hex()])
+        # the wire: the request's envelope lists the forum-relative names, in the items' order
+        sent = await read_diarium(str(root / ALPHA))
+        reqs = [
+            cast("dict[str, Any]", e["event_data"])["req"]["request"]
+            for e in sent.lines
+            if e["event"] == "outreq"
+        ]
+        self.assertEqual(
+            reqs[0]["attachments"],
+            [f"{rid}.req/f1.bin", f"{rid}.req/f2.bin", f"{rid}.req/f3.bin"],
+        )
+        # C2: the outcome resolved, and the removal with it — files and folder
+        self.assertFalse(req_dir.exists(), "the <rid>.req folder is removed at B5")
+        self.assertTrue(src.exists(), "the source file is untouched by the copy")
+
+    async def test_a_cancelled_handler_reads_its_attachments_and_b5_removes_them(self) -> None:
+        """D-25 (T2): C2's cancel leg — the handler parks on the peer's cancel flag, reads its
+        attachments at the moment of the cancellation (they must still be there: the removal is
+        B5's, after the cancellation), and the files and the folder are gone once the `cancelled`
+        outcome resolves."""
+        root = self.enterContext(actio_tree())
+        started = asyncio.Event()
+        seen: list[tuple[int, int]] = []
+        handlers = {"cancelread": make_cancel_reader(started, seen)}
+        alpha, beta = await self.pair(
+            root, handlers=handlers, caps={**STANDARD_CAPS, "cancelread": CANCELREAD}
+        )
+        items = [Attachment(name=f"n{i}.bin", data=f"p{i}".encode()) for i in range(3)]
+        cancel = asyncio.Event()
+        call = asyncio.ensure_future(
+            alpha.request(
+                BETA,
+                "cancelread",
+                {},
+                cancel=cancel,
+                attachments=items,  # type: ignore[arg-type]  # the agent's `request` is not D-25's `attachments` type yet
+            )
+        )
+        rid = await self._rid_of(root, BETA, CALL_BOUND)
+        await until("the handler to park on the cancel flag", started.is_set, CALL_BOUND)
+        cancel.set()
+        out = await bounded(call, CALL_BOUND, "the cancelled outcome")
+        self.assertEqual(out.final_status, "cancelled")
+        self.assertEqual(seen, [(3, 3)], "all three attachments were present at the cancellation")
+        self.assertFalse(
+            (root / "forum" / f"{rid}.req").exists(), "the <rid>.req folder is removed at B5"
+        )
+
+    async def test_two_requestors_attach_the_same_name_and_each_reads_its_own(self) -> None:
+        """D-25 (T5): I3's collision — two requestors attach a `data.bin` of different contents
+        to one receiver; each lands at its own `<rid>.req/data.bin`, the handler reads its own
+        exchange's file, and each caller gets its own content back."""
+        root = self.enterContext(actio_tree())
+        # the 0.5 s of work outlasts both B1s: each handler reads after the other requestor's
+        # item has landed, which is exactly what the old shared `forum/<name>` layout cannot survive
+        handlers = {"readatt": make_readatt(0.5)}
+        caps = {**STANDARD_CAPS, "readatt": READATT}
+        beta = self.make_agent(root, BETA, accepts=[ALPHA, GAMMA], handlers=handlers, caps=caps)
+        alpha = self.make_agent(root, ALPHA, handlers=handlers, caps=caps)
+        gamma = self.make_agent(root, GAMMA, handlers=handlers, caps=caps)
+        await bounded(beta.start(), START_BOUND, "beta's start")
+        await bounded(alpha.start(), START_BOUND, "alpha's start")
+        await bounded(gamma.start(), START_BOUND, "gamma's start")
+        await until(
+            "both views to gain beta",
+            lambda: BETA in alpha.agmen() and BETA in gamma.agmen(),
+            SETTLE,
+        )
+        a, g = b"alpha-bytes", b"gamma-bytes"
+        a_items = [Attachment(name="data.bin", data=a)]
+        g_items = [Attachment(name="data.bin", data=g)]
+        c1 = asyncio.ensure_future(
+            alpha.request(
+                BETA,
+                "readatt",
+                {},
+                attachments=a_items,  # type: ignore[arg-type]  # D-25 items, the agent's type not updated
+            )
+        )
+        c2 = asyncio.ensure_future(
+            gamma.request(
+                BETA,
+                "readatt",
+                {},
+                attachments=g_items,  # type: ignore[arg-type]  # D-25 items, the agent's type not updated
+            )
+        )
+        # the two calls run concurrently from their `ensure_future`; each outcome is bounded on its own
+        o1 = await bounded(c1, CALL_BOUND, "alpha's outcome")
+        o2 = await bounded(c2, CALL_BOUND, "gamma's outcome")
+        self.assertEqual(o1.final_status, "confirmed")
+        self.assertEqual(o2.final_status, "confirmed")
+        r1 = cast("dict[str, Any]", cast("dict[str, Any]", o1.response)["result"])
+        r2 = cast("dict[str, Any]", cast("dict[str, Any]", o2.response)["result"])
+        self.assertEqual(r1["contents"], [a.hex()])
+        self.assertEqual(r2["contents"], [g.hex()])
+
+    async def test_a_published_attachment_of_a_cancelled_exchange_is_removed_at_the_archive(
+        self,
+    ) -> None:
+        """D-25 (T12): C3's cancel leg — the handler publishes `out/report.txt` (I5), the call is
+        cancelled, the cancellation response lists `[]`, and the archive removes the published
+        file and `<rid>.res/` (C3 includes exchanges answered with a cancellation)."""
+        root = self.enterContext(actio_tree())
+        park = asyncio.Event()
+        handlers = {"pubatt": make_publisher(park)}
+        alpha, beta = await self.pair(
+            root, handlers=handlers, caps={**STANDARD_CAPS, "pubatt": PUBATT}
+        )
+        rec = InboxRecorder(root / BETA / "inbox")
+        rec.start()
+        self.addAsyncCleanup(rec.stop)
+        cancel = asyncio.Event()
+        call = asyncio.ensure_future(alpha.request(BETA, "pubatt", {}, cancel=cancel))
+        rid = await self._rid_of(root, BETA, CALL_BOUND)
+        res_dir = root / "forum" / f"{rid}.res"
+        await until(
+            "the published file in the forum (I5)",
+            lambda: (res_dir / "out" / "report.txt").exists(),
+            CALL_BOUND,
+        )
+        cancel.set()
+        out = await bounded(call, CALL_BOUND, "the cancelled outcome")
+        self.assertEqual(out.final_status, "cancelled")
+        # the wire: the cancellation response lists `[]`, never the published file
+        self.assertIsNotNone(out.response)
+        body = cast("dict[str, Any]", out.response)
+        self.assertIs(body["cancellation"], True)
+        self.assertEqual(body["attachments"], [])
+        # C3: the archive takes the published file and the folder
+        await until(
+            "the archive to remove the published folder (C3)", lambda: not res_dir.exists(), SETTLE
+        )
+        await self.assert_exchange(
+            root,
+            ALPHA,
+            BETA,
+            rid,
+            rec,
+            inbox_order=("req", "can", "res", "con"),
+            in_final="cancelled",
+            out_final="cancelled",
+            attachments=(f"{rid}.res/out/report.txt",),
         )

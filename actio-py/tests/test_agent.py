@@ -2090,16 +2090,28 @@ class TwoAgentTest(AgentTest):
             await self._see(alpha, "notes")
             call = asyncio.create_task(alpha.request(PEER, "notes", {}, timeout=0))
 
-            def res_attachment_files() -> list[Path]:
-                # I5 writes to `forum/<rid>.res/<name>`; the `rid` is the exchange's, not known here.
-                return sorted((root / "forum").glob("*.res/notes/out.txt"))
+            def request_rid() -> str | None:
+                # The exchange's own rid, from the wire: the request file is `<rid>.json` in the
+                # peer's inbox, and it lands at B1 — before the handler runs, let alone before
+                # any attachment. A glob over `*.res/` would name some rid's file, not this
+                # exchange's.
+                for path in inbox_dir(root, PEER).iterdir():
+                    if path.name.endswith(".json") and path.name.count(".") == 1:
+                        return path.name[: -len(".json")]
+                return None
 
             await wait_for(
-                "the response attachment in the shared forum",
-                lambda: len(res_attachment_files()) == 1,
+                "the request file in the peer's inbox",
+                lambda: request_rid() is not None,
                 timeout=WATCH_SETTLE,
             )
-            forum_file = res_attachment_files()[0]
+            rid = cast(str, request_rid())
+            forum_file = root / "forum" / f"{rid}.res" / "notes" / "out.txt"
+            await wait_for(
+                "the response attachment in the shared forum",
+                lambda: forum_file.exists(),
+                timeout=WATCH_SETTLE,
+            )
             self.assertEqual(forum_file.read_bytes(), b"the answer's own file")
             # The handler is parked: the file is in the forum before any response exists to list it.
             self.assertEqual(list(inbox_dir(root, PEER).glob("*.res.json")), [])
@@ -2119,6 +2131,8 @@ class TwoAgentTest(AgentTest):
                 if line["event"] == "inreq"
             ]
             self.assertEqual([line["final_status"] for line in archived], ["confirmed"])
+            # the archived record names the exchange's own rid
+            self.assertEqual(cast("dict[str, Any]", archived[0]["req"])["rid"], rid)
             res = cast(dict[str, Any], archived[0]["res"])
             self.assertEqual(
                 cast(dict[str, Any], res["response"])["attachments"],
