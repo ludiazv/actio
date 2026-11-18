@@ -62,24 +62,32 @@ class CommandContext(Protocol):
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class RequestOutcome:
-    """How an outgoing exchange ended. `response` is None when no response file ever arrived."""
+    """How an outgoing exchange ended. `response` is None when no response file ever arrived.
+
+    `attachments` lists the forum-relative names the captured response carried, in order, and `[]`
+    when there is none (A7); `attachments_error` holds the callback's message, or none (A4). Both
+    default, so a construction that does not deal in attachments keeps working.
+    """
 
     final_status: Literal["confirmed", "cancelled", "abandoned"]
     response: ResponseBody | None
+    attachments: list[str] = dataclasses.field(default_factory=list)
+    attachments_error: str | None = None
 
 
 class ActioError(Exception):
     """A handler refuses a request or fails: `code >= 1000` (*Acceptance errors*).
 
-    A code below 1000 raises `ValueError`: the protocol's own refusal codes are 100-108 and belong to
-    the receiver, so a handler that names one is a bug, and failing at the raise keeps a handler from
-    posing as an acceptance error. `actio-ts` does not check; the README's differences section says so.
+    A code below 1000 raises `ValueError`: the protocol's own refusal codes are 100-109 (109 is
+    `attachment_unavailable`) and belong to the receiver, so a handler that names one is a bug, and
+    failing at the raise keeps a handler from posing as an acceptance error. `actio-ts` does not
+    check; the README's differences section says so.
     """
 
     def __init__(self, code: int, message: str, details: Any = None) -> None:
         if code < 1000:
             raise ValueError(
-                f"ActioError code must be >= 1000 (the protocol's own codes are 0-3): {code}"
+                f"ActioError code must be >= 1000 (the protocol's own codes are 100-109): {code}"
             )
         super().__init__(message)
         self.code = code

@@ -7,6 +7,13 @@ naming (`_*.py`) and is not part of the API — including how a sync provider is
 """
 
 from ._agent import ActioAgent
+from ._attachments import (
+    Attachment,
+    AttachmentItem,
+    AttachmentsCallback,
+    AttachmentsInfo,
+    copy_attachments_to,
+)
 from ._config import ActioConfig, load_config
 from ._diarium import read_diarium
 from ._discovery import scan
@@ -101,6 +108,12 @@ __all__ = (
     "RequestOutcome",
     "ActioConfig",
     "Health",
+    # D-25's attachment items, the callback types, and the copy helper
+    "Attachment",
+    "AttachmentItem",
+    "AttachmentsInfo",
+    "AttachmentsCallback",
+    "copy_attachments_to",
     "CapabilityContext",
     "CapabilityHandler",
     "CommandContext",
