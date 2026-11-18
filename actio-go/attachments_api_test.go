@@ -526,6 +526,86 @@ func TestAPIT16CopyAttachmentsToCopiesAndNamesFailures(t *testing.T) {
 			t.Fatal("a copy of the missing a.txt exists")
 		}
 	})
+	// N2: a makeDir failure does not stop the rest of the list. The copy destination already has a
+	// regular file where the helper would make a directory for the first name (x/y.txt), so its
+	// makeDir fails; the second name (z.txt) is still copied byte for byte, and the error names
+	// x/y.txt and not z.txt. This leg owns the makeDir branch of the copy loop; the
+	// the_first_listed_file_missing_still_copies_the_rest leg owns the copy branch. The loop has two
+	// identical continue statements; this row and that row pin the two different branches.
+	t.Run("a_makedir_failure_does_not_stop_the_rest", func(t *testing.T) {
+		root := t.TempDir()
+		yBytes, zBytes := []byte("the api attachment y"), []byte("the api attachment z")
+		alpha := apiAgent(t, root, "alpha")
+		beta := apiAgent(t, root, "beta")
+		if err := alpha.Capability(apiEchoCap(), func(ctx context.Context, p json.RawMessage, c *actio.CallContext) (any, error) {
+			return map[string]any{"echoed": true}, nil
+		}); err != nil {
+			t.Fatalf("Capability(alpha): %v", err)
+		}
+		// The handler publishes x/y.txt and z.txt. The response attachment names carry the <rid>.res/
+		// prefix, so the helper would make <dir>/<rid>/<rid>.res/x for the first name.
+		if err := beta.Capability(apiEchoCap(), func(ctx context.Context, p json.RawMessage, c *actio.CallContext) (any, error) {
+			for _, n := range []string{"x/y.txt", "z.txt"} {
+				if _, err := c.PublishAttachment(actio.DataAttachment(n, map[string][]byte{"x/y.txt": yBytes, "z.txt": zBytes}[n])); err != nil {
+					return nil, err
+				}
+			}
+			return map[string]any{"published": []string{"x/y.txt", "z.txt"}}, nil
+		}); err != nil {
+			t.Fatalf("Capability(beta): %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := alpha.Start(ctx); err != nil {
+			t.Fatalf("Start(alpha): %v", err)
+		}
+		if err := beta.Start(ctx); err != nil {
+			t.Fatalf("Start(beta): %v", err)
+		}
+		apiSee(t, alpha, "alpha", "beta")
+		dir := t.TempDir()
+		// Pre-create a regular file at <dir>/<rid>/<rid>.res/x (the directory the helper would make for
+		// the first name), so the helper's makeDir fails for it. The wrapper sets this up once the rid
+		// is known, then delegates to CopyAttachmentsTo — the helper under test.
+		out, err := alpha.Request(ctx, "beta", "echo", map[string]any{}, actio.RequestOptions{
+			Timeout: 10 * time.Second,
+			OnAttachments: func(ctx context.Context, rid actio.RID, names, paths []string) error {
+				colliding := filepath.Join(dir, string(rid), string(rid)+".res", "x")
+				if err := os.MkdirAll(filepath.Dir(colliding), 0o755); err != nil {
+					return err
+				}
+				if err := os.WriteFile(colliding, []byte("a regular file where a directory is needed"), 0o644); err != nil {
+					return err
+				}
+				return actio.CopyAttachmentsTo(dir)(ctx, rid, names, paths)
+			},
+		})
+		if err != nil {
+			t.Fatalf("Request: %v", err)
+		}
+		if out.FinalStatus != "confirmed" {
+			t.Fatalf("final status: %q (want confirmed)", out.FinalStatus)
+		}
+		// The error names the first (makeDir-failed) file and not the second.
+		if out.AttachmentsError == "" {
+			t.Fatal("the attachments error is empty, want one naming the makeDir-failed x/y.txt")
+		}
+		if !strings.Contains(out.AttachmentsError, "x/y.txt") {
+			t.Fatalf("the attachments error does not name the makeDir-failed x/y.txt: %q", out.AttachmentsError)
+		}
+		if strings.Contains(out.AttachmentsError, "z.txt") {
+			t.Fatalf("the attachments error names z.txt, which was copied: %q", out.AttachmentsError)
+		}
+		header, _ := apiLastOutreq(t, root, "alpha")
+		// The second file is copied byte for byte: the helper tries every file, not just up to the first failure.
+		got, err := os.ReadFile(filepath.Join(dir, string(header.RID), string(header.RID)+".res", "z.txt"))
+		if err != nil {
+			t.Fatalf("the copy of z.txt (the helper must try every file): %v", err)
+		}
+		if !bytes.Equal(got, zBytes) {
+			t.Fatalf("the copy of z.txt: %q, want %q", got, zBytes)
+		}
+	})
 }
 
 // TestAPIConfirmedOutcomeAttachmentsAreAnEmptyList is Q3-3a (A7): a confirmed request whose

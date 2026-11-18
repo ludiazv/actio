@@ -1395,6 +1395,59 @@ func TestRequestorCallbackStartsAfterStop(t *testing.T) {
 	})
 }
 
+// n1StopBound is the named bound on the stop() call in TestRequestorStopFiresAFullSignal: stop() must
+// not block on firing a full signal.
+const n1StopBound = 2 * time.Second
+
+// TestRequestorStopFiresAFullSignal (N1): stop() fires a deadline signal that is already full.
+// A callback ctx is registered with ConfirmTimeout 1.5 s (the deadline instant has passed, so the
+// signal is full at registration — the state T15d proved callbackCtx survives). That signal's
+// draining goroutine (the one callbackCtx starts to cancel the ctx) receives from the signal and
+// removes it from r.deadlineSignals, racing stop(); so the row also pins a second, full signal with
+// no draining goroutine. stop()'s loop must fire every registered signal without blocking, and this
+// undrained one is what pins the blocking-send bug (M11) deterministically. stop() is called once,
+// from a goroutine, waited on the named bound. After it returns: the ctx is Done, and outboundCount()
+// — in a goroutine, bounded at the named 100 ms — returns, proving r.mu is free.
+func TestRequestorStopFiresAFullSignal(t *testing.T) {
+	events := make(chan Event, 64)
+	x := newReqTest(t, "me", "peer", events)
+	x.r.st.config.ConfirmTimeout = 1500 * time.Millisecond // below the margin: the deadline has passed, the signal is full
+	bodyTS := time.Now().Unix()
+	ctx, cancel := x.r.callbackCtx(&outbound{rid: newULID(time.Now())}, &ResponseBody{TS: bodyTS})
+	// No deferred cancel(): the returned cancel locks r.mu, and under the M11 mutation stop() holds
+	// r.mu for ever, so a deferred cancel would hang the test goroutine. The ctx is cancelled by the
+	// draining goroutine callbackCtx started; that goroutine may leak under M11, which is fine.
+	_ = cancel
+	// A second, full signal with no draining goroutine: stop()'s loop must fire it without blocking.
+	stuck := make(chan struct{}, 1)
+	stuck <- struct{}{} // full
+	x.r.mu.Lock()
+	x.r.deadlineSignals[stuck] = struct{}{}
+	x.r.mu.Unlock()
+	stopCh := make(chan struct{}, 1)
+	go func() {
+		x.r.stop()
+		stopCh <- struct{}{}
+	}()
+	select {
+	case <-stopCh:
+	case <-time.After(n1StopBound): // named bound
+		t.Fatal("stop() did not return within the named bound: it must not block on firing a full signal")
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(100 * time.Millisecond): // named bound
+		t.Fatal("the callback ctx was not Done within 100 ms of stop(): stop() must fire the registered signal")
+	}
+	countCh := make(chan int, 1)
+	go func() { countCh <- x.r.outboundCount() }()
+	select {
+	case <-countCh:
+	case <-time.After(100 * time.Millisecond): // named bound
+		t.Fatal("outboundCount did not return within 100 ms of stop(): stop() left mu held")
+	}
+}
+
 // --- D-25 attachments: the requestor's callback (A2, A3, A4) ------------------------
 
 // TestRequestDeadlineSignal (D-25 T9, A3): the deadline signal fires at response.ts + 120s - 15s,
@@ -1466,6 +1519,39 @@ func TestRequestDeadlineSignal(t *testing.T) {
 	})
 	t.Run("pushed clock: fires at once", func(t *testing.T) {
 		run(t, true, 5*time.Second) // the callback's bounded wait on the deadline signal
+	})
+	// N3: the timer arms and fires. TS = now and ConfirmTimeout = the margin + 2 s (the library
+	// constant, not a hard-coded 15 s), so the deadline is ~2 s ahead: the timer — not the
+	// already-passed branch — is the one that must answer. These two legs are the only rows that arm
+	// deadlineSignal's timer; both earlier legs use ConfirmTimeout 1.5 s, below the margin, so the
+	// already-passed branch answers them and the timer is never created.
+	t.Run("the timer is armed: not Done within 1 s", func(t *testing.T) {
+		events := make(chan Event, 64)
+		x := newReqTest(t, "me", "peer", events)
+		x.r.st.config.ConfirmTimeout = attachmentsDeadlineMargin + 2*time.Second
+		bodyTS := time.Now().Unix()
+		ctx, cancel := x.r.callbackCtx(&outbound{rid: newULID(time.Now())}, &ResponseBody{TS: bodyTS})
+		defer cancel()
+		select {
+		case <-ctx.Done():
+			t.Fatal("the callback ctx was Done within 1 s of registration, want not Done (the deadline is ~2 s ahead: the timer, not the already-passed branch, must be arming)")
+		case <-time.After(1 * time.Second): // named bound
+			// not Done within 1 s: the timer is armed, the deadline is in the future
+		}
+	})
+	t.Run("the timer fires: Done within 8 s", func(t *testing.T) {
+		events := make(chan Event, 64)
+		x := newReqTest(t, "me", "peer", events)
+		x.r.st.config.ConfirmTimeout = attachmentsDeadlineMargin + 2*time.Second
+		bodyTS := time.Now().Unix()
+		ctx, cancel := x.r.callbackCtx(&outbound{rid: newULID(time.Now())}, &ResponseBody{TS: bodyTS})
+		defer cancel()
+		select {
+		case <-ctx.Done():
+			// the timer fired the signal at the deadline (~2 s after registration)
+		case <-time.After(8 * time.Second): // named bound
+			t.Fatal("the callback ctx was not Done within 8 s of registration: the deadline timer must have fired the signal at ~2 s")
+		}
 	})
 }
 
