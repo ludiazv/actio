@@ -26,7 +26,7 @@ from actio._attachments import Attachment, AttachmentsInfo
 from actio._config import load_config
 from actio._diarium import append, read_diarium
 from actio._protocol import DiariumEntry, ResponseBody, Spec, StatusState
-from actio._requestor import Requestor
+from actio._requestor import _ATTACHMENTS_DEADLINE_MARGIN, Requestor
 from actio._sync import create_sync_provider
 from actio._types import ActioEvent, AgentFolders, LogEvent, OutreqEvent
 from actio._util import format_iso, nonce
@@ -888,9 +888,25 @@ class AttachmentsCallbackTest(RequestorTestCase):
         # A6: `stop()` builds what it waits for once, so the exchange whose response is captured while
         # the stop is in its grace phase starts its callback after that list is built - its deadline
         # must be set on the callback's first line, and `stop()` still returns in stop_grace + margin.
+        #
+        # The row keeps b's deadline window in the future at its arming point (b's response, captured
+        # in the grace phase), so the only thing that can set it is the stop: with `confirm_timeout`
+        # 30.0, b's due is `response.ts + 30.0 - 15.0` (_ATTACHMENTS_DEADLINE_MARGIN) =
+        # `response.ts + AHEAD`, 15 s ahead. At `confirm_timeout` 1.0 (the harness default) the due is
+        # 14 s *behind*, the window sets the deadline on its own, and the flag is not the difference -
+        # that is what this row must not measure.
         GRACE = 5.0  # the stop grace for this row
         MARGIN = 5.0  # named slack on top of the grace: a bound, not an expectation
-        self.ctx.config = replace(self.ctx.config, stop_grace=GRACE)
+        CONFIRM_TIMEOUT = 30.0
+        AHEAD = (
+            CONFIRM_TIMEOUT - _ATTACHMENTS_DEADLINE_MARGIN
+        )  # 15.0: b's due, ahead of its response
+        self.assertGreater(
+            AHEAD, 0.0
+        )  # b's due is ahead at the arming point: with a past window the flag is not the difference
+        self.ctx.config = replace(
+            self.ctx.config, stop_grace=GRACE, confirm_timeout=CONFIRM_TIMEOUT
+        )
         seen_b: list[bool] = []
 
         def req_rids() -> set[str]:
