@@ -100,9 +100,10 @@ func newReqTest(t *testing.T, src, dst AgentID, events chan Event) *reqTest {
 		SecurityPosture:     "trusted",
 	}
 	logs := &logSink{}
+	cfg := Config{Root: root, Sync: "none", CancelWaitTimeout: 300 * time.Millisecond, Clock: time.Now}
 	st := &agentState{
 		id:     src,
-		config: Config{Root: root, Sync: "none", CancelWaitTimeout: 300 * time.Millisecond, Clock: time.Now},
+		config: cfg,
 		folders: agentFolders{
 			root:    root,
 			agent:   agentDir,
@@ -114,12 +115,15 @@ func newReqTest(t *testing.T, src, dst AgentID, events chan Event) *reqTest {
 		sync:   &nopProvider{},
 		diaria: newDiaria(files, agentDir, src),
 		watch:  w,
-		now:    time.Now,
 		emit:   func(e Event) { events <- e },
 		logf:   logs.logf,
 		spec:   func() *Spec { return &Spec{ID: src, ActioVersion: ProtocolVersion, SecurityPosture: "trusted"} },
 		state:  func() StatusState { return StatusIdle },
 	}
+	// The clock goes through the config's Clock field, as in agent.go: a test that pushes
+	// Config.Clock pushes the requestor's time. It reads the field at call time, so a push made
+	// after the harness is built is honoured.
+	st.now = func() time.Time { return st.config.Clock() }
 	r := newRequestor(st)
 	// The discovery seams, faked: the tests pin the requestor's behavior, not the scan's.
 	r.scanFn = func(root string) (ScanResult, error) {
@@ -791,6 +795,14 @@ func TestCommandWritesEnvelopeAndReportsSent(t *testing.T) {
 	if file.Type != TypeCommand {
 		t.Fatalf("command envelope type: %s", file.Type)
 	}
+	var body RequestBody
+	if jerr := json.Unmarshal(file.Request, &body); jerr != nil {
+		t.Fatal(jerr)
+	}
+	// I6: a command carries no attachments, and the key is present as [] — never null, never absent.
+	if body.Attachments == nil || len(body.Attachments) != 0 {
+		t.Fatalf("the command's attachments list is not the empty list: %v (I6: a command carries no attachments, written as [])", body.Attachments)
+	}
 	x.assertDiariumStatus(t, rid, FinalSent)
 	if got := inotifyCount(t); got != base {
 		t.Fatalf("a command armed a watcher: %d, want %d", got, base)
@@ -1108,6 +1120,15 @@ func TestRequestD13ArchivedBeforeConfirm(t *testing.T) {
 // cancelled while a generator waits — each one leaves the peer's inbox without an envelope and the
 // forum without anything from that call.
 func TestRequestAttachmentRefusalLeavesNothing(t *testing.T) {
+	// L: a real directory that a FileAttachment names; the path branch must refuse it, not copy it.
+	dirItem := t.TempDir()
+	// J and L: the names that break the containment rule (C1) and the directory item are refused
+	// before anything is written. The path-branch legs (the missing file, J, and L) run with a
+	// bounded ctx (jBound, named): if a mutant lets an item through, the request proceeds as a live
+	// call with no answerer, and the bound turns the hang into a fast, named failure.
+	jBound := 2 * time.Second
+	jCtx, jCancel := context.WithTimeout(context.Background(), jBound)
+	defer jCancel()
 	for _, tc := range []struct {
 		name   string
 		items  []Attachment
@@ -1121,6 +1142,7 @@ func TestRequestAttachmentRefusalLeavesNothing(t *testing.T) {
 		{
 			name:  "a path that names no file",
 			items: []Attachment{FileAttachment("/tmp/does-not-exist-xyz.txt")},
+			ctx:   jCtx,
 		},
 		{
 			name: "a generator that fails after a valid item",
@@ -1128,6 +1150,23 @@ func TestRequestAttachmentRefusalLeavesNothing(t *testing.T) {
 				GeneratedAttachment("valid.txt", func(ctx context.Context) ([]byte, error) { return []byte("ok"), nil }),
 				GeneratedAttachment("fail.txt", func(ctx context.Context) ([]byte, error) { return nil, errors.New("the generator failed") }),
 			},
+		},
+		// J: names that break the containment rule (C1) are refused before anything is written.
+		{
+			name:  "a data item named ..",
+			items: []Attachment{DataAttachment("..", []byte("escape"))},
+			ctx:   jCtx,
+		},
+		{
+			name:  "a data item named a/../../x",
+			items: []Attachment{DataAttachment("a/../../x", []byte("escape"))},
+			ctx:   jCtx,
+		},
+		// L: a FileAttachment that names a directory is refused: a directory is not a regular file.
+		{
+			name:  "a file attachment naming a directory",
+			items: []Attachment{FileAttachment(dirItem)},
+			ctx:   jCtx,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1144,7 +1183,11 @@ func TestRequestAttachmentRefusalLeavesNothing(t *testing.T) {
 					}
 				}
 			}
-			out, err := x.r.request(context.Background(), "peer", "cap", nil, RequestOptions{Attachments: tc.items})
+			rc := context.Background()
+			if tc.ctx != nil {
+				rc = tc.ctx // the J/L legs' bounded ctx: a mutant that lets the item through fails fast
+			}
+			out, err := x.r.request(rc, "peer", "cap", nil, RequestOptions{Attachments: tc.items})
 			if err == nil {
 				t.Fatalf("the request was not refused; outcome: %+v", out)
 			}
@@ -1160,6 +1203,16 @@ func TestRequestAttachmentRefusalLeavesNothing(t *testing.T) {
 			for _, e := range forumEntries {
 				if e.IsDir() && strings.HasSuffix(e.Name(), ".req") {
 					t.Fatalf("the refusal left a <rid>.req/ folder in the forum: %s", e.Name())
+				}
+			}
+			// No outreq line: a refusal happens before the exchange begins (J).
+			dr, err := ReadDiarium(x.agentDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, line := range dr.Lines {
+				if line.Event == "outreq" {
+					t.Fatalf("the refusal left an outreq line in the diarium: %s", line.EventData)
 				}
 			}
 		})
@@ -1206,6 +1259,103 @@ func TestRequestAttachmentRefusalLeavesNothing(t *testing.T) {
 	})
 }
 
+// TestRequestResponseAttachmentNameBreakingC1IsLeftOut (K: C1 on the requestor's response side):
+// a hand-crafted response envelope whose attachments list has a valid name alongside ../evil.txt.
+// The library leaves the breaking name out of the outcome and the callback, and logs exactly one
+// event naming the rid and the rejected name. The library does not check that the valid file
+// exists: the receiver owns that, and the callback reads it.
+func TestRequestResponseAttachmentNameBreakingC1IsLeftOut(t *testing.T) {
+	events := make(chan Event, 64)
+	x := newReqTest(t, "me", "peer", events)
+	x.r.st.config.ConfirmTimeout = 120 * time.Second // the A3 deadline is 105s ahead: it never fires
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	var cbNames []string
+	type res struct {
+		outcome Outcome
+		err     error
+	}
+	done := make(chan res, 1)
+	go func() {
+		out, err := x.r.request(ctx, "peer", "cap", nil, RequestOptions{
+			OnAttachments: func(cbCtx context.Context, rid RID, names, paths []string) error {
+				cbNames = append([]string{}, names...)
+				return nil
+			},
+		})
+		done <- res{out, err}
+	}()
+	rid := waitForRequest(t, x.inbox)
+	x.answer(rid, ResponseBody{
+		TS: time.Now().Unix(), Nonce: newNonce(),
+		Result:      json.RawMessage(`{"ok":true}`),
+		Attachments: []string{string(rid) + ".res/ok.txt", "../evil.txt"},
+	})
+	var out Outcome
+	select {
+	case r := <-done:
+		if r.err != nil {
+			t.Fatalf("the request failed: %v", r.err)
+		}
+		out = r.outcome
+	case <-time.After(10 * time.Second): // named bound
+		t.Fatal("the request never returned")
+	}
+	if out.FinalStatus != FinalConfirmed {
+		t.Fatalf("want confirmed, got %s", out.FinalStatus)
+	}
+	// The outcome lists only the valid name.
+	want := string(rid) + ".res/ok.txt"
+	if len(out.Attachments) != 1 || out.Attachments[0] != want {
+		t.Fatalf("the outcome's attachments: %v (want [%s]: the C1-breaking name is left out)", out.Attachments, want)
+	}
+	// The callback got only the valid name and its forum path.
+	if len(cbNames) != 1 || cbNames[0] != want {
+		t.Fatalf("the callback's names: %v (want [%s]: the C1-breaking name is left out)", cbNames, want)
+	}
+	// Exactly one log event names the rejected name, and it names the rid too.
+	if got := x.logs.count("../evil.txt"); got != 1 {
+		t.Fatalf("got %d log events naming the rejected name, want 1", got)
+	}
+	for _, line := range x.logs.lines() {
+		if strings.Contains(line, "../evil.txt") && !strings.Contains(line, string(rid)) {
+			t.Fatalf("the log event names the rejected name without the rid: %q", line)
+		}
+	}
+}
+
+// TestRequestorCallbackStartsAfterStop (T15c: A6): a callback that starts after stop() gets a ctx
+// that is Done at once — the registration path fires the signal for a stopped requestor. The
+// control leg proves the row is about the stop, not about the deadline: without a stop, the same
+// ctx is not Done within 300 ms (the deadline is 105 s ahead).
+func TestRequestorCallbackStartsAfterStop(t *testing.T) {
+	t.Run("after stop: the ctx is Done at once", func(t *testing.T) {
+		events := make(chan Event, 64)
+		x := newReqTest(t, "me", "peer", events)
+		x.r.st.config.ConfirmTimeout = 120 * time.Second // the deadline is 105s ahead: only a stop can fire the signal
+		x.r.stop()
+		ctx, cancel := x.r.callbackCtx(&outbound{rid: newULID(time.Now())}, &ResponseBody{TS: time.Now().Unix()})
+		defer cancel()
+		select {
+		case <-ctx.Done():
+		case <-time.After(100 * time.Millisecond): // named bound
+			t.Fatal("the callback ctx was not Done within 100 ms of starting after stop(): a registration after a stop must fire its signal at once")
+		}
+	})
+	t.Run("without stop: the ctx is not Done within 300 ms", func(t *testing.T) {
+		events := make(chan Event, 64)
+		x := newReqTest(t, "me", "peer", events)
+		x.r.st.config.ConfirmTimeout = 120 * time.Second // the deadline is 105s ahead: the control leg
+		ctx, cancel := x.r.callbackCtx(&outbound{rid: newULID(time.Now())}, &ResponseBody{TS: time.Now().Unix()})
+		defer cancel()
+		select {
+		case <-ctx.Done():
+			t.Fatal("the callback ctx was Done before the 300 ms bound: without a stop, only the deadline can fire, and it is 105 s away")
+		case <-time.After(300 * time.Millisecond): // named bound
+		}
+	})
+}
+
 // --- D-25 attachments: the requestor's callback (A2, A3, A4) ------------------------
 
 // TestRequestDeadlineSignal (D-25 T9, A3): the deadline signal fires at response.ts + 120s - 15s,
@@ -1221,11 +1371,10 @@ func TestRequestDeadlineSignal(t *testing.T) {
 		if pushedClock {
 			base := time.Now()
 			// Push the requestor's clock forward 110s: the deadline (response.ts + 105s) is 5s in the
-			// past. Production sets st.now = cfg.Clock; the harness sets st.now directly, so push both to
-			// honour the Config.Clock seam (see the report's API finding).
+			// past. The harness wires st.now = cfg.Clock (the production seam, agent.go), so pushing
+			// Config.Clock is enough.
 			pushed := func() time.Time { return base.Add(110 * time.Second) }
 			x.r.st.config.Clock = pushed
-			x.r.st.now = pushed
 		}
 		var waitDurNS atomic.Int64 // the time the callback spent waiting on the signal, in ns
 		ctx, cancel := context.WithCancel(context.Background())

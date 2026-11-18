@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -714,15 +715,34 @@ func TestT2CancelledRequestKeepsAttachmentsUntilTheExchangeEnds(t *testing.T) {
 	}
 }
 
+// t5BarrierBound is the named bound on T5's barrier wait: both exchanges must be inside the
+// receiver's work (and their items in the forum) before the row gives up.
+const t5BarrierBound = 4 * time.Second
+
 // TestT5ConcurrentRequestorsDoNotCollideInTheForum (T5: I3, collision): two requestor agents call
-// one receiver concurrently. Each attaches a data item named data.bin with different contents, and
-// the handler returns the content. Each caller gets its own content back.
+// one receiver concurrently, both inside the exchange at the same time, each attaching a data item
+// named data.bin with different contents. The handler waits on a barrier (count 2, bounded by
+// t5BarrierBound) until both exchanges have arrived — so both items are in the forum at the same
+// time — then reads its path and returns the bytes. Each caller gets its own content back. The
+// collision is observed while it is real, not after one exchange has already archived.
 func TestT5ConcurrentRequestorsDoNotCollideInTheForum(t *testing.T) {
 	root := t.TempDir()
 	beta := newE2EAgent(t, root, "beta", nil)
+	var arrived int64
 	if err := beta.Capability(e2eEchoCap(), func(ctx context.Context, p json.RawMessage, c *CallContext) (any, error) {
 		if len(c.AttachmentPaths) != 1 {
 			return nil, &Error{Code: 1000, Message: "want 1 attachment path, got " + strconv.Itoa(len(c.AttachmentPaths))}
+		}
+		if atomic.AddInt64(&arrived, 1) < 2 {
+			// Wait, bounded by t5BarrierBound, until the other exchange has arrived: its B1 write
+			// is done, so both items are in the forum at the same time while the barrier is up.
+			deadline := time.Now().Add(t5BarrierBound)
+			for atomic.LoadInt64(&arrived) < 2 {
+				if time.Now().After(deadline) {
+					return nil, &Error{Code: 1000, Message: "the barrier never reached 2: the two exchanges were never in the forum at the same time"}
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
 		}
 		b, err := os.ReadFile(c.AttachmentPaths[0])
 		if err != nil {
@@ -1096,6 +1116,151 @@ func TestT15StopFiresTheCallbackDeadlineSignal(t *testing.T) {
 	}
 	if out.FinalStatus != "confirmed" {
 		t.Fatalf("final status: %q (want confirmed)", out.FinalStatus)
+	}
+}
+
+// t15bRowBound is the named row-level timer for T15b: if the row as a whole — the call, the stop,
+// and the assertions — runs past it, the row fails by name.
+const t15bRowBound = 10 * time.Second
+
+// TestE2ET15bCallbackThatIgnoresTheStopSignal (T15b: A6): the callback ignores its ctx and blocks
+// on a channel the test closes only after its assertions. Stop(context.Background(),
+// StopOptions{}) returns within 2*StopGrace+2, computed from the StopGrace in use; the outcome is
+// abandoned and carries the response and its attachment names (A7); no .con.json is written in the
+// peer's inbox; the outreq line is abandoned; the request attachment and its forum folder are gone
+// (C2 at abandon); and when the stubborn callback finally returns, no .con.json appears within
+// 500 ms — a late callback return resumes nothing.
+func TestE2ET15bCallbackThatIgnoresTheStopSignal(t *testing.T) {
+	stopGrace := time.Second
+	// The A6 bound is computed from the value in use: 2*StopGrace+2, so the failure message can
+	// name it.
+	t15bStopBound := 2*stopGrace + 2*time.Second
+
+	root := t.TempDir()
+	alpha := newE2EAgent(t, root, "alpha", func(o *Options) {
+		o.Config.StopGrace = stopGrace
+		o.Config.ConfirmTimeout = 60 * time.Second // the A3 deadline is 105s ahead: it never fires naturally
+	})
+	beta := newE2EAgent(t, root, "beta", nil)
+	if err := alpha.Capability(e2eEchoCap(), e2eEchoHandler); err != nil {
+		t.Fatalf("Capability(alpha): %v", err)
+	}
+	if err := beta.Capability(e2eEchoCap(), e2ePublishCap(map[string][]byte{"t15b.txt": []byte("the T15b attachment")}, nil)); err != nil {
+		t.Fatalf("Capability(beta): %v", err)
+	}
+	mustStart(t, alpha)
+	mustStart(t, beta)
+	e2eSee(t, alpha, "alpha", "beta")
+
+	// The row's own timer, t15bRowBound: every unbounded wait in the row is bounded by it, and if
+	// it fires the row fails by name, saying what it was waiting for.
+	cbStarted := make(chan struct{})
+	release := make(chan struct{}) // the test closes it only after its assertions
+	var exchangeRID RID            // set by the callback; readable after Request returns (the callback runs before it)
+	reqDone := make(chan Outcome, 1)
+	go func() {
+		out, _ := alpha.Request(startCtx(t), "beta", "echo", map[string]any{}, RequestOptions{
+			Timeout:     30 * time.Second,
+			Attachments: []Attachment{DataAttachment("t15b-req.bin", []byte("the T15b request attachment"))},
+			OnAttachments: func(ctx context.Context, rid RID, names, paths []string) error {
+				exchangeRID = rid
+				close(cbStarted)
+				<-release // ignore the ctx: the stubborn callback
+				return nil
+			},
+		})
+		reqDone <- out
+	}()
+	select {
+	case <-cbStarted:
+	case <-time.After(t15bRowBound):
+		t.Fatalf("the T15b row did not finish within %v (the row's own timer): the callback did not start", t15bRowBound)
+	}
+	stopErr := make(chan error, 1)
+	go func() { stopErr <- alpha.Stop(context.Background(), StopOptions{}) }()
+	stopT0 := time.Now()
+	select {
+	case err := <-stopErr:
+		if err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+	case <-time.After(t15bRowBound):
+		t.Fatalf("the T15b row did not finish within %v (the row's own timer): Stop did not return", t15bRowBound)
+	}
+	if elapsed := time.Since(stopT0); elapsed > t15bStopBound {
+		t.Fatalf("Stop took %v (want within %v: 2*%v+2s, computed from the StopGrace in use)", elapsed, t15bStopBound, stopGrace)
+	}
+	var out Outcome
+	select {
+	case out = <-reqDone:
+	case <-time.After(t15bRowBound):
+		t.Fatalf("the T15b row did not finish within %v (the row's own timer): the request did not resolve after stop", t15bRowBound)
+	}
+	// The outcome is abandoned and carries the response and its attachment names.
+	if out.FinalStatus != "abandoned" {
+		t.Fatalf("final status: %q (want abandoned: the callback outlived the A6 bound)", out.FinalStatus)
+	}
+	if out.Response == nil {
+		t.Fatal("the abandoned outcome has no response: A7 keeps it")
+	}
+	if exchangeRID == "" {
+		t.Fatal("the callback never ran: the rid is unknown")
+	}
+	if len(out.Attachments) != 1 || out.Attachments[0] != string(exchangeRID)+".res/t15b.txt" {
+		t.Fatalf("the abandoned outcome's attachments: %v (want [%s.res/t15b.txt]: A7 keeps the names)", out.Attachments, exchangeRID)
+	}
+	if out.AttachmentsError != "" {
+		t.Fatalf("the abandoned outcome has an attachments error: %q", out.AttachmentsError)
+	}
+	// No .con.json in the peer's inbox.
+	conPath := filepath.Join(root, "beta", "inbox", string(exchangeRID)+".con.json")
+	if _, err := os.Stat(conPath); err == nil {
+		t.Fatal("a .con.json was written in the peer's inbox: the abandoned path must not confirm")
+	}
+	// The outreq line in alpha's diarium is abandoned.
+	dr, err := ReadDiarium(filepath.Join(root, "alpha"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sawOutreq := false
+	for _, line := range dr.Lines {
+		if line.Event != "outreq" {
+			continue
+		}
+		var env ExchangeEnvelopes
+		if jerr := json.Unmarshal(line.EventData, &env); jerr != nil {
+			t.Fatalf("the outreq line does not parse: %v", jerr)
+		}
+		if env.FinalStatus != "abandoned" {
+			continue
+		}
+		var reqFile RequestFile
+		if jerr := json.Unmarshal(env.Req, &reqFile); jerr != nil {
+			t.Fatalf("the outreq line's req envelope does not parse: %v", jerr)
+		}
+		if reqFile.Header.RID == exchangeRID {
+			sawOutreq = true
+		}
+	}
+	if !sawOutreq {
+		t.Fatal("no outreq line with final status abandoned for the exchange in alpha's diarium")
+	}
+	// The request attachment file and its forum folder are gone (C2 at abandon).
+	if _, err := os.Stat(filepath.Join(root, "forum", string(exchangeRID)+".req", "t15b-req.bin")); err == nil {
+		t.Fatal("the request attachment file still exists: C2 deletes it at abandon")
+	}
+	if entries, _ := os.ReadDir(filepath.Join(root, "forum", string(exchangeRID)+".req")); err == nil && len(entries) > 0 {
+		t.Fatalf("the <rid>.req/ forum folder is not empty after the abandon: %d entries", len(entries))
+	}
+	// The stubborn callback finally returns: no .con.json appears within 500 ms.
+	close(release)
+	lateBound := 500 * time.Millisecond // named bound
+	deadline := time.Now().Add(lateBound)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(conPath); err == nil {
+			t.Fatal("a .con.json appeared after the late callback return: a late return must resume nothing")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

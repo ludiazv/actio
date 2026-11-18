@@ -755,6 +755,35 @@ func TestRecvCode109AttachmentEscapesForum(t *testing.T) {
 	})
 }
 
+// TestRecvCode109PendingRequestAfterRequestorGaveUp (H: H1 + C1, the pending path): a <rid>.json
+// that lists <rid>.req/gone.bin is already in the inbox when the receiver starts, and there is no
+// forum folder. The requestor has already given up — the fixture is a raw envelope written
+// directly, with no requestor involved. The receiver picks the request up at start and rejects it
+// with 109; the handler is never called.
+func TestRecvCode109PendingRequestAfterRequestorGaveUp(t *testing.T) {
+	tt := newRecvTest(t, 5*time.Second)
+	tt.registerEcho()
+	rid := tt.newRID()
+	tt.writeRequestWithAttachments(t, rid, "echo", json.RawMessage(`{}`), []string{string(rid) + ".req/gone.bin"})
+	// The requestor that gave up deleted its forum folder: remove the (empty) harness one so the
+	// fixture matches the scenario — the file is gone and so is the folder that held it.
+	if err := os.Remove(tt.st.folders.forum); err != nil {
+		t.Fatal(err)
+	}
+	tt.start()
+	b := tt.readResponse(t, rid)
+	er := tt.errorResult(t, b)
+	if !b.Error || er.Code == nil || *er.Code != CodeAttachmentUnavailable {
+		t.Fatalf("want code 109 for the pending request, got %+v", er)
+	}
+	if !strings.HasPrefix(er.Msg, "attachment_unavailable:") {
+		t.Fatalf("want msg starting attachment_unavailable:, got %q", er.Msg)
+	}
+	if tt.calls() != 0 {
+		t.Fatalf("the handler ran %d times, want 0", tt.calls())
+	}
+}
+
 // --- the normal exchange and the response-once rules ---------------------------
 
 func TestRecvNormalExchangeConfirmed(t *testing.T) {
