@@ -101,8 +101,13 @@ Schemas, and they are used on both sides:
   completed, the contract did not).
 
 The handler receives `(params, ctx)`, where `ctx` carries `rid`, `src`, an `AbortSignal` (a cancellation, or
-your own `stop()`), the request's `attachments` as `forum`-relative paths, and
-`ctx.publishAttachment(name, data)` to return a file. Return the result, or throw `ActioError(code, msg)`
+your own `stop()`), the request's `attachments` as `forum`-relative names (`<rid>.req/<name>`), the same
+files resolved to absolute paths as `attachmentPaths`, and
+`ctx.publishAttachment(item)` to return a file. It accepts the same item shapes as `request()` —
+`{ name, data }` with `data` as bytes or a sync/async generator — writes to `forum/<rid>.res/<name>` and
+returns that forum-relative name. It fails (writing nothing) on a name that breaks the containment rule
+(`..`, absolute, backslash, NUL, empty segment) and on a name already published in this exchange; the
+generator runs inside the handler's own time. Return the result, or throw `ActioError(code, msg)`
 for a **capability** error (`code ≥ 1000`); the peer receives it as an error response (`error: true`, the
 `{ code, msg, details }` in `result`) and the exchange still confirms. Names must be unique per agent, and
 they are also the names peers call you by.
@@ -116,13 +121,45 @@ To check a payload against a capability you discovered **before** calling it, us
 ```ts
 const outcome = await alpha.request("echo", "echo", { text: "hello" }, {
   timeout: 60,          // seconds; 0 waits forever (until the peer answers or `signal` aborts)
-  attachments: ["/tmp/report.pdf"],   // copied into `forum` under their basename
+  attachments: [
+    "/tmp/report.pdf",                        // a local file: copied under its basename, into <rid>.req/
+    { path: "/tmp/data.csv", name: "data.csv" }, // an explicit forum-relative name
+    { name: "digest.txt", data: bytes },        // generated: bytes …
+    { name: "live.log", data: gen },           // … or a sync/async generator returning bytes (the function itself)
+  ],
+  onAttachments: copyAttachmentsTo("/home/me/my-copies"), // an absolute path: "~" is not expanded
   signal: controller.signal,          // cancels: writes the cancellation envelope
 });
 ```
 
+**Attachments.** Each item is written to `forum/<rid>.req/<name>` (atomically) *before* the request
+envelope, and the envelope lists those `<rid>.req/<name>` paths. A refused item — a bad or duplicate
+name, a missing file, a failing generator — rejects the call locally and removes everything the call
+wrote, so nothing is left behind. The receiver answers a request whose listed attachments are not
+regular files in `forum` with the error code **109** (`attachment_unavailable`) before any work starts.
+
+When the response lists attachments, `onAttachments(paths, { rid, names, signal })` is awaited — the
+absolute forum-resolved paths, in the response's order — **strictly before** the confirmation is
+written: the files are still there when the callback runs. There is no cutoff: the library waits for
+the callback however long it takes, but `signal` is fired at `response.ts + confirmTimeout − 15 s`
+(`ATTACHMENTS_DEADLINE_MARGIN_MS`) as a warning — past `confirmTimeout` the receiver archives and
+deletes the files even unconfirmed — and a `stop()` fires it immediately. A callback that throws is
+logged and recorded in `outcome.attachmentsError`; the confirmation goes on as usual.
+`copyAttachmentsTo(dir)` is the ready callback: it copies each attachment to `<dir>/<rid>/<name>`,
+where `<name>` is the forum-relative name as listed — including its `<rid>.res/` prefix — so a
+published `report.bin` lands at `<dir>/<rid>/<rid>.res/report.bin` (creating folders); it tries every
+file, then throws one error naming the ones it could not copy; the library never deletes the copies.
+
+One caution (C4): the protocol guarantees nothing about the response attachments **after** the
+confirmation — by the protocol's own order the receiver deletes them (A4) before the requestor
+consumes the result (B5 after B3), and in practice the caller only wins that race. The callback is
+the way to consume them while they exist; `outcome.attachments` is a record of what was listed, not
+a handle to files that are guaranteed to survive.
+
 `outcome.finalStatus` is `"confirmed"`, `"cancelled"` or `"abandoned"`; `response` is present whenever a
-response was received and confirmed. A peer's failure is not an exception: it arrives as a response with
+response was received and confirmed; `outcome.attachments` lists the forum-relative names the captured
+response listed (`[]` when it listed none) and `outcome.attachmentsError` carries the callback's error
+when it had one. A peer's failure is not an exception: it arrives as a response with
 `error: true` and the `{ code?, msg, details? }` payload in `result` — an error **answer** is still an
 answer. Two things throw instead:
 
@@ -132,8 +169,10 @@ answer. Two things throw instead:
 
 `agent.command(dst, name, params?)` sends a command instead of a request and resolves with the envelope's
 `rid`: commands are never answered and cannot be cancelled. The four built-ins are `ping` (republish),
-`enable` (`{ enabled }`, which sets or clears `disabled` in `spec.json`), `stop` (`{ force }`) and `restart`
-(`{ delay, force }`); a peer you do not list in `acceptsCommandsFrom` cannot send you any of them.
+`enable` (`{ enabled }`, which sets or clears `disabled` in `spec.json`), `stop` (`{ force }`) and
+`restart` (`{ delay, force }`, with `delay` in seconds clamped to `0…60` — a commander cannot keep the
+agent down for as long as it likes); a peer you do not list in `acceptsCommandsFrom` cannot send you any of
+them.
 
 ## Who can I talk to
 
@@ -220,8 +259,22 @@ therefore one storage behavior.
 ## Stopping
 
 `stop()` is graceful: in-flight work gets `stopGrace` to finish (handlers may still issue calls), then the
-remaining inbound exchanges are answered with code 300 and archived, outbound ones are abandoned, and the
-agent publishes `inactive` and announces. `stop({ force: true })` skips only the grace wait, not the order.
+remaining inbound exchanges are answered with code 300; the stop then waits up to one second for the
+confirmation (or cancellation) of every answered exchange — so a caller can still read its 300 answer —
+and archives them. Once the requestor itself is stopped (the last shutdown step), it refuses new
+`request()` and `command()` calls with `ActioCallError` ("the agent is stopping") — before a byte is
+written — and a request whose attachment items are still being written when the stop starts ends
+`abandoned` (its exchange is not tracked and gets no watcher); a command whose envelope write was
+already running keeps its envelope and its `outreq` sent line (the peer may already be processing it). Outbound exchanges are abandoned; a running attachments callback gets its
+deadline signal fired and at most `stopGrace` to finish. A completion whose callback returns within the
+bound goes on as normal and confirms (one owner per exchange, decided once at the post-callback check);
+when the bound runs out, the exchange is abandoned the way an outstanding request ends at stop (`outreq`
+`abandoned`, its request attachments deleted, NO confirmation, the call resolves `abandoned` keeping the
+captured response and attachments), and a callback that ignores its signal cannot make the stop wait past
+the bound — its late return is ignored. The agent then publishes `inactive`
+and announces. Every
+step is guarded: a failing step is logged and the steps after it still run, so `inactive` is written
+whatever happened. `stop({ force: true })` skips only the grace wait, not the order.
 `fail(message)` is terminal (`error` + announce). A stopped agent keeps its `diarium.jsonl` readable.
 
 ## Not in this version

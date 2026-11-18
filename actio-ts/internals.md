@@ -7,7 +7,7 @@ the decisions behind it, and how to run the tests and the release. If you are **
 
 ## 1. The shape of the code
 
-Sixteen source modules and two generated ones, about 2 700 lines outside `src/generated/`, and 21 test files.
+Seventeen source modules and two generated ones, about 4 000 lines outside `src/generated/`, and 26 test files.
 Every statement below names the file it comes from: the code and its tests are the specification, and this
 document is the map to them.
 
@@ -20,6 +20,7 @@ src/status.ts         self-publication: spec.json, status.json, the announce fil
 src/discovery.ts      the folder scan, the callability rules 1–8, the Agmen view
 src/watch.ts          one event-driven folder watcher: fs.watch events trigger a folder scan
 src/io.ts             atomic JSON writes, JSONL appends, small fs helpers, the sync write hooks
+src/attachments.ts    the D-25 attachment helpers: the containment rule, name/data resolution, the copy helper
 src/sync.ts           the sync providers: none, delay, fsync+delay, mutagen
 src/diarium.ts        append + typed event builders + the read-only view of a diarium file
 src/validate.ts       Ajv validators over the embedded schemas, the rules schemas cannot express
@@ -84,16 +85,48 @@ its own inbox too (B2).
 
 1. heartbeat and any pending scan off;
 2. the grace wait — only for in-flight **work** (`stopGrace`, polled), and the requestor is deliberately
-   **not** stopped yet, so a handler may still issue a request and receive its answer;
-3. `receiver.stop()`: every accepted, unanswered request is answered with code **300**, and exchanges that
-   already have a response are archived;
-4. `requestor.stop()`: whatever is still in B2 is abandoned (`outreq` `abandoned`);
+   **not** stopped yet, so a handler may still issue a request and receive its answer; the requestor's
+   refusal (R4-14) starts at step 4, where `requestor.stop()` sets its `stopped` flag;
+3. `receiver.stop()`: every accepted, unanswered request is answered with code **300**; the stop then
+   waits at most one second for the confirmation (or cancellation) of every answered exchange — read from
+   the own inbox, schema-validated and header-checked by body key, since the watcher is already closed —
+   and archives them with the normal rule (a 300 confirmed in that window ends `confirmed`, not
+   `completed`);
+4. `requestor.stop()`: whatever is still in B2 is abandoned (`outreq` `abandoned`); a running
+   attachments callback gets its deadline signal fired, and the in-flight completions get at most
+   `stopGrace`. The requestor then refuses every new `request()`: before a byte is written if the stop
+   has begun, and a request whose attachment items are still being written when the stop starts ends
+   `abandoned` through the abandon path — not registered in `exchanges`, no watcher, so the stop's
+   loops never see it (R4-14). **One owner per exchange, decided once:** a `complete()` whose callback has returned
+   checks `ex.done || ex.stoppedOut` (not `this.stopped`) and, if neither is set, sets
+   `ex.committed` synchronously and owns the exchange to the end — it confirms, cleans up, and
+   `finish()`es with its own status, so a callback that returns within the bound confirms as usual;
+   the stop's bound-end loop abandons only what nobody owns (neither `done` nor `committed`), the way
+   an outstanding request ends at stop (`outreq` `abandoned`, the `<rid>.req/` cleanup, NO confirmation,
+   the call resolves `abandoned` keeping the captured response and attachments), and a callback that
+   ignores its signal cannot make the stop wait past the bound — its late return is ignored (the stop
+   paths set `ex.stoppedOut` **before their first await**, so a callback that returns while the
+   abandon is in flight sees the flag and writes nothing). `stop()` then runs the **committed-I/O
+   wait**: every committed completion that has not finished yet is awaited — its bound is the file
+   I/O itself, no user code runs in between — so after `stop()` returns the stopped agent writes
+   nothing more. A response captured while an abandon is in flight (the stop's first phase, a
+   give-up, a D-22 watch error) does not run the callback at all: `complete()` checks
+   `ex.done || ex.stoppedOut` BEFORE the callback too, so no user code runs for an exchange that is
+   already claimed and ends `abandoned` (R4-12); the `stopped` flag read at controller creation
+   remains as defense in depth (it is set before the firing loop, and the requestor is rebuilt at
+   every `start()`, so the flag never leaks across a restart);
+
+The stop's phase bounds, in order: the agent's grace wait is at most `stopGrace` (step 2); the
+receiver's confirmation wait is `STOP_CONFIRM_WAIT_MS` (1 s, step 3); the requestor's callback phase is
+at most `stopGrace`, plus the committed-I/O wait of step 4; then C1.
 5. **C1**: `status.json` → `inactive`, then the announce (delayed as always), and `sync.flush()` before C1
    completes, so the last writes reach the shared tree. **C2** closes the watchers and drops the in-memory
    view and bookkeeping.
 
-`force: true` skips the grace wait and nothing else. `restart` (D-10) archives the command, stops honouring
-`force`, waits `delay` seconds, then starts fresh **in process**: the registrations survive, a `disabled`
+Every step after the grace wait is guarded: a failing step is logged and the steps after it still run, so
+C1 is written whatever failed before. `force: true` skips the grace wait and nothing else. `restart` (D-10)
+archives the command, stops honouring `force`, waits `delay` seconds — **clamped to 0…60**
+(`RESTART_DELAY_MAX_SECONDS`) — then starts fresh **in process**: the registrations survive, a `disabled`
 set by `enable` does not. `fail(message)` is terminal: `error` + announce, no recovery path.
 
 ## 5. The lanes
@@ -104,19 +137,39 @@ matches it), and runs A0 asynchronously so acceptance never blocks the dispatche
 check table **in order**, answering with the first failure found: 100 (unknown capability), 101
 (`disabled`), 102/103 (callability), 105 (parameters), 106 (namespaces — against the requestor's spec **as
 discovered**, before the callability filter; an unknown requestor skips 106), 107 (at `max_parallel`:
-reject, no queue), 108 (expired). **104 is not implemented.** Then A1 runs the handler with an
-`AbortSignal`, A2 writes the response and waits for the confirmation under `confirmTimeout`, A3 handles a
-cancellation (abort the work, answer the cancellation), A4 archives: the `inreq` line first, then the
-envelope removals.
+reject, no queue), 108 (expired), and **109** (a listed request attachment that is not an existing
+regular file in `forum` — bad name, missing, or a directory; checked before any work starts, which also
+covers a request picked up after its requestor gave up and deleted the files). **104 is not
+implemented.** Then A1 runs the handler with an `AbortSignal`; the handler context carries the listed
+names, the same files as forum-resolved `attachmentPaths`, and `publishAttachment(item)` (the D-25 item
+shapes: `{ name, data }` with bytes or a sync/async generator; it writes to `forum/<rid>.res/<name>`,
+refuses a containment-breaking or already-published name, and a failing generator writes nothing). A2
+writes the response and waits for the confirmation under `confirmTimeout`, A3 handles a cancellation
+(abort the work, answer the cancellation), A4 archives: the `inreq` line first, then the envelope
+removals, then the published response attachments and the `<rid>.res/` folder (a cancellation or an
+error response does not keep them).
 
-**Lane B — outbound** (`requestor.ts`). B1 copies attachments into `forum` first, then writes the request
-(self-validated, I-2). B2 watches the destination inbox (D-18: one watcher per destination, reference
+**Lane B — outbound** (`requestor.ts`). B1 writes the attachment **items** to `forum/<rid>.req/<name>`
+first (each atomically, in list order), then writes the request (self-validated, I-2) listing those
+`<rid>.req/<name>` paths. A refused item — bad or duplicate name, missing file, failing generator —
+removes everything the call wrote (the files and the `<rid>.req/` folder) and rejects before the
+envelope exists. B2 watches the destination inbox (D-18: one watcher per destination, reference
 counted by outstanding rids, released exactly once per exchange) and reacts to a `<rid>.res.json` event;
-the header of anything captured is compared to the request (D-11) and a mismatch is ignored and logged. B3
-writes the confirmation, but only after checking that the request file still exists (D-13 — if the peer
-archived us, the `outreq` line records the final status and no confirmation is written). B4 writes the
+the header of anything captured is compared to the request (D-11) and a mismatch is ignored and logged.
+On a captured response, B3 runs the `onAttachments` callback **first** (A2 — strictly before the
+`outreq` line and the confirmation; the library awaits it without a cutoff, but fires `info.signal` at
+`response.ts + confirmTimeout − 15 s` and a `stop()` fires it immediately; a failing callback is logged
+and recorded in `outcome.attachmentsError`, never stopping the protocol; when the callback returns,
+`complete()` commits the exchange (one owner, decided once) and owns it to the end — a `stop()` takes
+only what nobody owns: when the `stopGrace` bound runs out with the callback still running, the
+exchange is abandoned — `outreq` `abandoned`, the C2 cleanup, no confirmation, the call resolves
+`abandoned` keeping the captured response and attachments — and the callback's late return is ignored
+(A6, R4-1, rework 2)), then the confirmation —
+but only after checking that the request file still exists (D-13 — if the peer archived us, the `outreq`
+line records the final status and no confirmation is written). B4 writes the
 cancellation and waits `cancelWaitTimeout` for the cancellation response before abandoning (D-6;
-`timeout: 0` waits forever, or until `signal`). B5 deletes the attachments it published.
+`timeout: 0` waits forever, or until `signal`). B5 deletes the request items and the `<rid>.req/`
+folder (the cancellation path deletes nothing — only the completion and the give-up do).
 
 **Lane D — commands.** `D0` decides synchronously whether this `src` may command us and whether the name is
 known; a command name is never advertised. Accepted commands go to a queue drained **one at a time in rid
@@ -141,9 +194,10 @@ announce file only on active↔non-active changes plus `enable`, `ping` and the 
   the reason a peer ignores it.
 - **Appends** go through `appendJsonl`; the diarium validates its own line before appending (a bad line is
   a bug in this package, so it throws rather than corrupting the log).
-- **Malformed input is survivable**: a file that fails validation is ignored, and the receiver logs
-  `ignored <path>: <first ajv error>` once per `(path, mtime)` (D-15). Duplicate agent ids: the first folder
-  in lexical order wins, the rest are logged and ignored (D-3). Duplicate rids are ignored (D-5).
+- **Malformed input is survivable**: a file that fails validation — including one that is not even valid
+  UTF-8 (I-12, strict per RFC 8259 §8.1) — is ignored, and the receiver logs `ignored <path>: <first ajv
+  error>` once per `(path, mtime)` (D-15). Duplicate agent ids: the first folder in lexical order wins, the
+  rest are logged and ignored (D-3). Duplicate rids are ignored (D-5).
 - **Sync hooks** run after every write (delay, optional fsync of the file and the folder, mutagen flush).
 
 ## 7. Discovery and callability
@@ -216,7 +270,7 @@ Where the protocol leaves room, this implementation decided; each choice is obse
 | D-6 | requestor timeout: `> 0` → cancel at expiry, wait up to `cancelWaitTimeout` for the response, then abandon; `0` → wait forever (or until `signal`) |
 | D-7 | optional A0 checks implemented: 105 (parameters), 106 (namespaces — against the requestor's spec as **discovered** by the last scan, before the callability filter; an unknown requestor skips 106), 107 (reject, no queue), 108 (expired); **104 not implemented** |
 | D-8 | busy iff ≥ 1 inbound exchange (A1/A2/A3) or ≥ 1 outbound in B2; written immediately on change; the heartbeat republishes with a fresh `datetime`; the diarium `status` event only on change; the announce file only on active↔non-active changes, `enable`, `ping`, steps 3/C1 |
-| D-9 | stop order: heartbeat/scan off → grace (handlers may still issue requests) → `receiver.stop()` (abort + 300 + archive) → `requestor.stop()` (abandon) → C1 → C2; a stop during `start()` leaves nothing armed |
+| D-9 | stop order: heartbeat/scan off → grace (handlers may still issue requests) → `receiver.stop()` (abort + 300 + archive) → `requestor.stop()` (abandon; from step 4 the requestor refuses new requests AND commands, R4-14/R4-16) → C1 → C2; a stop during `start()` leaves nothing armed |
 | D-10 | restart: archive → stop (honouring `force`) → wait `delay` → start fresh in-process; a `disabled` set by `enable` does not survive |
 | D-11 | a `.can`/`.res`/`.con` envelope whose header differs from the tracked request (except `datetime`) is ignored and logged; the same check applies to the responses the requestor captures |
 | D-12 | a non-error result that breaks the peer's `result` schema ends the exchange as `ActioResultError` (the exchange itself is already confirmed on both sides); cancellation responses (`result: null`) are exempt |
@@ -230,29 +284,38 @@ Where the protocol leaves room, this implementation decided; each choice is obse
 | D-20 | *(superseded 2026-11-14)* `src/generated/` was git-ignored and rebuilt by `npm run gen` before every build/test. It is now **committed** and gated by `gen:check`: a published package cannot regenerate it (§2) |
 | D-21 | a bad `ACTIO_SYNC`/env value is a configuration error at `start()` — never at construction |
 | D-22 | a watch error on the own inbox or `nuntium` is fatal: `log` (`watch lost <dir>: <code>`) + `fail()`; a destination watch error abandons the requestor's exchanges there (the agent stays up) |
+| D-25 | **Attachments: items in, paths out; unique forum names; availability checked at acceptance; the requestor's attachments callback runs strictly before the confirmation.** The API has four parts, one per direction. **Outbound items (request and response):** `attachments` takes *items* — a bare local path, `{ path, name? }`, or `{ name, data }` with `data` as bytes or a sync/async generator (I1); request items are written to `forum/<rid>.req/<name>` *before* the request envelope, which lists those paths (I3) — the rid prefix makes the names unique across the team, so two agents attaching `data.bin` can no longer overwrite each other; a refused item (bad/duplicate name, missing file, failing generator, caller cancellation) removes everything the call wrote and rejects locally, before the envelope exists (I4). **Availability at acceptance:** the receiver answers a request whose listed attachments are not regular files in `forum` with the *required* code 109 `attachment_unavailable` before any work starts (H1) — a request picked up after its requestor gave up is an error answer, not a handler running on missing files; 109 is a normal error response and the exchange still confirms. **Inbound to the handler:** the context carries `attachments` (forum-relative, as before) and `attachmentPaths` (resolved inside `forum`, in list order, H2); `publishAttachment(item)` (I5) writes to `forum/<rid>.res/<name>`, refuses containment-breaking and duplicate names, and a failing generator writes nothing; the archive deletes the `<rid>.res/` folder with its files, also for cancelled and errored exchanges (C3); completion and give-up delete the `<rid>.req/` folder with its files (B5/C2); a cancellation deletes nothing. **The requestor's callback:** `request()` takes `onAttachments(paths, { rid, names, signal })`, awaited **strictly before** the `outreq` line and the confirmation (A1/A2), so the files are still in `forum` when it runs; it is not called for cancelled requests or a response with no attachments; there is no cutoff — the library awaits it however long it takes (A5) — but `signal` fires at `response.ts + confirmTimeout − 15 s` (`ATTACHMENTS_DEADLINE_MARGIN_MS`, a module constant, not a config key; A3) and a `stop()` fires it immediately and waits at most `stopGrace` for in-flight completions. One owner per exchange, decided once: a `complete()` whose callback returned sets `ex.committed` and owns the exchange to the end, so a callback that returns within the bound confirms as usual; the stop takes only what nobody owns (neither `done` nor `committed`) and abandons it the way an outstanding request ends at stop — `outreq` `abandoned`, the C2 cleanup, NO confirmation, the call resolves `abandoned` keeping the captured response and attachments — and `stop()` then awaits the committed completions (the committed-I/O wait, bounded by the file I/O itself), so a stopped agent writes nothing after it returns; a callback that ignores its signal cannot make the stop wait past the bound (its late return is ignored) (A6, R4-1, rework 2); a handler's request started during the grace is confirmed as usual (D-9 step 2), but from step 4 on the requestor refuses new `request()` calls with "the agent is stopping" — before a byte is written — and a request whose items are still being written when the stop starts ends `abandoned` with no tracked exchange and no watcher (R4-13 closes the p6 shape, making the old Y1 mutant unreachable; R4-14); commands are refused the same way from step 4 on (R4-16) — a command whose envelope write was already running keeps its envelope and its `outreq` sent line, because the peer may already be processing it; a failing callback is logged, recorded in `outcome.attachmentsError`, and the confirmation goes on (A4); `outcome.attachments` lists what the captured response listed, `[]` when none (A7); `copyAttachmentsTo(dir)` is the ready callback (A8). The one containment rule (no `..`/`.`/empty segments, no absolute, no `\`, no NUL) is a single shared function for the requestor, the receiver, and the callback (I2/C1). The `restart` delay is clamped to 0…60 s (B1); protocol files are read as strict UTF-8 — an invalid byte makes the file ignored, not repaired (B4); the diarium announce line is appended before the announce file (B2, workflow D2); `stop()` is guarded step by step and writes `inactive` whatever failed (A2); after the code-300 responses it waits at most one second for the confirmation of every answered exchange, so a 300 is read, not archived away (A1, lane C) |
 
 Implementation rules the code adds: **I-1** the mutagen `onError` hook; **I-2** every written file is
 self-validated before writing; **I-3** `CapabilityEntry.compiled` (D-19 registration) and
 `ReceiverHooks.peerSpec` (I-11); **I-4** D-12 validated in `agent.request()`; **I-5** `announce()` takes two
-folders; **I-6** exactly 100 s → `degraded`; **I-7** a captured base64 (encrypted) response body is treated
-as received: the exchange is confirmed and `request()` resolves `confirmed` with `response: undefined`;
-**I-8** no `dst` check at A0/D0 (the inbox is the address); **I-9** `namespaces` admits `null` items;
-**I-10** one sync provider per process; **I-11** the `peerSpec` hook. Deferred: a shared protocol-version
+folders, and its diarium line is appended **before** the announce file (workflow D2); **I-6** exactly 100 s →
+`degraded`; **I-7** a captured base64 (encrypted) response body is treated as received: the exchange is
+confirmed and `request()` resolves `confirmed` with `response: undefined`; **I-8** no `dst` check at A0/D0
+(the inbox is the address); **I-9** `namespaces` admits `null` items; **I-10** one sync provider per
+process; **I-11** the `peerSpec` hook; **I-12** protocol files are read as **strict UTF-8** (RFC 8259
+§8.1: a file with an invalid byte is ignored like any non-conforming file, never silently repaired);
+**I-13** the attachments deadline margin is a named constant (`ATTACHMENTS_DEADLINE_MARGIN_MS`, 15 s),
+not a config key; **I-14** `stop()` waits at most one second (`STOP_CONFIRM_WAIT_MS`) for the confirmation
+of the exchanges it just answered. Deferred: a shared protocol-version
 constant (the version string is written where it is needed).
 
 Mechanical limits that follow from the above: no housekeeping of any kind (D-16); no polling fallback for
-change notifications; one sync provider per process; during lane C an inbound exchange is archived without
-waiting for the client's confirmation, so its final status is `completed` or `confirmed` depending on whether
-the confirmation had arrived when `receiver.stop()` ran; hand-written envelopes (test/debug tooling) only
-need to match the schema shapes — nothing decodes a `rid` as a ULID.
+change notifications; one sync provider per process; during lane C an inbound exchange is archived after
+the bounded confirmation wait of `receiver.stop()` (I-14), so its final status is `confirmed` when the
+client confirmed in that window and `completed` otherwise; hand-written envelopes (test/debug tooling)
+only need to match the schema shapes — nothing decodes a `rid` as a ULID.
 
 ## 13. Tests
 
 ```
-test/unit/      301 tests: every module, with a fake clock and a temp root; the CLI included
+test/unit/      348 tests: every module, with a fake clock and a temp root; the CLI included
+                (the D-25 attachment suites: attachments, requestor-attachments, receiver-attachments)
 test/vectors/   111 protocol samples under <schema>/{valid,invalid}, one test() per schema folder —
                 an unknown or missing folder fails the suite, so a new schema cannot slip in untested
-test/e2e/        29 tests: multi-agent scenarios E1–E21 in one process, plus a child-process run
+test/e2e/       41 tests: multi-agent scenarios E1–E21 in one process, the D-25 attachment scenarios
+                (incl. the outside-consumer run that uses only the public API),
+                plus a child-process run
 test/blackbox/  an independent run: 19 scenarios
 ```
 
