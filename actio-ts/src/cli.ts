@@ -1,5 +1,6 @@
 // `actio` CLI: ls, diarium, call, cmd, broadcast, validate. Reads ACTIO_DIR/ACTIO_SYNC.
 import { readFile } from "node:fs/promises";
+import { realpathSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { loadConfig } from "./config.js";
@@ -364,6 +365,18 @@ function validateDiarium(c: Call, raw: string): number {
   return 0;
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+// Entry through a possibly-symlinked path: Node resolves the module to its REAL path, so a
+// symlinked `argv[1]` is resolved to its target before the comparison (without this, the CLI
+// exits 0, silently, when started through a symlink).
+const entry = process.argv[1] ?? "";
+let entryUrl = "";
+if (entry !== "") {
+  try {
+    entryUrl = pathToFileURL(realpathSync(entry)).href;
+  } catch {
+    entryUrl = ""; // argv[1] is not a resolvable file: not the entry point
+  }
+}
+if (import.meta.url === entryUrl) {
   process.exitCode = await main(process.argv.slice(2));
 }
