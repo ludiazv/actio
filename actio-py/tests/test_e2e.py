@@ -2153,7 +2153,7 @@ class E2ETest(ActioTestCase):
                 BETA,
                 "readatt",
                 {},
-                attachments=items,  # type: ignore[arg-type]  # the agent's `request` is not D-25's `attachments` type yet
+                attachments=items,
             )
         )
         rid = await self._rid_of(root, BETA, CALL_BOUND)
@@ -2202,7 +2202,7 @@ class E2ETest(ActioTestCase):
                 "cancelread",
                 {},
                 cancel=cancel,
-                attachments=items,  # type: ignore[arg-type]  # the agent's `request` is not D-25's `attachments` type yet
+                attachments=items,
             )
         )
         rid = await self._rid_of(root, BETA, CALL_BOUND)
@@ -2243,7 +2243,7 @@ class E2ETest(ActioTestCase):
                 BETA,
                 "readatt",
                 {},
-                attachments=a_items,  # type: ignore[arg-type]  # D-25 items, the agent's type not updated
+                attachments=a_items,
             )
         )
         c2 = asyncio.ensure_future(
@@ -2251,7 +2251,7 @@ class E2ETest(ActioTestCase):
                 BETA,
                 "readatt",
                 {},
-                attachments=g_items,  # type: ignore[arg-type]  # D-25 items, the agent's type not updated
+                attachments=g_items,
             )
         )
         # the two calls run concurrently from their `ensure_future`; each outcome is bounded on its own

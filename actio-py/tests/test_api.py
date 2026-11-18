@@ -187,7 +187,8 @@ class AgentSurfaceTest(unittest.TestCase):
     def test_request_and_command_signatures(self) -> None:
         self.assertEqual(positional(actio.ActioAgent.request), ["dst", "name", "params"])
         self.assertEqual(
-            keyword_only(actio.ActioAgent.request), {"timeout", "attachments", "cancel"}
+            keyword_only(actio.ActioAgent.request),
+            {"timeout", "attachments", "on_attachments", "cancel"},
         )
         self.assertEqual(parameters_of(actio.ActioAgent.command), ["dst", "name", "params"])
         self.assertEqual(keyword_only(actio.ActioAgent.stop), {"force"})
@@ -483,7 +484,7 @@ class OutsideConsumerTest(unittest.IsolatedAsyncioTestCase):
                 "beta",
                 "readatt",
                 {},
-                attachments=items,  # type: ignore[arg-type]  # D-25 items; the agent's `request` type is not updated
+                attachments=items,
             )
         )
         inbox = root / "beta" / "inbox"
