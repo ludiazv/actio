@@ -47,12 +47,16 @@ export type ActioEvent =
   | { event: "log"; message: string }
   | { event: "ignored"; path: string; reason: string };
 
-/** Capability error thrown by a handler; `code >= 1000` per *Acceptance errors*. */
+/** Capability error thrown by a handler; `code >= 1000` per *Acceptance errors* (codes 1–999 are
+ * the protocol's, so a lower code would pose as an acceptance error: refused at construction). */
 export class ActioError extends Error {
   readonly code: number;
   readonly details?: unknown;
   constructor(code: number, message: string, details?: unknown) {
     super(message);
+    if (!Number.isInteger(code) || code < 1000) {
+      throw new Error(`ActioError: code must be an integer >= 1000 (the protocol owns 1-999), got ${String(code)}`);
+    }
     this.name = "ActioError";
     this.code = code;
     this.details = details;
@@ -122,19 +126,52 @@ export interface AgentOptions {
   config?: Partial<ActioConfig>;
 }
 
+/** One attachment item (D-25, I1): a local file (a path, with an optional `name` that defaults to
+ * the file's basename), data (a `name` plus bytes), or generated data (a `name` plus a function
+ * that returns the bytes, synchronously or asynchronously). */
+export type AttachmentItem =
+  | string
+  | { path: string; name?: string }
+  | { name: string; data: Uint8Array | (() => Uint8Array | Promise<Uint8Array>) };
+
+/** What the attachments callback (A1) learns about the exchange; `signal` is the deadline (A3). */
+export interface AttachmentsInfo {
+  rid: string;
+  /** The forum-relative names of the response attachments, in response order. */
+  names: string[];
+  /** Fires at `response.ts + confirmTimeout − the margin`; only a warning (the archive may delete
+   * the files past `response.ts + confirmTimeout`, confirmed or not). */
+  signal: AbortSignal;
+}
+
+/** The per-request callback that reads or copies the response attachments (A1/A2). May be sync or
+ * async; the library awaits it either way. */
+export type AttachmentsCallback = (paths: string[], info: AttachmentsInfo) => void | Promise<void>;
+
 /** Options of `agent.request(...)`. */
 export interface RequestOptions {
   /** Requestor timeout in seconds; 0 = wait forever unless `signal` aborts (D-6). */
   timeout?: number;
-  /** Filesystem paths of files to copy into `forum` under their basename (B1). */
-  attachments?: string[];
+  /** The request attachments (D-25, I1/I3): each item is written to `forum/<rid>.req/<name>`
+   * before the request file, and the envelope lists `<rid>.req/<name>`. A bare path keeps working.
+   * Names must pass the containment rule and be unique within the call; a refusal is a local error
+   * and nothing is written. */
+  attachments?: AttachmentItem[];
+  /** Called with the response attachments while they are still in `forum`, strictly before the
+   * confirmation (A1/A2). */
+  onAttachments?: AttachmentsCallback;
   signal?: AbortSignal;
 }
 
-/** Result of `agent.request(...)`; `response` is present whenever one was received and confirmed. */
+/** Result of `agent.request(...)`; `response` is present whenever one was received and confirmed.
+ * `attachments` lists the forum-relative names the captured response carried (in order, `[]` when
+ * there is none); `attachmentsError` holds the attachments callback's error message, when one had
+ * one (A4/A7). */
 export interface RequestOutcome {
   finalStatus: "confirmed" | "cancelled" | "abandoned";
   response?: ResponseBody;
+  attachments: string[];
+  attachmentsError?: string;
 }
 
 /** Context passed to a capability handler. */
@@ -142,10 +179,15 @@ export interface CapabilityContext {
   rid: Rid;
   src: AgentId;
   signal: AbortSignal;
-  /** Request attachments, as paths relative to `forum`. */
+  /** Request attachments, as paths relative to `forum` (the names passed the 109 check). */
   attachments: string[];
-  /** Writes `data` into `forum` and returns its forum-relative name for the response. */
-  publishAttachment(name: string, data: Uint8Array): Promise<string>;
+  /** The absolute paths of the request attachments in `forum`, in the same order (D-25, H2).
+   * Guaranteed until the handler returns, unless the request was cancelled. */
+  attachmentPaths: string[];
+  /** Publishes one response attachment item (D-25, I1/I5) to `forum/<rid>.res/<name>` and returns
+   * its forum-relative name. Fails, writing nothing, on a bad name, a duplicate name of this
+   * exchange, or a failing generator. */
+  publishAttachment(item: AttachmentItem): Promise<string>;
 }
 
 /** Context passed to a command handler; commands cannot be cancelled and are never answered. */

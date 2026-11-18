@@ -53,10 +53,50 @@ export async function writeJsonAtomic(target: string, obj: unknown, tmpDir: stri
   await postWriteHooks(target);
 }
 
-/** Reads a JSON file; undefined when it is missing or unparsable. */
-export async function readJson(target: string): Promise<unknown> {
+/** Writes `data` as raw bytes atomically: temp file `<tmpDir>/.<basename>.<nonce>.tmp`, then
+ * rename (the attachment items of D-25 are not JSON). */
+export async function writeBytesAtomic(target: string, data: Uint8Array, tmpDir: string): Promise<void> {
+  await makeDir(tmpDir);
+  await makeDir(path.dirname(target)); // the exchange folders (<rid>.req/ or <rid>.res/) may be new
+  const tmp = path.join(tmpDir, `.${path.basename(target)}.${nonce()}.tmp`);
+  const fh = await open(tmp, "w");
   try {
-    return JSON.parse(await readFile(target, "utf8"));
+    await fh.writeFile(data);
+    if (provider.fsync) await fh.sync();
+  } finally {
+    await fh.close();
+  }
+  try {
+    await rename(tmp, target);
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => {});
+    throw err;
+  }
+  await postWriteHooks(target);
+}
+
+/** Decodes a protocol file as strict UTF-8 (RFC 8259 §8.1); undefined on any read or decode
+ * failure, so a file with an invalid byte is unparsable, not silently repaired (B4). */
+async function readTextStrict(target: string): Promise<string | undefined> {
+  let buf: Buffer;
+  try {
+    buf = await readFile(target);
+  } catch {
+    return undefined;
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(buf);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Reads a JSON file; undefined when it is missing, not valid UTF-8, or unparsable. */
+export async function readJson(target: string): Promise<unknown> {
+  const raw = await readTextStrict(target);
+  if (raw === undefined) return undefined;
+  try {
+    return JSON.parse(raw);
   } catch {
     return undefined;
   }

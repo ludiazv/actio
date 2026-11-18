@@ -652,24 +652,27 @@ test("response attachments: published to the forum, listed in the response, dele
     seen.rid = ctx.rid;
     seen.src = ctx.src;
     seen.attachments = ctx.attachments;
-    const name = await ctx.publishAttachment("art/payload.bin", new TextEncoder().encode("binary payload"));
+    const name = await ctx.publishAttachment({ name: "art/payload.bin", data: new TextEncoder().encode("binary payload") });
     return { ok: true, name };
   };
   const env = await makeEnv(t, { entries: [makeEntry("echo", handler)] });
   await env.receiver.start(() => {});
   const rid = ulid();
   const req = makeRequest(rid, { attachments: ["in/a.bin"] });
+  await io.makeDir(path.join(env.forum, "in"));
+  await fsp.writeFile(path.join(env.forum, "in", "a.bin"), "request attachment"); // H1: present at A0
   await writeJson(env.inbox, `${rid}.json`, req);
   await waitFor(() => readRes(env.inbox, rid).then((r) => r !== undefined), 3_000);
   const res = await readRes(env.inbox, rid);
   assert.ok(res);
   assert.deepEqual(seen, { rid, src: "beta", attachments: ["in/a.bin"] }, "the handler ctx contract");
-  assert.deepEqual(res.response.attachments, ["art/payload.bin"]);
-  const forumFile = path.join(env.forum, "art", "payload.bin");
+  assert.deepEqual(res.response.attachments, [`${rid}.res/art/payload.bin`], "D-25 I3: the <rid>.res/ layout");
+  const forumFile = path.join(env.forum, `${rid}.res`, "art", "payload.bin");
   assert.equal(await fsp.readFile(forumFile, "utf8"), "binary payload");
   await writeJson(env.inbox, `${rid}.con.json`, makeConfirmation(req));
   await waitFor(() => inboxNames(env.inbox).then((n) => n.length === 0), 3_000);
   await assert.rejects(fsp.access(forumFile), "response attachments are deleted at A4");
+  await assert.rejects(fsp.access(path.join(env.forum, `${rid}.res`)), "the <rid>.res/ folder is removed with them (C3)");
 });
 
 test("stop(): a request in work → code 300 + `inreq completed` + inbox deleted, ALL before stop() resolves", async (t) => {
@@ -728,7 +731,7 @@ test("stop(): an exchange waiting for confirmation is archived at once", async (
 
 test("a published attachment is deleted at A4 even when the exchange is cancelled", async (t) => {
   const handler: CapabilityHandler = async (_params, ctx) => {
-    await ctx.publishAttachment("art/leak.bin", new TextEncoder().encode("leak"));
+    await ctx.publishAttachment({ name: "art/leak.bin", data: new TextEncoder().encode("leak") });
     await new Promise<void>((resolve) => {
       if (ctx.signal.aborted) return resolve();
       ctx.signal.addEventListener("abort", () => resolve(), { once: true });
@@ -739,7 +742,7 @@ test("a published attachment is deleted at A4 even when the exchange is cancelle
   const rid = ulid();
   const req = makeRequest(rid, { name: "slow" });
   await writeJson(env.inbox, `${rid}.json`, req);
-  const forumFile = path.join(env.forum, "art", "leak.bin");
+  const forumFile = path.join(env.forum, `${rid}.res`, "art", "leak.bin");
   await waitFor(() => fsp.access(forumFile).then(() => true, () => false), 3_000);
   await writeJson(env.inbox, `${rid}.can.json`, makeCancellation(req));
   await waitFor(() => readRes(env.inbox, rid).then((r) => r !== undefined), 3_000);
@@ -1203,6 +1206,73 @@ test("one archive per exchange: a confirmation landing mid-archive adds no secon
   await waitFor(() => inboxNames(env.inbox).then((n) => n.length === 0), 3_000);
   assert.equal(inreqs(env).length, 1, "one exchange, one archive (D-5)");
   assert.equal(inreqs(env)[0]?.final_status, "completed", "the confirmTimeout ended it (D-13)");
+});
+
+// --- the archive order, the unserializable result, and the ActioError gate ---
+
+test("C1: the inreq line is appended BEFORE the deletions (swapping the two steps fails this test)", async (t) => {
+  let open!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  const env = await makeEnv(t, {
+    entries: [makeEntry("echo", async () => ({ ok: true }))],
+    diariumGate: () => gate, // holds the archive right after its diarium line, before the deletions
+  });
+  await env.receiver.start(() => {});
+  const rid = ulid();
+  const req = makeRequest(rid);
+  await writeJson(env.inbox, `${rid}.json`, req);
+  await waitFor(() => readRes(env.inbox, rid).then((r) => r !== undefined), 3_000);
+  await writeJson(env.inbox, `${rid}.con.json`, makeConfirmation(req));
+  await waitFor(() => inreqs(env).length === 1, 3_000); // the line is in; the archive is held at the gate
+  // The line exists but the deletions have NOT run: every file of the exchange is still there.
+  assert.ok(await io.exists(path.join(env.inbox, `${rid}.json`)), "the request file is still there while the archive is held after its line");
+  assert.ok(await io.exists(path.join(env.inbox, `${rid}.res.json`)), "the response file is still there");
+  assert.ok(await io.exists(path.join(env.inbox, `${rid}.con.json`)), "the confirmation is still there");
+  open();
+  await waitFor(() => inboxNames(env.inbox).then((n) => n.length === 0), 3_000);
+});
+
+test("C2: an unserializable result is answered as an error with msg and no code (the exchange is not left unanswered)", async (t) => {
+  const env = await makeEnv(t, {
+    entries: [makeEntry("echo", async () => ({ n: 1n }))], // a BigInt has no JSON representation
+  });
+  await env.receiver.start(() => {});
+  const rid = ulid();
+  const req = makeRequest(rid);
+  await writeJson(env.inbox, `${rid}.json`, req);
+  await waitFor(() => readRes(env.inbox, rid).then((r) => r !== undefined), 3_000);
+  const res = (await readRes(env.inbox, rid))!;
+  assert.equal(res.response.error, true, "the exchange ends with ONE response");
+  const result = res.response.result as { code?: unknown; msg?: unknown };
+  assert.equal(result.code, undefined, "a capability answer: no code");
+  assert.match(String(result.msg), /could not be written/, "the msg names the failure");
+  await writeJson(env.inbox, `${rid}.con.json`, makeConfirmation(req));
+  await waitFor(() => inboxNames(env.inbox).then((n) => n.length === 0), 3_000);
+});
+
+test("B3: ActioError refuses the protocol-owned codes (1-999) and non-integers; a handler's 1001 lands as the response code", async (t) => {
+  const { ActioError } = await import("../../src/types.js");
+  assert.throws(() => new ActioError(103, "poses as an acceptance error"), /integer >= 1000/);
+  assert.throws(() => new ActioError(999, "the last protocol-owned code"), /integer >= 1000/);
+  assert.throws(() => new ActioError(1000.5, "not an integer"), /integer >= 1000/);
+  assert.equal(new ActioError(1000, "the first capability code").code, 1000);
+
+  const env = await makeEnv(t, {
+    entries: [makeEntry("echo", async () => {
+      throw new ActioError(1001, "capability failure", { detail: "x" });
+    })],
+  });
+  await env.receiver.start(() => {});
+  const rid = ulid();
+  const req = makeRequest(rid);
+  await writeJson(env.inbox, `${rid}.json`, req);
+  await waitFor(() => readRes(env.inbox, rid).then((r) => r !== undefined), 3_000);
+  const res = (await readRes(env.inbox, rid))!;
+  assert.equal(res.response.error, true);
+  assert.equal((res.response.result as { code: number }).code, 1001);
+  assert.equal((res.response.result as { msg: string }).msg, "capability failure");
 });
 
 // --- deferred envelopes, and stop after an archive in flight ---

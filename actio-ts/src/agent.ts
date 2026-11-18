@@ -42,6 +42,16 @@ const STANDARD_COMMANDS = new Set(["stop", "enable", "restart", "ping"]);
 /** Poll step of the `stopGrace` wait (D-9): counted, because `config.clock` may be a frozen fake clock. */
 const GRACE_STEP_MS = 10;
 
+/** B1: the `restart` delay is clamped at this many seconds — a commander cannot keep the agent
+ * down for as long as it likes. */
+export const RESTART_DELAY_MAX_SECONDS = 60;
+
+/** B1: the clamped `restart` delay in seconds (NaN/negative → 0, above the cap → the cap). */
+export function clampRestartDelay(seconds: number): number {
+  if (Number.isNaN(seconds)) return 0;
+  return Math.min(RESTART_DELAY_MAX_SECONDS, Math.max(0, seconds));
+}
+
 /** The message of an unknown error value. */
 function why(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -224,7 +234,11 @@ export class ActioAgent {
     return this.view;
   }
 
-  /** Issues a request (lane B); rejects locally with ActioCallError if not callable. */
+  /** Issues a request (lane B); rejects locally with ActioCallError if not callable.
+   * RV4: no `stopping` check here — D-9 step 2 keeps the requestor open during the grace so a
+   * handler may still issue a request and receive its answer. The refusal lives in the requestor
+   * (R4-14): its `stopped` flag is set at step 4 (`requestor.stop()`), so requests issued during
+   * the grace go through, and every request from step 4 on is refused there. */
   async request(dst: AgentId, name: string, params: unknown, options?: RequestOptions): Promise<RequestOutcome> {
     const view = this.view.get(dst);
     if (view === undefined) throw new ActioCallError(dst, name, "peer is not callable (discovery/callability rules)");
@@ -255,10 +269,15 @@ export class ActioAgent {
     await this.reannounceAfterDelay(`agent ${this.options.id} failed: ${message}`);
   }
 
-  /** Lane C, D-9 in that order: heartbeat + scan, grace, receiver, abandon B2, C1 → C2. */
+  /** Lane C, D-9 in that order: heartbeat + scan, grace, receiver, abandon B2, C1 → C2. Every step
+   * is guarded: a failing step is logged and the steps after it still run; C1 (`inactive`) is
+   * written whatever failed before. */
   async stop(options?: { force?: boolean }): Promise<void> {
     if (!this.running || this.stopping) return; // idempotent: a second stop() resolves
     this.stopping = true;
+    const stepFailed = (label: string, err: unknown): void => {
+      this.emit({ event: "log", message: `stop: ${label} failed: ${why(err)}` });
+    };
     // (1) the heartbeat and any pending discovery scan.
     this.heartbeat?.stop();
     this.heartbeat = undefined;
@@ -271,15 +290,32 @@ export class ActioAgent {
       const steps = Math.ceil(this.config.stopGrace / GRACE_STEP_MS);
       for (let i = 0; i < steps && (this.receiver?.workingCount() ?? 0) > 0; i++) await sleep(GRACE_STEP_MS);
     }
-    // (3) abort what remains: every accepted, unanswered request gets code 300, and the exchanges that
-    // already have a response are archived at once.
-    await this.receiver?.stop();
-    // (4) last, the outbound side: what is still in B2 is abandoned (D-9).
-    await this.requestor?.stop();
+    // (3) abort what remains: every accepted, unanswered request gets code 300, and the exchanges
+    // that already have a response are archived after the bounded confirmation wait.
+    if (this.receiver !== undefined) {
+      try {
+        await this.receiver.stop();
+      } catch (err) {
+        stepFailed("receiver.stop()", err);
+      }
+    }
+    // (4) last, the outbound side: what is still in B2 is abandoned (D-9); a running attachments
+    // callback gets its deadline signal and `stopGrace` (A6).
+    if (this.requestor !== undefined) {
+      try {
+        await this.requestor.stop();
+      } catch (err) {
+        stepFailed("requestor.stop()", err);
+      }
+    }
     // (5) C1: status first …
     await this.setStatus("inactive");
     await this.reannounceAfterDelay(`agent ${this.options.id} is inactive`); // … then, delayed, the announce
-    await this.sync.flush(); // before C1 completes: the last writes must reach the shared tree
+    try {
+      await this.sync.flush(); // before C1 completes: the last writes must reach the shared tree
+    } catch (err) {
+      stepFailed("sync.flush()", err);
+    }
     // C2: deinit. The watchers are gone, the in-memory view and the exchange bookkeeping are dropped.
     this.nuntiumWatcher?.close();
     this.nuntiumWatcher = undefined;
@@ -287,7 +323,7 @@ export class ActioAgent {
     this.requestor = undefined;
     this.view = new Map();
     this.discovered = new Map();
-    await this.sync.close(); // only cancels a pending debounce (I-10)
+    await this.sync.close().catch((err: unknown) => stepFailed("sync.close()", err)); // only cancels a pending debounce (I-10)
     this.running = false;
     this.stopping = false;
   }
@@ -477,10 +513,11 @@ export class ActioAgent {
 
   // --- the built-in commands' lifecycle side (D1/D2) ---------------------------------------------
 
-  /** `restart` (D-10): the receiver has archived the command already; stop, wait `delay`, start fresh. */
+  /** `restart` (D-10): the receiver has archived the command already; stop, wait `delay` (clamped,
+   * B1), start fresh. */
   private async restart(force: boolean, delaySeconds: number): Promise<void> {
     await this.stop({ force });
-    await sleep(Math.max(0, delaySeconds) * 1000);
+    await sleep(clampRestartDelay(delaySeconds) * 1000);
     await this.start(); // new receiver, requestor, view and state; the registrations survive
   }
 

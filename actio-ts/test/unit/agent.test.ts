@@ -295,10 +295,41 @@ test("a deleted own inbox is a watch error: log event, status error, announce (D
   assert.equal((await statusOf(h.root, "alpha")).status, "error", "error has no recovery transition");
 });
 
+test("A2: a lost own inbox mid-stop does not reject stop(); inactive is written and the rid is logged", opts, async (t) => {
+  const h = await harness(t);
+  const { agent: a, events } = agent(h, "alpha");
+  a.capability(SLOW, slowHandler);
+  await a.start();
+  const rid = ulid();
+  const req: RequestFile = {
+    rid,
+    src: "beta",
+    dst: "alpha",
+    datetime: toIso(Date.now()),
+    type: "req",
+    actio_version: "0.1",
+    request: {
+      ts: Math.floor(Date.now() / 1000),
+      nonce: nonce(),
+      signature: null,
+      name: "slow",
+      parameters: { seconds: 30 },
+      timeout: 0,
+      attachments: [],
+    },
+  };
+  await io.writeJsonAtomic(path.join(h.root, "alpha", "inbox", `${rid}.json`), req, path.join(h.root, "alpha"));
+  await waitFor(async () => (await statusOf(h.root, "alpha")).status === "busy", 3_000); // the handler is parked
+  await fsp.rm(path.join(h.root, "alpha", "inbox"), { recursive: true, force: true }); // lose the inbox
+  await a.stop(); // must resolve, whatever the code-300 write does
+  assert.equal((await statusOf(h.root, "alpha")).status, "inactive", "C1 runs whatever failed before");
+  const logs = events.filter((e) => e.event === "log").map((e) => e.message);
+  assert.ok(logs.some((m) => m.includes(rid) && m.includes("was not written")), `one log line names the rid: ${JSON.stringify(logs)}`);
+});
+
 test("fail(): status error plus announce, and the agent stays in error until stopped", opts, async (t) => {
   const h = await harness(t);
-  const { a, ea } = await pair(h, undefined, { timers: { heartbeatInterval: 100 } });
-  await a.fail("the disk is gone");
+  const { a, ea } = await pair(h, undefined, { timers: { heartbeatInterval: 100 } });  await a.fail("the disk is gone");
   assert.equal((await statusOf(h.root, "alpha")).status, "error");
   assert.equal((await announceOf(h.root, "alpha")).nuntium, "agent alpha failed: the disk is gone");
   assert.ok(ea.some((e) => e.event === "status" && e.state === "error"));
@@ -713,7 +744,8 @@ test("force=true skips the wait: the client gets 300, the inner request is aband
   assert.equal((out.response?.result as { code: number }).code, 300, "agent_stopping");
   await waitFor(async () => finalsOf(await diaryOf(h.root, "alpha"), "outreq").join() === "abandoned", 6_000);
   assert.equal(innerFinal, "abandoned", "the handler's own request ended through the abandon path (D-6)");
-  assert.deepEqual(finalsOf(await diaryOf(h.root, "alpha"), "inreq"), ["completed"], "answered with 300");
+  // A1 (stop): the receiver waited for the client's confirmation of the 300 before archiving
+  assert.deepEqual(finalsOf(await diaryOf(h.root, "alpha"), "inreq"), ["confirmed"], "answered with 300, confirmed at stop");
   assert.equal((await statusOf(h.root, "alpha")).status, "inactive");
 });
 

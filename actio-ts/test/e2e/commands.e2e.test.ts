@@ -391,7 +391,8 @@ test("E12: stop with a request in flight — error 300, inreq archived before C1
   const rids = [...byRid(rec).keys()];
   assert.equal(rids.length, 2, "one request, one command");
   const ridSleep = rids.find((r) => r !== ridStop)!;
-  assert.deepEqual(appearedSeq(rec, ridSleep), ["req", "res"]);
+  // A1 (stop): the receiver waited for the client's confirmation of the 300 before archiving
+  assert.deepEqual(appearedSeq(rec, ridSleep), ["req", "res", "con"]);
   assert.deepEqual(appearedSeq(rec, ridStop), ["req"]);
 
   // (c) both diaria validate; the diarium ORDER: both inreq lines (the stop command at D3, the
@@ -399,7 +400,7 @@ test("E12: stop with a request in flight — error 300, inreq archived before C1
   // completed before shutting down"
   const bLines = await diaries(h.root, "beta");
   await assertDiariaValid(h.root, ["alpha", "beta"]);
-  assert.deepEqual(finalsOf(bLines, "inreq"), ["completed", "completed"]);
+  assert.deepEqual(finalsOf(bLines, "inreq"), ["completed", "confirmed"]);
   assert.deepEqual(finalsOf(await diaries(h.root, "alpha"), "outreq"), ["sent", "confirmed"]);
   const idxStop = bLines.findIndex((l) => l.event === "inreq" && exchangeOf(l).req?.rid === ridStop);
   const idxSleep = bLines.findIndex((l) => l.event === "inreq" && exchangeOf(l).req?.rid === ridSleep);
@@ -413,7 +414,7 @@ test("E12: stop with a request in flight — error 300, inreq archived before C1
   assert.equal(res300?.error, true);
   assert.equal(res300?.cancellation, false);
   assert.equal(res300?.result.code, 300);
-  assert.equal(sleepEx.con, null, "the stop archived before any confirmation was needed");
+  assert.ok(sleepEx.con !== null, "A1: the stop waited for the confirmation of the 300 response");
   // (d) no attachments were involved, so the forum is empty
   assert.deepEqual(await forumNames(h.root), []);
 });

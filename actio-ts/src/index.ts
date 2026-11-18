@@ -6,6 +6,9 @@ export { checkParams } from "./validate.js";
 export { scan } from "./discovery.js";
 export { health } from "./status.js";
 export { read as readDiarium } from "./diarium.js";
+export { copyAttachmentsTo } from "./attachments.js";
+export { ATTACHMENTS_DEADLINE_MARGIN_MS } from "./requestor.js";
+export { clampRestartDelay, RESTART_DELAY_MAX_SECONDS } from "./agent.js";
 export type * from "./generated/types.js";
 export type { DiscoveredAgent, ScanResult } from "./discovery.js";
 export type { DiariumEntry, DiariumRead } from "./diarium.js";
@@ -14,6 +17,9 @@ export type {
   ActioEvent,
   AgentOptions,
   AgentView,
+  AttachmentItem,
+  AttachmentsCallback,
+  AttachmentsInfo,
   CapabilityContext,
   CapabilityHandler,
   CommandContext,

@@ -166,8 +166,8 @@ async function pair(
   });
   const giveHandler: CapabilityHandler = async (_params, ctx) => {
     const saw: string[] = [];
-    for (const name of ctx.attachments) saw.push(await readFile(path.join(h.root, "forum", name), "utf8"));
-    const published = await ctx.publishAttachment("out.bin", new TextEncoder().encode("the response attachment"));
+    for (const p of ctx.attachmentPaths) saw.push(await readFile(p, "utf8"));
+    const published = await ctx.publishAttachment({ name: "out.bin", data: new TextEncoder().encode("the response attachment") });
     giveSnapshot = clean(await io.listDir(path.join(h.root, "forum")));
     await giveGate; // the test inspects the forum while the exchange is in flight
     return { saw, published };
@@ -602,14 +602,23 @@ test("E16: two request attachments and one response attachment: the forum ends e
   const outP = p.a.request("beta", "give", {}, { attachments });
   // the handler published its own attachment and still holds the exchange open
   await waitFor(() => p.giveForum().length > 0, 6_000);
-  assert.deepEqual(p.giveForum(), ["a1.txt", "a2.txt", "out.bin"], "in flight, the forum holds all three");
+  // D-25: the request items live in `forum/<rid>.req/`, the published one in `forum/<rid>.res/`
+  const inFlight = p.giveForum();
+  assert.equal(inFlight.length, 2, "in flight, the forum holds the two exchange folders");
+  assert.ok(inFlight.every((n) => n.endsWith(".req") || n.endsWith(".res")), inFlight.join(", "));
   p.releaseGive();
 
   const out = await outP;
   assert.equal(out.finalStatus, "confirmed");
   assert.equal(out.response?.error, false);
-  assert.deepEqual(out.response?.result, { saw: ["attachment one", "attachment two"], published: "out.bin" });
-  assert.deepEqual(out.response?.attachments, ["out.bin"], "the response names the attachment it published");
+  const reqFolder = inFlight.find((n) => n.endsWith(".req"))!;
+  const ridBase = reqFolder.slice(0, -".req".length);
+  assert.deepEqual(out.response?.result, {
+    saw: ["attachment one", "attachment two"],
+    published: `${ridBase}.res/out.bin`,
+  });
+  assert.deepEqual(out.response?.attachments, [`${ridBase}.res/out.bin`], "the response names the attachment it published");
+  assert.deepEqual(out.attachments, [`${ridBase}.res/out.bin`], "the outcome lists them (A7)");
 
   await waitFor(() => inboxNames(h.root, "beta").then((n) => n.length === 0), 6_000);
   rec.stop();
@@ -629,8 +638,8 @@ test("E16: two request attachments and one response attachment: the forum ends e
   assert.deepEqual(finalsOf(aLines, "outreq"), ["confirmed"]);
   assert.deepEqual(finalsOf(bLines, "inreq"), ["confirmed"]);
   const outbound = exchangeOf(aLines.find((l) => l.event === "outreq")!);
-  assert.deepEqual((outbound.req!.request as RequestBody).attachments, ["a1.txt", "a2.txt"]);
-  assert.deepEqual(resBody(exchangeOf(bLines.find((l) => l.event === "inreq")!))?.attachments, ["out.bin"]);
+  assert.deepEqual((outbound.req!.request as RequestBody).attachments, [`${ridBase}.req/a1.txt`, `${ridBase}.req/a2.txt`]);
+  assert.deepEqual(resBody(exchangeOf(bLines.find((l) => l.event === "inreq")!))?.attachments, [`${ridBase}.res/out.bin`]);
   // the stream carries the same final statuses as the two diaria
   const rid = ridsOf(rec)[0]!;
   assert.deepEqual(streamOutreq(p.ea), [`${rid}:confirmed`], "alpha: outreq confirmed");

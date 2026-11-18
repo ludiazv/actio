@@ -318,9 +318,16 @@ async function main() {
     await emptyInbox("echo");
     return `inactive→idle gap ${gap} ms`;
   });
-  globalThis.echo2.kill("SIGTERM");
-  const sigCode = await Promise.race([globalThis.echo2.exited, sleep(10000).then(() => "alive")]);
-  results.push([sigCode === 0 ? "PASS" : "FAIL", "SIGTERM → graceful lane C, exit 0", `exit ${sigCode}`, 0]);
+  // B5: a scenario (not a bare line), so a failed E17 skips it with a FAIL row that names the
+  // cause, and the rows after it still run.
+  await scenario("SIGTERM → graceful lane C, exit 0", async () => {
+    const c = globalThis.echo2;
+    if (!c) throw new Error("echo2 was never captured (E17 failed) — nothing to signal");
+    c.kill("SIGTERM");
+    const sigCode = await Promise.race([c.exited, sleep(10000).then(() => "alive")]);
+    if (sigCode !== 0) throw new Error(`exit ${sigCode}`);
+    return `exit ${sigCode}`;
+  });
 
   await scenario("E3 106 namespace_mismatch (receiver red, discovered requestor blue)", async () => {
     // a hand-written, schema-valid publication for the requestor "blackbox" (namespace blue)

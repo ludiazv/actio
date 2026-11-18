@@ -1,12 +1,13 @@
 // Receiver: lanes A (requests) and D (commands) — inbox dispatch, per-rid exchange
 // tracker, acceptance checks, work with AbortSignal, response, confirmation wait, archive,
 // and command dispatch (D0–D4) with the four built-ins handed to the agent lifecycle.
-import { open, readFile, rename, stat } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import * as diarium from "./diarium.js";
 import * as io from "./io.js";
+import { attachmentDataOf, attachmentNameError, attachmentNameOf, isSafeAttachmentName, resolveAttachment } from "./attachments.js";
 import { ActioError } from "./types.js";
-import { nonce, toIso } from "./util.js";
+import { nonce, sleep, toIso } from "./util.js";
 import { watchDir } from "./watch.js";
 import {
   envelopeKind,
@@ -21,6 +22,7 @@ import {
 import type {
   AgentContext,
   AgentId,
+  AttachmentItem,
   CapabilityEntry,
   CommandHandler,
   InreqFinalStatus,
@@ -60,6 +62,11 @@ export interface ReceiverHooks {
  * keys of the `commands` map, and a command name is never advertised (*Callability*, D0). */
 const STANDARD_COMMANDS = new Set(["stop", "enable", "restart", "ping"]);
 
+/** A1 (stop): after the code-300 responses are written, `stop()` waits at most this long for the
+ * confirmation (or cancellation) of every answered exchange not yet confirmed, so the caller can
+ * still read its answer. */
+const STOP_CONFIRM_WAIT_MS = 1_000;
+
 /** What `D0` decided about one command envelope; `reason` is for the operator, never for the peer. */
 type CommandVerdict = { ok: true; name: string } | { ok: false; reason: string };
 
@@ -81,6 +88,9 @@ interface ExchangeState {
   con: ConfirmationFile | null;
   /** Response attachments published to `forum`; deleted at A4. */
   responseAttachments: string[];
+  /** R4-5: names reserved by a publish that is in flight (reserved BEFORE the first await, so two
+   * concurrent publishes of one name cannot both succeed); released when the publish fails. */
+  reservedAttachments: Set<string>;
   abort?: AbortController;
   confirmTimer?: NodeJS.Timeout;
 }
@@ -158,12 +168,23 @@ export class Receiver {
   async processFile(name: string): Promise<void> {
     if (this.stopped || !name.endsWith(".json")) return; // D-2: only *.json in an inbox
     const full = path.join(this.ctx.folders.inbox, name);
-    let raw: string;
+    let buf: Buffer;
     try {
-      raw = await readFile(full, "utf8");
+      buf = await readFile(full);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") return; // vanished between event and read
-      throw err;
+      // A file that exists but cannot be read (e.g. EACCES) is an ignored file: one line, built
+      // from the path and the error, never a crash (the protocol's *Strict format* ignores files
+      // that do not conform; an unreadable one is the same case).
+      await this.ignore(full, name, `unreadable: ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
+    let raw: string;
+    try {
+      raw = new TextDecoder("utf-8", { fatal: true }).decode(buf); // strict UTF-8 (RFC 8259 §8.1)
+    } catch {
+      await this.ignore(full, name, "not valid UTF-8");
+      return;
     }
     let obj: unknown;
     try {
@@ -231,6 +252,7 @@ export class Receiver {
       res: null,
       con: null,
       responseAttachments: [],
+      reservedAttachments: new Set(),
     };
     this.exchanges.set(file.rid, ex); // tracked before A0 starts: a concurrent .can matches it
     this.drainDeferred(ex); // the envelopes delivered before this request was tracked
@@ -493,9 +515,11 @@ export class Receiver {
 
   /** D-9 (receiver side), fully archiving: `stop()` awaits every archive before it resolves — the
    * stop-archives and the ones already in flight (D-9: the agent's C1 runs after `stop()`).
-   * Accepted-and-unanswered requests get the code 300 response first; every exchange that has a
-   * response is then archived with the normal A4 rule. Exchanges still in `accepting` stay in the
-   * inbox for the next start (D-4). */
+   * Accepted-and-unanswered requests get the code 300 response first; then every answered exchange
+   * not yet confirmed gets up to `STOP_CONFIRM_WAIT_MS` for its confirmation (or cancellation) — so
+   * the caller can still read its answer, 300 included — and is archived with the normal A4 rule.
+   * Exchanges still in `accepting` stay in the inbox for the next start (D-4). A response that
+   * cannot be written at stop leaves that exchange unsettled, with one log line naming its rid. */
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
@@ -513,21 +537,70 @@ export class Receiver {
         // D-9: an accepted, unanswered request → error response with code 300 (the single response;
         // the `ex.res === null` check keeps the rule even if the work settled in this very moment).
         ex.abort?.abort();
-        await this.writeResponse(ex, {
-          cancellation: false,
-          error: true,
-          result: { code: 300, msg: "agent_stopping: the agent stops before answering" },
-          attachments: [],
-        });
+        try {
+          await this.writeResponse(ex, {
+            cancellation: false,
+            error: true,
+            result: { code: 300, msg: "agent_stopping: the agent stops before answering" },
+            attachments: [],
+          });
+        } catch (err) {
+          // The response cannot be written (e.g. the own inbox is gone): the exchange is left
+          // unsettled (never archived) and named in one log line; the stop goes on.
+          this.ctx.emit({
+            event: "log",
+            message: `receiver: response of ${ex.rid} was not written (agent_stopping): ${err instanceof Error ? err.message : String(err)}`,
+          });
+          continue;
+        }
       }
       if (ex.res !== null) toArchive.push(ex); // waiting for confirmation, or answered with 300
     }
+    // A1: wait up to the bound for the confirmation (or cancellation) of every answered exchange
+    // not yet settled; only the files of THESE exchanges are admitted, matched by body key.
+    await this.settleForConfirmation(toArchive);
     for (const ex of toArchive) this.startArchive(ex);
     // D-9: the map now holds the stop-archives together with every archive that was already in
     // flight (confirmation-triggered, started before stop()); no new one can start (the dispatchers
     // are stopped-guarded and the timers are cleared). Awaiting them all: when stop() resolves,
     // EVERY archive has landed.
     await Promise.all(this.archiving.values());
+  }
+
+  /** A1: within `STOP_CONFIRM_WAIT_MS`, admit the confirmation and the cancellation of every
+   * answered exchange not yet settled — read from the own inbox, schema-validated and header-checked
+   * (D-11) by body key, never by file name. The watcher is closed, so this poll is the only path. */
+  private async settleForConfirmation(exchanges: ExchangeState[]): Promise<void> {
+    const pending = exchanges.filter((ex) => ex.con === null && !ex.canSeen);
+    if (pending.length === 0) return;
+    const deadline = Date.now() + STOP_CONFIRM_WAIT_MS;
+    for (;;) {
+      let allSettled = true;
+      for (const ex of pending) {
+        if (ex.con !== null || ex.canSeen) continue;
+        const con = await this.readEnvelope(`${ex.rid}.con.json`, validateConfirmation, ex.header);
+        if (con !== null) {
+          ex.con = con;
+          continue;
+        }
+        const can = await this.readEnvelope(`${ex.rid}.can.json`, validateCancellation, ex.header);
+        if (can !== null && this.nameMatchesRequest(ex, can)) {
+          ex.can = can;
+          ex.canSeen = true;
+          continue;
+        }
+        allSettled = false;
+      }
+      if (allSettled) return;
+      if (Date.now() >= deadline) return;
+      await sleep(20);
+    }
+  }
+
+  /** D-2's name rule for a cancellation of a tracked request (no-op when the request is unknown). */
+  private nameMatchesRequest(ex: ExchangeState, can: CancellationFile): boolean {
+    if (ex.request === null) return true;
+    return nameMatches(ex.request.request as RequestBody, can.cancellation as CancellationBody);
   }
 
   /** Number of inbound exchanges in A1/A2/A3 (for busy, D-8) and capability_status. */
@@ -569,7 +642,36 @@ export class Receiver {
       });
       return;
     }
+    // H1 (109, required): before any work starts, every listed request attachment must pass the
+    // containment rule and be an existing regular file in `forum` (a directory does not count).
+    // This also covers a request picked up after its requestor gave up and deleted the files.
+    const unavailable = await this.firstUnavailableAttachment(request.attachments);
+    if (unavailable !== null) {
+      await this.respond(ex, {
+        cancellation: false,
+        error: true,
+        result: { code: 109, msg: `attachment_unavailable: ${unavailable}` },
+        attachments: [],
+      });
+      return;
+    }
     await this.run(ex, verdict.entry, request);
+  }
+
+  /** H1: the first listed attachment that is not a file inside `forum` (bad name, missing, or a
+   * directory); `null` when every one is available. */
+  private async firstUnavailableAttachment(attachments: string[]): Promise<string | null> {
+    for (const name of attachments) {
+      if (attachmentNameError(name) !== undefined) return name;
+      let st: Awaited<ReturnType<typeof stat>>;
+      try {
+        st = await stat(resolveAttachment(this.ctx.folders.forum, name));
+      } catch {
+        return name;
+      }
+      if (!st.isFile()) return name;
+    }
+    return null;
   }
 
   /** A0 checks in table order; the first failure found is reported (104 is not implemented). */
@@ -629,7 +731,8 @@ export class Receiver {
         src: ex.header.src,
         signal: ex.abort.signal,
         attachments: request.attachments,
-        publishAttachment: (name: string, data: Uint8Array) => this.publishAttachment(ex, name, data),
+        attachmentPaths: request.attachments.map((n) => resolveAttachment(this.ctx.folders.forum, n)), // H2
+        publishAttachment: (item: AttachmentItem) => this.publishAttachment(ex, item),
       });
     } catch (err) {
       failure = err;
@@ -643,14 +746,33 @@ export class Receiver {
       return;
     }
     if (failure === undefined) {
-      await this.respond(ex, {
-        cancellation: false,
-        error: false,
-        result,
-        attachments: ex.responseAttachments,
-        workTime: Math.floor((this.ctx.now() - start) / 1000),
-      });
-      return;
+      try {
+        await this.respond(ex, {
+          cancellation: false,
+          error: false,
+          result,
+          attachments: ex.responseAttachments,
+          workTime: Math.floor((this.ctx.now() - start) / 1000),
+        });
+        return;
+      } catch (err) {
+        // The result cannot be written (e.g. it does not serialize): the exchange must still end
+        // with ONE response — an error result with `msg` and no `code` (a capability answer the
+        // peer reads as a generic error), not an unanswered exchange.
+        this.ctx.emit({
+          event: "log",
+          message: `receiver: response of ${ex.rid} was not written: ${err instanceof Error ? err.message : String(err)}`,
+        });
+        const message = err instanceof Error ? err.message : String(err);
+        await this.respond(ex, {
+          cancellation: false,
+          error: true,
+          result: { msg: `the result could not be written: ${message}` },
+          attachments: ex.responseAttachments,
+          workTime: Math.floor((this.ctx.now() - start) / 1000),
+        }).catch((err2: unknown) => this.reportInternal(ex.rid, err2));
+        return;
+      }
     }
     const errorResult =
       failure instanceof ActioError
@@ -726,8 +848,13 @@ export class Receiver {
     for (const suffix of [".json", ".can.json", ".res.json", ".con.json"]) {
       await io.remove(path.join(this.ctx.folders.inbox, `${ex.rid}${suffix}`));
     }
+    // C3: the published response attachments, then the `<rid>.res/` folder. This includes the
+    // attachments of a handler whose exchange ended in a cancellation or an error response.
     for (const name of ex.responseAttachments) {
-      await io.remove(path.join(this.ctx.folders.forum, name));
+      await io.remove(resolveAttachment(this.ctx.folders.forum, name));
+    }
+    if (ex.responseAttachments.length > 0) {
+      await io.remove(path.join(this.ctx.folders.forum, `${ex.rid}.res`));
     }
     this.exchanges.delete(ex.rid);
     this.ctx.emit({ event: "inreq", rid: ex.rid, finalStatus });
@@ -748,6 +875,7 @@ export class Receiver {
       res: file,
       con: null,
       responseAttachments: [],
+      reservedAttachments: new Set(),
     };
     const pendingCan = await this.readEnvelope(`${file.rid}.can.json`, validateCancellation, header);
     if (pendingCan !== null) {
@@ -797,26 +925,31 @@ export class Receiver {
     return checked.value;
   }
 
-  /** CapabilityContext.publishAttachment: write to `forum` (atomic, tmpDir = agent folder). */
-  private async publishAttachment(ex: ExchangeState, name: string, data: Uint8Array): Promise<string> {
-    const target = path.join(this.ctx.folders.forum, name);
-    await io.makeDir(path.dirname(target));
-    const tmpDir = this.ctx.folders.agent;
-    const tmp = path.join(tmpDir, `.${path.basename(target)}.${nonce()}.tmp`);
-    const fh = await open(tmp, "w");
-    try {
-      await fh.writeFile(data);
-    } finally {
-      await fh.close();
+  /** I5: publish one response attachment item to `forum/<rid>.res/<name>` (atomic) and return its
+   * forum-relative name. It fails, writing nothing, when the name breaks the containment rule (I2),
+   * the name was already published in this exchange (no silent overwrite), or the generator fails.
+   * The generator runs inside the handler's own time. */
+  private async publishAttachment(ex: ExchangeState, item: AttachmentItem): Promise<string> {
+    const name = attachmentNameOf(item);
+    const why = attachmentNameError(name);
+    if (why !== undefined) {
+      throw new Error(`attachment name "${name}" is refused: ${why}`);
     }
+    const rel = `${ex.rid}.res/${name}`;
+    if (ex.responseAttachments.includes(rel) || ex.reservedAttachments.has(rel)) {
+      throw new Error(`attachment "${rel}" was already published in this exchange`);
+    }
+    ex.reservedAttachments.add(rel); // R4-5: reserved before the first await (no concurrent double publish)
     try {
-      await rename(tmp, target);
+      const data = await attachmentDataOf(item); // a failing generator writes nothing
+      await io.writeBytesAtomic(resolveAttachment(this.ctx.folders.forum, rel), data, this.ctx.folders.agent);
     } catch (err) {
-      await io.remove(tmp).catch(() => {});
+      ex.reservedAttachments.delete(rel); // release the reservation when the publish fails
       throw err;
     }
-    ex.responseAttachments.push(name);
-    return name;
+    ex.reservedAttachments.delete(rel);
+    ex.responseAttachments.push(rel);
+    return rel;
   }
 
   /** D-14/D-15: `ignored <path>: <reason>` once per (path, mtime) + the `ignored` event. */

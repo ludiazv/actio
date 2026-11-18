@@ -582,7 +582,7 @@ test("E5: cancelled before acceptance — cancelled both sides, cancellation res
   const p = await pair(h, { timers: { nuntiumDebounce: 30_000, cancelWaitTimeout: 3_000 } });
   const rec = recordInbox(path.join(h.root, "beta", "inbox"));
   await p.b.stop(); // beta is inactive: the request file lands in a quiet inbox
-  const outP = p.a.request("beta", "sleep", { seconds: 30 }, { timeout: 1 });
+  const outP = p.a.request("beta", "sleep", { seconds: 30 }, { timeout: 2 });
   // at t=1 s the requestor's timeout writes the cancellation (B4)
   await waitFor(() => inboxNames(h.root, "beta").then((n) => n.some((x) => x.endsWith(".can.json"))), 6_000);
   await p.b.start(); // the initial scan delivers `.can.json` before `.json` (lexical)
@@ -612,7 +612,7 @@ test("E6: cancelled during work — the handler signal aborts, cancelled both si
   const h = await harness(t);
   const p = await pair(h);
   const rec = recordInbox(path.join(h.root, "beta", "inbox"));
-  const out = await p.a.request("beta", "sleep", { seconds: 30 }, { timeout: 1 });
+  const out = await p.a.request("beta", "sleep", { seconds: 30 }, { timeout: 2 });
   assert.equal(out.finalStatus, "cancelled");
   assert.equal(out.response?.cancellation, true);
   assert.equal(p.sleepCalls.length, 1, "the handler WAS started");
@@ -698,7 +698,7 @@ test("E8: requestor timeout → cancel → cancellation response — cancelled b
   const p = await pair(h);
   const rec = recordInbox(path.join(h.root, "beta", "inbox"));
   // the requestor's own timeout (D-6) writes the cancellation; the receiver answers it.
-  const out = await p.a.request("beta", "sleep", { seconds: 30 }, { timeout: 1 });
+  const out = await p.a.request("beta", "sleep", { seconds: 30 }, { timeout: 2 });
   assert.equal(out.finalStatus, "cancelled");
   assert.equal(out.response?.cancellation, true);
   assert.equal(out.response?.result, null);
@@ -737,7 +737,7 @@ test("E9: receiver inactive — outreq `abandoned`, attachments removed, files s
   await assertDiariaValid(h.root, ["alpha", "beta"]);
   assert.deepEqual(finalsOf(aLines, "outreq"), ["abandoned"]);
   const ex = exchangeOf(aLines.find((l) => l.event === "outreq")!);
-  assert.deepEqual((ex.req?.request as { attachments: string[] }).attachments, ["att.txt"]);
+  assert.deepEqual((ex.req?.request as { attachments: string[] }).attachments, [`${ex.req!.rid}.req/att.txt`]);
   assert.equal(ex.res, null, "no response was ever received");
   assert.deepEqual(finalsOf(await diaries(h.root, "beta"), "inreq"), [], "beta never processed the request");
   // (b, the exception) the envelope files REMAIN in beta's inbox for its next start

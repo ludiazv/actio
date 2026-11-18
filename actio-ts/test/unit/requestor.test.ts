@@ -180,7 +180,7 @@ test("request: confirmed — response, confirmation, outreq matches the files, B
   await waitFor(() => fsp.readdir(fx.betaInbox).then((n) => n.some((x) => x.endsWith(".json"))), 2_000);
   assert.equal(fx.requestor.outboundCount(), 1);
   const rid = await ridOf(fx.betaInbox);
-  await waitFor(() => fsp.access(path.join(fx.alphaForum, "input.txt")).then(() => true).catch(() => false), 2_000);
+  await waitFor(() => fsp.access(path.join(fx.alphaForum, `${rid}.req`, "input.txt")).then(() => true).catch(() => false), 2_000);
   // the fake receiver answers
   await writeResponse(fx.betaInbox, rid, resBody());
   const outcome = await p;
@@ -196,8 +196,8 @@ test("request: confirmed — response, confirmation, outreq matches the files, B
   assert.deepEqual(data!.con, JSON.parse(await fsp.readFile(path.join(fx.betaInbox, `${rid}.con.json`), "utf8")));
   assert.equal(data!.can, null);
   assert.ok(fx.emitted.some((e) => e.event === "outreq" && e.rid === rid && e.finalStatus === "confirmed"), "the stream carries outreq confirmed");
-  // B5: the request attachment is deleted from the forum
-  await assert.rejects(fsp.access(path.join(fx.alphaForum, "input.txt")));
+  // B5: the request attachment is deleted from the forum (with its <rid>.req/ folder, C2)
+  await assert.rejects(fsp.access(path.join(fx.alphaForum, `${rid}.req`)));
   assert.ok(fx.stateChanges.length >= 2, `onStateChange on 0<->nonzero transitions (got ${fx.stateChanges.length})`);
 });
 
@@ -319,7 +319,7 @@ test("request: abandoned — timeout then no response within cancelWaitTimeout; 
   assert.ok(names.includes(`${rid}.can.json`), "the timeout wrote the cancellation");
   assert.ok(!names.some((n) => n.endsWith(".res.json")));
   assert.ok(!names.some((n) => n.endsWith(".con.json")), "no confirmation for an abandoned exchange");
-  await assert.rejects(fsp.access(path.join(fx.alphaForum, "input.txt")), "the request attachments are deleted");
+  await assert.rejects(fsp.access(path.join(fx.alphaForum, `${rid}.req`)), "the request attachments are deleted");
   const data = await outreqData(fx.diarium, rid);
   assert.ok(data);
   assert.equal(data!.final_status, "abandoned");

@@ -1,12 +1,16 @@
 // Requestor: lane B — write request/command, watch the destination inbox (D-18),
-// cancellation (B4), confirmation (B3 with the D-13 guard), attachment cleanup (B5), abandon (D-6).
+// cancellation (B4), confirmation (B3 with the D-13 guard), attachment items (D-25: B1 to
+// `forum/<rid>.req/`, the response-attachments callback before the confirmation, B5 cleanup),
+// abandon (D-6).
 import path from "node:path";
 import { stat } from "node:fs/promises";
 import { logEvent, outreqEvent } from "./diarium.js";
-import { copyFile, exists, readJson, remove, writeJsonAtomic } from "./io.js";
-import { nonce, toIso, ulid } from "./util.js";
+import { exists, readJson, remove, writeBytesAtomic, writeJsonAtomic } from "./io.js";
+import { attachmentDataOf, attachmentNameError, attachmentNameOf, isSafeAttachmentName, resolveAttachment } from "./attachments.js";
+import { nonce, sleep, toIso, ulid } from "./util.js";
 import { watchDir } from "./watch.js";
 import { sameHeader, validateCancellation, validateConfirmation, validateRequest, validateResponse } from "./validate.js";
+import { ActioCallError } from "./types.js";
 import type {
   CancellationFile,
   ConfirmationFile,
@@ -16,7 +20,24 @@ import type {
   ResponseBody,
   ResponseFile,
 } from "./generated/types.js";
-import type { AgentContext, AgentId, OutreqFinalStatus, RequestOptions, RequestOutcome } from "./types.js";
+import type {
+  AgentContext,
+  AgentId,
+  AttachmentItem,
+  AttachmentsCallback,
+  OutreqFinalStatus,
+  RequestOptions,
+  RequestOutcome,
+} from "./types.js";
+
+/** A3: the deadline of the attachments callback fires at `response.ts + confirmTimeout − this
+ * margin` — a named constant, not a config key. Past `response.ts + confirmTimeout` the receiver
+ * archives and deletes the files even unconfirmed, so the margin is only a warning. */
+export const ATTACHMENTS_DEADLINE_MARGIN_MS = 15_000;
+
+/** The maximum delay setTimeout accepts (32-bit signed ms ≈ 24.8 days); a deadline beyond it is
+ * clamped — the stop path fires the signal in any case. */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 /** Requestor callbacks into the ActioAgent. */
 export interface RequestorHooks {
@@ -35,7 +56,10 @@ interface Outbound {
   can: CancellationFile | null;
   res: ResponseFile | null;
   responseBody: ResponseBody | undefined;
+  /** The request attachments this exchange owns, as forum-relative `<rid>.req/<name>` (C2). */
   attachments: string[];
+  /** The forum-relative names the captured response listed, in order (A7). */
+  responseAttachments: string[];
   cancelled: boolean;
   done: boolean;
   resolve: (outcome: RequestOutcome) => void;
@@ -43,6 +67,25 @@ interface Outbound {
   cancelWaitTimer?: ReturnType<typeof setTimeout>;
   signal: AbortSignal | undefined;
   abortHandler: (() => void) | undefined;
+  /** A1: the per-request attachments callback. */
+  onAttachments: AttachmentsCallback | undefined;
+  /** A4: the callback's error message, when it had one. */
+  attachmentsError: string | undefined;
+  /** A3/A6: the deadline of the running attachments callback (fired by `stop()`, A6). */
+  deadlineController: AbortController | undefined;
+  deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  /** R4-1: the stop abandoned this exchange while its completion was in flight; the late return
+   * of the callback is ignored (no diarium line, no confirmation). Set by the stop paths BEFORE
+   * their first await, so a callback that returns while the abandon is in flight sees it. */
+  stoppedOut: boolean;
+  /** Rework-2: `complete()` passed its post-callback check and owns the exchange to the end
+   * (the D-13 guard, the `outreq` line, the confirmation, the C2 cleanup, and `finish()` with its
+   * own final status). Set synchronously, in the same tick as the check; the stop never takes an
+   * exchange that is `committed`. */
+  committed: boolean;
+  /** Rework-2: the in-flight `complete()` promise (kept so `stop()` can await committed
+   * completions). */
+  completing: Promise<void> | undefined;
 }
 
 /** One watcher per destination inbox (D-18), reference-counted by outstanding rids. */
@@ -56,6 +99,12 @@ interface DstWatcher {
 export class Requestor {
   private readonly exchanges = new Map<string, Outbound>();
   private readonly watchers = new Map<AgentId, DstWatcher>();
+  /** The exchanges whose `complete()` is in flight (the attachments callback runs inside it, A5);
+   * they are no longer in `exchanges`, so `stop()` reaches them through this set (A6). */
+  private readonly completingEx = new Set<Outbound>();
+  /** R4-1: set before the stop's firing loop; a callback started after this point gets a signal
+   * that is already fired. Fresh per run (the requestor is rebuilt at every `start()`). */
+  private stopped = false;
   /** D-11 ignore dedup: one log per (path, mtime). */
   private readonly ignoredSeen = new Set<string>();
 
@@ -70,7 +119,13 @@ export class Requestor {
 
   /** Lane B for `type="req"`: write, wait (B2), cancel on timeout/signal (B4), confirm (B3). */
   async request(dst: AgentId, name: string, params: unknown, options: RequestOptions): Promise<RequestOutcome> {
-    const { rid, req } = await this.beginOutbound(dst, name, params, "req", options.timeout ?? 0, options.attachments ?? []);
+    // R4-14: the requestor is the refusal point (NOT the agent — D-9 step 2 keeps this open
+    // during the grace so a handler may still issue a request). `stopped` is set at step 4
+    // (`requestor.stop()`), so this refuses from step 4 on — before a byte is written.
+    if (this.stopped) {
+      throw new ActioCallError(dst, name, "the agent is stopping");
+    }
+    const { rid, req } = await this.beginOutbound(dst, name, params, "req", options.timeout ?? 0, options.attachments ?? [], options.signal);
     const ex: Outbound = {
       rid,
       dst,
@@ -80,15 +135,31 @@ export class Requestor {
       res: null,
       responseBody: undefined,
       attachments: (req.request as RequestBody).attachments,
+      responseAttachments: [],
       cancelled: false,
       done: false,
       resolve: () => undefined,
       signal: options.signal,
       abortHandler: undefined,
+      onAttachments: options.onAttachments,
+      attachmentsError: undefined,
+      deadlineController: undefined,
+      deadlineTimer: undefined,
+      stoppedOut: false,
+      committed: false,
+      completing: undefined,
     };
     const promise = new Promise<RequestOutcome>((resolve) => {
       ex.resolve = resolve;
     });
+    // R4-14: the stop may have started while the items were being written (e.g. a slow generator):
+    // the envelope now exists, but the agent is stopping — end the exchange through the abandon
+    // path (`outreq` abandoned, the C2 cleanup, the call resolves `abandoned`) WITHOUT registering
+    // it in `exchanges` or a watcher, so the stop's loops never see it.
+    if (this.stopped) {
+      void this.abandon(ex);
+      return promise;
+    }
     this.exchanges.set(rid, ex);
     if (this.exchanges.size === 1) this.hooks.onStateChange();
     this.acquireWatcher(dst);
@@ -107,8 +178,15 @@ export class Requestor {
     return promise;
   }
 
-  /** Lane B for `type="cmd"`: write the command; `outreq` "sent" right after (B1). */
+  /** Lane B for `type="cmd"`: write the command; `outreq` "sent" right after (B1).
+   * R4-16: the same refusal as `request()` — from step 4 (`requestor.stop()`) on, no new commands.
+   * A command whose envelope write was already running when the stop began is left alone: it keeps
+   * its envelope and its `outreq` sent line, because the peer may already be processing it. */
   async command(dst: AgentId, name: string, params: unknown): Promise<string> {
+    // R4-16: refuse before a byte is written, once the stop has stopped the requestor (step 4).
+    if (this.stopped) {
+      throw new ActioCallError(dst, name, "the agent is stopping");
+    }
     const { rid, req } = await this.beginOutbound(dst, name, params, "cmd", 0, []);
     // The diarium is the durable record — append it first, then the live signal (same order at all four outreq points).
     await this.ctx.appendDiarium(outreqEvent(this.ctx.id, this.ctx.now(), "sent", this.exchangeData("sent", req, null, null, null)));
@@ -123,11 +201,42 @@ export class Requestor {
     await this.writeCancellation(ex);
   }
 
-  /** Abandons every outbound exchange in B2 (agent stop, D-9). */
+  /** Abandons every outbound exchange in B2 (agent stop, D-9). A6: the deadline signal of every
+   * running attachments callback is fired first, and the in-flight completions get `stopGrace`.
+   * One owner per exchange, decided once (rework 2): a `complete()` whose callback returned sets
+   * `ex.committed` and owns the exchange to the end — the stop takes only what nobody owns
+   * (neither `done` nor `committed`) and abandons it the way an outstanding request ends at stop
+   * (`outreq` `abandoned`, the C2 cleanup, no confirmation, the call resolves `abandoned` keeping
+   * the captured response and attachments). A callback that overruns the bound is abandoned with
+   * the exchange, and its late return is ignored. `stop()` then runs the **committed-I/O wait**:
+   * a committed completion has no user code left, only file I/O, so it is awaited to the end —
+   * after `stop()` returns, the stopped agent writes nothing more. */
   async stop(): Promise<void> {
+    this.stopped = true; // before the firing loop: a callback started now gets a fired signal
     for (const w of this.watchers.values()) w.handle.close();
     this.watchers.clear();
+    for (const ex of [...this.exchanges.values(), ...this.completingEx.values()]) {
+      ex.deadlineController?.abort(); // A6: a stop during a callback fires its deadline signal
+      if (ex.deadlineTimer !== undefined) clearTimeout(ex.deadlineTimer);
+    }
     await Promise.all([...this.exchanges.values()].map((ex) => this.abandon(ex)));
+    // A6: wait at most `stopGrace` for the in-flight completions (a callback that overruns the
+    // bound is not waited for any longer).
+    const deadline = Date.now() + this.ctx.config.stopGrace;
+    while (this.completingEx.size > 0 && Date.now() < deadline) await sleep(20);
+    // The bound ran out: take only what nobody owns — neither done (it ended on its own) nor
+    // committed (complete() owns it to the end).
+    for (const ex of [...this.exchanges.values(), ...this.completingEx.values()]) {
+      if (!ex.done && !ex.committed) await this.abandonAtStop(ex);
+    }
+    // The committed-I/O wait: await every committed completion that has not finished yet. Its
+    // bound is the file I/O itself (no user code runs in between).
+    const committed = [...this.exchanges.values(), ...this.completingEx.values()].filter(
+      (ex) => ex.committed && !ex.done,
+    );
+    for (const ex of committed) {
+      await (ex.completing ?? Promise.resolve());
+    }
   }
 
   /** Number of outbound exchanges waiting for a response in B2 (for busy, D-8). */
@@ -135,23 +244,24 @@ export class Requestor {
     return this.exchanges.size;
   }
 
-  /** B1: build the envelope, self-validate it (I-2), copy the attachments into `forum` first,
-   * then write `<dst inbox>/<rid>.json`. A missing dst folder rejects (fail safe, no crash). */
+  /** B1: build the envelope, self-validate it (I-2), write the attachment items into
+   * `forum/<rid>.req/` FIRST (spec rule 3), then write `<dst inbox>/<rid>.json`. A missing dst
+   * folder rejects (fail safe, no crash). An item refusal (I4) removes everything this call wrote
+   * — the files and the `<rid>.req/` folder — and rejects, before the envelope is written. */
   private async beginOutbound(
     dst: AgentId,
     name: string,
     params: unknown,
     type: "req" | "cmd",
     timeoutSec: number,
-    attachmentPaths: string[],
+    items: AttachmentItem[],
+    signal?: AbortSignal,
   ): Promise<{ rid: string; req: RequestFile }> {
     const now = this.ctx.now();
     const rid = ulid(this.ctx.config.clock);
     const attachments: string[] = [];
-    for (const p of attachmentPaths) {
-      const base = path.basename(p);
-      await copyFile(p, path.join(this.ctx.folders.forum, base), this.ctx.folders.agent);
-      attachments.push(base);
+    if (type === "req" && items.length > 0) {
+      attachments.push(...(await this.writeRequestAttachments(rid, items, signal)));
     }
     const req: RequestFile = {
       rid,
@@ -179,6 +289,40 @@ export class Requestor {
     return { rid, req };
   }
 
+  /** I4: write every item to `forum/<rid>.req/<name>`, in list order, each atomically. On a
+   * refusal (a bad or duplicate name, a missing file, a failing generator, the caller's
+   * cancellation) remove every file this call wrote and the `<rid>.req/` folder, then rethrow: the
+   * call is refused locally and nothing is left behind. */
+  private async writeRequestAttachments(rid: string, items: AttachmentItem[], signal: AbortSignal | undefined): Promise<string[]> {
+    const dir = path.join(this.ctx.folders.forum, `${rid}.req`);
+    const written: string[] = [];
+    const seen = new Set<string>();
+    try {
+      for (const item of items) {
+        if (signal?.aborted) {
+          throw new Error("the request was cancelled while its attachments were being written");
+        }
+        const name = attachmentNameOf(item);
+        const why = attachmentNameError(name);
+        if (why !== undefined) {
+          throw new Error(`attachment name "${name}" is refused: ${why}`);
+        }
+        if (seen.has(name)) {
+          throw new Error(`duplicate attachment name "${name}" in one call`);
+        }
+        seen.add(name);
+        const data = await attachmentDataOf(item, signal); // a generator throws/rejects, or the signal aborts: refused here
+        await writeBytesAtomic(resolveAttachment(this.ctx.folders.forum, `${rid}.req/${name}`), data, this.ctx.folders.agent);
+        written.push(`${rid}.req/${name}`);
+      }
+      return written;
+    } catch (err) {
+      for (const name of written) await remove(resolveAttachment(this.ctx.folders.forum, name)).catch(() => {});
+      await remove(dir).catch(() => {});
+      throw err;
+    }
+  }
+
   /** B2: a `<rid>.res.json` event (dst inbox watcher, or own inbox via `notifyFile`). */
   private onResponseFile(rid: string): void {
     const ex = this.exchanges.get(rid);
@@ -197,18 +341,36 @@ export class Requestor {
       if (ex.done || ex.res !== null) return;
       ex.res = checked.value;
       // an encrypted (base64) body cannot be presented as a ResponseBody; the envelope file stays in the inbox
-      if (typeof checked.value.response !== "string") ex.responseBody = checked.value.response;
+      if (typeof checked.value.response !== "string") {
+        ex.responseBody = checked.value.response;
+        ex.responseAttachments = checked.value.response.attachments; // A7: what the response listed
+      }
       this.clearTimers(ex);
       // capture does NOT release the dst watcher (D-18): it serves the other outstanding rids to the same dst.
       // The release happens exactly once, in finish().
-      void this.complete(ex, ex.cancelled ? "cancelled" : "confirmed");
+      ex.completing = this.complete(ex, ex.cancelled ? "cancelled" : "confirmed");
     })();
   }
 
-  /** B3 (+D-13) and B5: diarium first (with the confirmation about to be written), then the
-   * confirmation file (skipped if the receiver already archived), then attachment cleanup. */
+  /** B3 (+D-13) and B5: the attachments callback FIRST (A2, strictly before the confirmation),
+   * then the diarium (with the confirmation about to be written), then the confirmation file
+   * (skipped if the receiver already archived), then the request-attachment cleanup. One owner per
+   * exchange, decided once: after the callback returns, `complete()` checks `ex.done ||
+   * ex.stoppedOut` (NOT `this.stopped`) and, if neither is set, commits — from that tick on it owns
+   * the exchange to the end, and the stop never takes it. The same check runs BEFORE the callback
+   * (R4-12): an exchange that an abandon has already claimed (the stop's first phase, a give-up,
+   * a D-22 watch error) ends `abandoned`, so its callback — user code whose work would be
+   * discarded — is not run at all. */
   private async complete(ex: Outbound, finalStatus: "confirmed" | "cancelled"): Promise<void> {
+    this.completingEx.add(ex);
     try {
+      if (ex.done || ex.stoppedOut) return; // R4-12: the exchange was already taken (an abandon
+      // claimed it): no user code runs for an exchange that ends abandoned
+      await this.runAttachmentsCallback(ex); // A1/A2: no-op when there is no callback, no
+      // attachment, or the request was cancelled
+      if (ex.done || ex.stoppedOut) return; // the stop took this exchange: write nothing, resolve
+      // nothing; the late return is ignored
+      ex.committed = true; // one owner, decided once: from this tick on, complete() owns the exchange
       const inbox = this.dstInbox(ex.dst);
       const hasRequestFile = await exists(path.join(inbox, `${ex.rid}.json`)); // D-13 guard
       if (hasRequestFile) {
@@ -242,13 +404,89 @@ export class Requestor {
     } catch (err) {
       this.ctx.emit({ event: "log", message: `requestor: completion of ${ex.rid} failed: ${err instanceof Error ? err.message : String(err)}` });
     } finally {
-      this.finish(ex, finalStatus);
+      this.completingEx.delete(ex);
+      if (!ex.stoppedOut) this.finish(ex, finalStatus); // the stop's abandon owns the resolve only
+      // when it took the exchange (stoppedOut); finish() is idempotent on ex.done
     }
   }
 
-  /** D-6/D-22: give up — `outreq` "abandoned", delete the request attachments, resolve. */
+  /** A1/A2/A3/A4: the attachments callback, strictly before the outreq line and the confirmation.
+   * Called only when the callback is set, the response lists at least one attachment, and the
+   * request was not cancelled. There is no cutoff: the library awaits it however long it takes.
+   * Names that break the containment rule are left out (each logged once); a failing callback is
+   * logged, recorded in the outcome, and the confirmation goes on as usual. */
+  private async runAttachmentsCallback(ex: Outbound): Promise<void> {
+    const callback = ex.onAttachments;
+    const listed = ex.responseBody?.attachments ?? [];
+    if (callback === undefined || listed.length === 0 || ex.cancelled) return;
+    const names: string[] = [];
+    for (const name of listed) {
+      if (isSafeAttachmentName(name)) {
+        names.push(name);
+      } else {
+        this.ctx.emit({
+          event: "log",
+          message: `requestor: rid ${ex.rid}: response attachment "${name}" is not a path inside the forum; it is not handed to the callback`,
+        });
+      }
+    }
+    if (names.length === 0) return;
+    const controller = new AbortController();
+    if (this.stopped) controller.abort(); // R4-1: a callback started after stop() gets a fired signal
+    ex.deadlineController = controller;
+    // A3: the deadline fires at `response.ts + confirmTimeout − the margin`, on the agent's clock;
+    // when that moment has already passed, it fires at once.
+    const deadlineMs = (ex.responseBody!.ts ?? 0) * 1000 + this.ctx.config.confirmTimeout - ATTACHMENTS_DEADLINE_MARGIN_MS;
+    if (this.ctx.now() >= deadlineMs) {
+      controller.abort();
+    } else {
+      ex.deadlineTimer = setTimeout(
+        () => controller.abort(),
+        Math.min(MAX_TIMER_DELAY_MS, Math.max(0, deadlineMs - this.ctx.now())),
+      );
+    }
+    const paths = names.map((n) => resolveAttachment(this.ctx.folders.forum, n));
+    try {
+      await callback(paths, { rid: ex.rid, names, signal: controller.signal });
+    } catch (err) {
+      // A4: a callback that throws or rejects never stops the protocol.
+      const message = err instanceof Error ? err.message : String(err);
+      ex.attachmentsError = message;
+      this.ctx.emit({ event: "log", message: `requestor: attachments callback of ${ex.rid} failed: ${message}` });
+    } finally {
+      if (ex.deadlineTimer !== undefined) clearTimeout(ex.deadlineTimer);
+      ex.deadlineTimer = undefined;
+      ex.deadlineController = undefined;
+    }
+  }
+
+  /** R4-1: the stop's bound ran out with this exchange still completing. It ends as an
+   * outstanding request ends at stop: `outreq` abandoned, the C2 cleanup of `<rid>.req/`, NO
+   * confirmation, the call resolves `abandoned` (keeping the captured response and attachments,
+   * A7). `attachmentsError` stays unset: the late return is ignored, not a failure. */
+  private async abandonAtStop(ex: Outbound): Promise<void> {
+    if (ex.done) return;
+    ex.stoppedOut = true;
+    try {
+      await this.ctx.appendDiarium(
+        outreqEvent(this.ctx.id, this.ctx.now(), "abandoned", this.exchangeData("abandoned", ex.req, ex.can, ex.res, null)),
+      );
+      this.ctx.emit({ event: "outreq", rid: ex.rid, finalStatus: "abandoned" });
+      await this.deleteAttachments(ex); // C2
+    } catch (err) {
+      this.ctx.emit({ event: "log", message: `requestor: abandon at stop of ${ex.rid} failed: ${err instanceof Error ? err.message : String(err)}` });
+    } finally {
+      this.finish(ex, "abandoned");
+    }
+  }
+
+  /** D-6/D-22: give up — `outreq` "abandoned", delete the request attachments, resolve. The stop
+   * paths set `ex.stoppedOut` BEFORE the first await (the same claim as `abandonAtStop`): a
+   * response captured while the abandon is in flight then sees the flag in `complete()`, commits
+   * nothing, and the exchange ends once, `abandoned`. */
   private async abandon(ex: Outbound): Promise<void> {
     if (ex.done || ex.res !== null) return;
+    ex.stoppedOut = true; // claimed before the first await: a concurrent complete() cannot commit
     try {
       await this.ctx.appendDiarium(
         outreqEvent(this.ctx.id, this.ctx.now(), "abandoned", this.exchangeData("abandoned", ex.req, ex.can, null, null)),
@@ -315,12 +553,23 @@ export class Requestor {
     this.releaseWatcher(ex.dst);
     this.exchanges.delete(ex.rid);
     if (this.exchanges.size === 0) this.hooks.onStateChange();
-    ex.resolve({ finalStatus, response: ex.responseBody });
+    ex.resolve({
+      finalStatus,
+      response: ex.responseBody,
+      attachments: ex.responseAttachments, // A7: what the captured response listed ([] when none)
+      attachmentsError: ex.attachmentsError,
+    });
   }
 
+  /** C2: delete the request items and then the `<rid>.req/` folder; a file or folder that is
+   * already gone is not an error. A cancellation (B4) deletes nothing — only `B5` and the give-up
+   * path (`abandon`) call this. */
   private async deleteAttachments(ex: Outbound): Promise<void> {
     for (const name of ex.attachments) {
-      await remove(path.join(this.ctx.folders.forum, name));
+      await remove(resolveAttachment(this.ctx.folders.forum, name));
+    }
+    if (ex.attachments.length > 0) {
+      await remove(path.join(this.ctx.folders.forum, `${ex.rid}.req`));
     }
     ex.attachments = [];
   }
