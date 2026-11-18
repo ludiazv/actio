@@ -36,9 +36,10 @@ func attachmentNameOk(name string) bool {
 	return true
 }
 
-// attachmentNameOf is I1: exactly one of Path, Data, Generate is set, and the name. For a Path, the
-// name defaults to the file's basename. A struct item with zero or more than one source set is
-// refused as well.
+// attachmentNameOf is I1: exactly one of Path, Data, Generate is set, and the name, which must
+// pass C1. For a Path, the name defaults to the file's basename. A struct item with zero or more
+// than one source set is refused, as is a name that breaks the containment rule. This is the one
+// I1+C1 site per path: the item writers take the resolved name and do not re-derive it.
 func attachmentNameOf(a Attachment) (string, error) {
 	set := 0
 	if a.Path != "" {
@@ -60,46 +61,44 @@ func attachmentNameOf(a Attachment) (string, error) {
 	if name == "" {
 		return "", fmt.Errorf("actio: an attachment item needs a name (Data and Generate require it; Path defaults to the basename)")
 	}
+	if !attachmentNameOk(name) {
+		return "", fmt.Errorf("actio: the attachment name %q breaks the containment rule (C1)", name)
+	}
 	return name, nil
 }
 
 // writeAttachmentItem writes one attachment item into forum/<ridFolder>/<name>, atomically, and
-// returns the forum-relative name (a /-separated path). It enforces I1 and C1, and runs the
-// generator (if any) with the given ctx. A path that names no file, or a generator that fails, is a
-// refusal. The caller does the uniqueness check (I2).
-func writeAttachmentItem(ctx context.Context, files *fileIO, forumDir, ridFolder, tmpDir string, a Attachment) (string, error) {
-	name, err := attachmentNameOf(a)
-	if err != nil {
-		return "", err
-	}
-	if !attachmentNameOk(name) {
-		return "", fmt.Errorf("actio: the attachment name %q breaks the containment rule (C1)", name)
-	}
-	var data []byte
-	switch {
-	case a.Path != "":
-		data, err = readFile(a.Path) // a path that names no file is a refusal (I4/I5)
-		if err != nil {
-			return "", fmt.Errorf("actio: the attachment %q names no file: %v", a.Path, err)
-		}
-	case a.Data != nil:
-		data = a.Data
-	default: // Generate
-		if err := ctx.Err(); err != nil {
-			return "", err // the caller's cancellation fired during this phase (I4)
-		}
-		data, err = a.Generate(ctx)
-		if err != nil {
-			return "", fmt.Errorf("actio: the generator for %q failed: %v", name, err)
-		}
-	}
+// returns the forum-relative name (a /-separated path). It takes the resolved name (the caller did
+// the I1+C1 check via attachmentNameOf) and runs the generator (if any) with the given ctx. A path
+// item streams with copyFile; data and generated items use writeBytesAtomic. A path that names no
+// file (or a directory), or a generator that fails, is a refusal. The caller does the uniqueness
+// check (I2).
+func writeAttachmentItem(ctx context.Context, files *fileIO, forumDir, ridFolder, tmpDir, name string, a Attachment) (string, error) {
 	rel := path.Join(ridFolder, name)
 	target := filepath.Join(forumDir, filepath.FromSlash(rel))
 	if err := files.makeDir(filepath.Dir(target)); err != nil { // the exchange's folder in forum (I3)
 		return "", err
 	}
-	if err := files.writeBytesAtomic(target, data, tmpDir); err != nil {
-		return "", err
+	switch {
+	case a.Path != "":
+		if err := files.copyFile(a.Path, target, tmpDir); err != nil { // a path that names no file is a refusal (I4/I5)
+			return "", fmt.Errorf("actio: the attachment %q names no file: %v", a.Path, err)
+		}
+	case a.Data != nil:
+		if err := files.writeBytesAtomic(target, a.Data, tmpDir); err != nil {
+			return "", err
+		}
+	default: // Generate
+		if err := ctx.Err(); err != nil {
+			return "", err // the caller's cancellation fired during this phase (I4)
+		}
+		data, err := a.Generate(ctx)
+		if err != nil {
+			return "", fmt.Errorf("actio: the generator for %q failed: %v", name, err)
+		}
+		if err := files.writeBytesAtomic(target, data, tmpDir); err != nil {
+			return "", err
+		}
 	}
 	return rel, nil
 }
@@ -134,21 +133,17 @@ func writeRequestAttachments(st *agentState, ctx context.Context, rid RID, items
 	published := []string{}
 	seen := map[string]struct{}{}
 	for _, a := range items {
-		name, err := attachmentNameOf(a) // I1: exactly one source set
+		name, err := attachmentNameOf(a) // I1+C1: the resolved name, once per item
 		if err != nil {
 			cleanupRequestItems(st.files, st.folders.forum, rid, published)
 			return nil, err
-		}
-		if !attachmentNameOk(name) {
-			cleanupRequestItems(st.files, st.folders.forum, rid, published)
-			return nil, fmt.Errorf("actio: the attachment name %q breaks the containment rule (C1)", name)
 		}
 		if _, dup := seen[name]; dup {
 			cleanupRequestItems(st.files, st.folders.forum, rid, published)
 			return nil, fmt.Errorf("actio: the attachment name %q is not unique in this call (I2)", name)
 		}
 		seen[name] = struct{}{}
-		rel, err := writeAttachmentItem(ctx, st.files, st.folders.forum, reqDir, st.folders.agent, a)
+		rel, err := writeAttachmentItem(ctx, st.files, st.folders.forum, reqDir, st.folders.agent, name, a)
 		if err != nil {
 			cleanupRequestItems(st.files, st.folders.forum, rid, published)
 			return nil, err
@@ -161,7 +156,8 @@ func writeRequestAttachments(st *agentState, ctx context.Context, rid RID, items
 // attachmentsOutcome is A7: the outcome's attachments are the response's attachments, never nil,
 // in order. Names that break C1 are left out of both the outcome and the callback, and each one is
 // logged once (rid + name). It returns the names (the outcome's Attachments) and the paths (for the
-// callback).
+// callback). The C1 check here is deliberate: these are peer names from the response, not items,
+// so attachmentNameOf does not apply — do not "tidy" this call away.
 func attachmentsOutcome(st *agentState, rid RID, body *ResponseBody) (names, paths []string) {
 	if body == nil {
 		return []string{}, nil
@@ -198,17 +194,58 @@ func deadlineSignal(now time.Time, confirmTimeout time.Duration, bodyTS int64) (
 	return sig, func() { timer.Stop() }
 }
 
+// runCallback is A2/A6: the attachments callback, run on its own goroutine (A5: no lock is held
+// across it), with the stop bound. The callback sends its return on a channel of capacity 1, so a
+// late return never blocks and is dropped. The waiter selects on that channel and on stopCh; when
+// stopCh fires first, it waits for the channel at most stopGrace more, on the stopGraceTimer. When
+// that bound expires, it ends the exchange as an abandon (the late return is ignored) and reports
+// it; the outcome then carries the captured Response and its Attachments (A7), with
+// AttachmentsError "". A callback error never stops the protocol (A4): one log event, the message
+// in the outcome.
+func runCallback(st *agentState, ctx context.Context, cancel context.CancelFunc, cb AttachmentsCallback, stopCh <-chan struct{}, grace time.Duration, ex *outbound, body *ResponseBody, out *Outcome, names, paths []string) (Outcome, bool) {
+	defer cancel() // the deadline timer, the signal registration, and the ctx
+	done := make(chan error, 1)
+	go func() { done <- cb(ctx, ex.rid, names, paths) }()
+	fail := func(e error) {
+		if e != nil {
+			out.AttachmentsError = e.Error()
+			st.emit(LogEvent{Message: fmt.Sprintf("the attachments callback for %s failed: %v", ex.rid, e)})
+		}
+	}
+	select {
+	case e := <-done:
+		fail(e)
+		return *out, false
+	case <-stopCh:
+		stopGraceTimer := time.After(grace) // A6: the named stop bound on the callback
+		select {
+		case e := <-done:
+			fail(e)
+			return *out, false
+		case <-stopGraceTimer:
+			ab := st.req.abandon(ex)                  // the late return is ignored
+			ab.Response, ab.Attachments = body, names // A7: the captured response and its attachments
+			return ab, true
+		}
+	}
+}
+
 // CopyAttachmentsTo is A8: a ready callback that copies each response attachment, atomically, to
 // <dir>/<rid>/<forum-relative name>, creating the folders. It tries every file, then returns one
 // error naming the files it could not copy. The library never deletes the copies. This is what
 // LLM-driven callers (pi-actio, claude-actio) use, because they read files later than the
 // receiver's 120 s window.
 func CopyAttachmentsTo(dir string) AttachmentsCallback {
+	files := newFileIO(&nopProvider{})
 	return func(ctx context.Context, rid RID, names, paths []string) error {
 		var failed []string
 		for i, name := range names {
 			dst := filepath.Join(dir, string(rid), filepath.FromSlash(name))
-			if err := copyFileTo(paths[i], dst); err != nil {
+			if err := files.makeDir(filepath.Dir(dst)); err != nil {
+				failed = append(failed, name)
+				continue
+			}
+			if err := files.copyFile(paths[i], dst, filepath.Dir(dst)); err != nil {
 				failed = append(failed, name)
 				continue
 			}

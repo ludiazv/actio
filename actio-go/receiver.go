@@ -776,8 +776,9 @@ func (r *receiver) accept(src AgentID, body *RequestBody) (entry *capabilityEntr
 		return nil, CodeRequestExpired, "request_expired: the timeout passed before acceptance"
 	}
 	// H1 (a required check, code 109): every listed request attachment must pass C1 and be an
-	// existing regular file (a directory does not count). The handler is never called; the same
-	// check runs for requests found pending at startup.
+	// existing regular file (a directory does not count). The C1 check here is deliberate: these
+	// are peer names from the request, not items, so attachmentNameOf does not apply. The handler
+	// is never called; the same check runs for requests found pending at startup.
 	for _, name := range body.Attachments {
 		if !attachmentNameOk(name) {
 			return nil, CodeAttachmentUnavailable, "attachment_unavailable: " + name
@@ -813,12 +814,9 @@ func (r *receiver) startWork(ex *exchange, entry *capabilityEntry, body *Request
 				RID: ex.rid, Src: ex.header.Src, Attachments: body.Attachments,
 				AttachmentPaths: attachmentPaths(body.Attachments, r.st.folders.forum), // H2: the absolute paths
 				PublishAttachment: func(a Attachment) (string, error) { // I5: the handler's publish
-					name, err := attachmentNameOf(a)
+					name, err := attachmentNameOf(a) // I1+C1: the resolved name, once per item
 					if err != nil {
 						return "", err
-					}
-					if !attachmentNameOk(name) {
-						return "", fmt.Errorf("actio: the attachment name %q breaks the containment rule (C1)", name)
 					}
 					rel := path.Join(string(ex.rid)+".res", name)
 					for _, published := range atts {
@@ -826,7 +824,7 @@ func (r *receiver) startWork(ex *exchange, entry *capabilityEntry, body *Request
 							return "", fmt.Errorf("actio: the attachment name %q was already published in this exchange", name)
 						}
 					}
-					written, err := writeAttachmentItem(ctx, r.st.files, r.st.folders.forum, string(ex.rid)+".res", r.st.folders.agent, a)
+					written, err := writeAttachmentItem(ctx, r.st.files, r.st.folders.forum, string(ex.rid)+".res", r.st.folders.agent, name, a)
 					if err != nil {
 						return "", err
 					}

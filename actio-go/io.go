@@ -168,35 +168,6 @@ func (f *fileIO) copyFile(src, dst, tmpDir string) error {
 	return nil
 }
 
-// copyFileTo copies src to dst through a temp file and a rename, creating dst's parents. It is the
-// no-provider form of copyFile: the user-owned copy helper (A8) has no sync provider, so it writes
-// with the plain os primitives (the copy is the user's, not a protocol file).
-func copyFileTo(src, dst string) error {
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	tmp := dst + "." + newNonce() + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		os.Remove(tmp)
-		return err
-	}
-	if err := out.Close(); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return os.Rename(tmp, dst)
-}
-
 // marshalJSON encodes a protocol value the way the protocol expects: HTML escaping off, so a peer
 // reads the same bytes back. No trailing newline.
 func marshalJSON(value any) ([]byte, error) {
@@ -248,11 +219,13 @@ func (f *fileIO) removePath(target string) error {
 
 // exists reports whether a file or folder is there.
 // isRegularFile reports whether the path is an existing regular file (a directory does not count).
+// It is the H1 acceptance check (code 109): a listed request attachment must be a file in forum.
 func (f *fileIO) isRegularFile(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && info.Mode().IsRegular()
 }
 
+// exists reports whether the path exists (file or folder).
 func (f *fileIO) exists(target string) bool {
 	_, err := os.Stat(target)
 	return err == nil

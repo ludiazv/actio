@@ -174,8 +174,8 @@ func (r *requestor) command(ctx context.Context, dst AgentID, name string, param
 
 // stop releases the watchers and timers of the exchanges still going: every in-flight exchange
 // selects on stopCh and ends, and nothing is armed after it (D-9). A6: it also fires the deadline
-// signal of every callback in flight (a non-blocking send under mu); the callback runs inside the
-// inflight WaitGroup, so the agent's stop already waits for it within the stop bound.
+// signal of every callback in flight (a non-blocking send under mu); a running callback is then
+// bounded by the stopGraceTimer in runCallback (Config.StopGrace), not by stop itself.
 func (r *requestor) stop() {
 	r.mu.Lock()
 	if !r.stopped {
@@ -337,17 +337,15 @@ func (r *requestor) confirm(ex *outbound, resRaw []byte, body *ResponseBody, fin
 	// break C1 are left out of both the outcome and the callback, and each one is logged once.
 	cbNames, cbPaths := attachmentsOutcome(st, ex.rid, body)
 	out.Attachments = cbNames
-	// A2: the callback runs strictly before the outreq line and the .con.json write. It is not called
-	// when there is no callback, an empty list, or the request was cancelled. There is no cutoff:
-	// the library waits for the callback however long it takes (bounded only by the caller's ctx and
-	// by stop()).
+	// A2: the callback runs strictly before the outreq line and the .con.json write, on its own
+	// goroutine (A5), with the stop bound (A6): the stopGraceTimer in runCallback, then abandon.
+	// Not called for no callback, an empty list, or a cancelled request.
 	if opts.OnAttachments != nil && len(cbNames) > 0 && final != FinalCancelled {
 		ctx, cancel := r.callbackCtx(ex, body) // A3: the deadline signal; A6: stop fires it
-		if err := opts.OnAttachments(ctx, ex.rid, cbNames, cbPaths); err != nil {
-			out.AttachmentsError = err.Error()
-			st.emit(LogEvent{Message: fmt.Sprintf("the attachments callback for %s failed: %v", ex.rid, err)})
+		abandonedOut, abandoned := runCallback(st, ctx, cancel, opts.OnAttachments, r.stopCh, st.config.StopGrace, ex, body, &out, cbNames, cbPaths)
+		if abandoned {
+			return abandonedOut, nil
 		}
-		cancel()
 	}
 	env := ExchangeEnvelopes{Req: ex.reqRaw, Can: ex.canRaw, Res: resRaw}
 	if st.files.exists(filepath.Join(r.inboxOf(ex.dst), string(ex.rid)+".json")) { // the D-13 guard: confirm before the archive, not after
@@ -372,16 +370,19 @@ func (r *requestor) confirm(ex *outbound, resRaw []byte, body *ResponseBody, fin
 	return out, werr
 }
 
-// callbackCtx is A3 and A6: the callback's context. It is Done at the deadline (response.ts +
-// ConfirmTimeout - attachmentsDeadlineMargin, read through the agent's clock) or at stop (A6). If
-// the deadline instant has passed, the signal fires at once. The deadline signal is a capacity-1
-// channel registered under mu (the outbound-count mutex); firing it is a non-blocking send. The
-// callback runs on the exchange's own goroutine (A5), with mu not held; the exchange is tracked in
-// inflight, so stop() already waits for it within the stop bound (Config.StopGrace).
+// callbackCtx is A3 and A6: the callback's context, Done at the deadline (response.ts +
+// ConfirmTimeout - attachmentsDeadlineMargin, read through the agent's clock) or at stop. If the
+// deadline instant has passed, the signal fires at once; a signal registered after stop() fires at
+// once too (r.stopped read under mu at registration). The signal is a capacity-1 channel under mu;
+// firing it is a non-blocking send. No lock is held across the callback (A5); its stop bound is
+// the stopGraceTimer in runCallback (Config.StopGrace).
 func (r *requestor) callbackCtx(ex *outbound, body *ResponseBody) (context.Context, context.CancelFunc) {
 	st := r.st
 	sig, stopTimer := deadlineSignal(st.now(), st.config.ConfirmTimeout, body.TS)
 	r.mu.Lock()
+	if r.stopped {
+		sig <- struct{}{}
+	}
 	r.deadlineSignals[sig] = struct{}{}
 	r.mu.Unlock()
 	ctx, cancel := context.WithCancel(context.Background())
