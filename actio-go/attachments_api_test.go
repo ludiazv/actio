@@ -458,4 +458,184 @@ func TestAPIT16CopyAttachmentsToCopiesAndNamesFailures(t *testing.T) {
 			t.Fatal("a copy of the missing b.txt exists")
 		}
 	})
+	// Q3-2 (MO7): the FIRST of two listed files is missing. A helper that stops at the first failure
+	// would copy nothing after it, so the second copy is the witness: the helper tries every file,
+	// and the error names the first file and not the second.
+	t.Run("the_first_listed_file_missing_still_copies_the_rest", func(t *testing.T) {
+		root := t.TempDir()
+		aBytes, bBytes := []byte("the api attachment a"), []byte("the api attachment b")
+		alpha := apiAgent(t, root, "alpha")
+		beta := apiAgent(t, root, "beta")
+		if err := alpha.Capability(apiEchoCap(), func(ctx context.Context, p json.RawMessage, c *actio.CallContext) (any, error) {
+			return map[string]any{"echoed": true}, nil
+		}); err != nil {
+			t.Fatalf("Capability(alpha): %v", err)
+		}
+		// The handler publishes both files, then deletes the FIRST of them from the forum.
+		if err := beta.Capability(apiEchoCap(), func(ctx context.Context, p json.RawMessage, c *actio.CallContext) (any, error) {
+			for _, n := range []string{"a.txt", "b.txt"} {
+				if _, err := c.PublishAttachment(actio.DataAttachment(n, map[string][]byte{"a.txt": aBytes, "b.txt": bBytes}[n])); err != nil {
+					return nil, err
+				}
+			}
+			_ = os.Remove(filepath.Join(root, "forum", string(c.RID)+".res", "a.txt"))
+			return map[string]any{"published": []string{"a.txt", "b.txt"}}, nil
+		}); err != nil {
+			t.Fatalf("Capability(beta): %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := alpha.Start(ctx); err != nil {
+			t.Fatalf("Start(alpha): %v", err)
+		}
+		if err := beta.Start(ctx); err != nil {
+			t.Fatalf("Start(beta): %v", err)
+		}
+		apiSee(t, alpha, "alpha", "beta")
+		dir := t.TempDir()
+		out, err := alpha.Request(ctx, "beta", "echo", map[string]any{}, actio.RequestOptions{
+			Timeout:       10 * time.Second,
+			OnAttachments: actio.CopyAttachmentsTo(dir),
+		})
+		if err != nil {
+			t.Fatalf("Request: %v", err)
+		}
+		if out.FinalStatus != "confirmed" {
+			t.Fatalf("final status: %q (want confirmed)", out.FinalStatus)
+		}
+		// The error names the first (missing) file and not the second.
+		if out.AttachmentsError == "" {
+			t.Fatal("the attachments error is empty, want one naming the missing a.txt")
+		}
+		if !strings.Contains(out.AttachmentsError, "a.txt") {
+			t.Fatalf("the attachments error does not name the missing a.txt: %q", out.AttachmentsError)
+		}
+		if strings.Contains(out.AttachmentsError, "b.txt") {
+			t.Fatalf("the attachments error names b.txt, which was copied: %q", out.AttachmentsError)
+		}
+		header, _ := apiLastOutreq(t, root, "alpha")
+		// The second file is copied byte for byte: the helper tries every file, not just up to the first failure.
+		got, err := os.ReadFile(filepath.Join(dir, string(header.RID), string(header.RID)+".res", "b.txt"))
+		if err != nil {
+			t.Fatalf("the copy of b.txt (the helper must try every file): %v", err)
+		}
+		if !bytes.Equal(got, bBytes) {
+			t.Fatalf("the copy of b.txt: %q, want %q", got, bBytes)
+		}
+		if _, err := os.Stat(filepath.Join(dir, string(header.RID), string(header.RID)+".res", "a.txt")); !os.IsNotExist(err) {
+			t.Fatal("a copy of the missing a.txt exists")
+		}
+	})
+}
+
+// TestAPIConfirmedOutcomeAttachmentsAreAnEmptyList is Q3-3a (A7): a confirmed request whose
+// response lists no attachments has an outcome whose Attachments is a non-nil empty list, never nil.
+func TestAPIConfirmedOutcomeAttachmentsAreAnEmptyList(t *testing.T) {
+	root := t.TempDir()
+	alpha := apiAgent(t, root, "alpha")
+	beta := apiAgent(t, root, "beta")
+	if err := alpha.Capability(apiEchoCap(), func(ctx context.Context, p json.RawMessage, c *actio.CallContext) (any, error) {
+		return map[string]any{"echoed": true}, nil
+	}); err != nil {
+		t.Fatalf("Capability(alpha): %v", err)
+	}
+	if err := beta.Capability(apiEchoCap(), func(ctx context.Context, p json.RawMessage, c *actio.CallContext) (any, error) {
+		return map[string]any{"echoed": true}, nil // no PublishAttachment: the response lists nothing
+	}); err != nil {
+		t.Fatalf("Capability(beta): %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := alpha.Start(ctx); err != nil {
+		t.Fatalf("Start(alpha): %v", err)
+	}
+	if err := beta.Start(ctx); err != nil {
+		t.Fatalf("Start(beta): %v", err)
+	}
+	apiSee(t, alpha, "alpha", "beta")
+	out, err := alpha.Request(ctx, "beta", "echo", map[string]any{}, actio.RequestOptions{Timeout: 10 * time.Second})
+	if err != nil {
+		t.Fatalf("Request: %v", err)
+	}
+	if out.FinalStatus != "confirmed" {
+		t.Fatalf("final status: %q (want confirmed)", out.FinalStatus)
+	}
+	if out.Attachments == nil {
+		t.Fatal("the confirmed outcome's Attachments is nil, want a non-nil empty list (A7: never nil)")
+	}
+	if len(out.Attachments) != 0 {
+		t.Fatalf("the confirmed outcome's Attachments: %v (want empty)", out.Attachments)
+	}
+}
+
+// TestAPIAbandonedOutcomeAttachmentsAreAnEmptyList is Q3-3b (A7): an abandoned request with no
+// captured response (the requestor stops while the exchange is waiting for an answer) has an
+// outcome whose Attachments is a non-nil empty list, never nil.
+func TestAPIAbandonedOutcomeAttachmentsAreAnEmptyList(t *testing.T) {
+	root := t.TempDir()
+	alpha := apiAgent(t, root, "alpha")
+	beta := apiAgent(t, root, "beta")
+	if err := alpha.Capability(apiEchoCap(), func(ctx context.Context, p json.RawMessage, c *actio.CallContext) (any, error) {
+		return map[string]any{"echoed": true}, nil
+	}); err != nil {
+		t.Fatalf("Capability(alpha): %v", err)
+	}
+	// The handler blocks until the exchange is cancelled: the requestor's stop abandons the exchange
+	// while it is waiting for an answer, so no response is captured.
+	handlerCalled := make(chan struct{})
+	if err := beta.Capability(apiEchoCap(), func(ctx context.Context, p json.RawMessage, c *actio.CallContext) (any, error) {
+		close(handlerCalled)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}); err != nil {
+		t.Fatalf("Capability(beta): %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := alpha.Start(ctx); err != nil {
+		t.Fatalf("Start(alpha): %v", err)
+	}
+	if err := beta.Start(ctx); err != nil {
+		t.Fatalf("Start(beta): %v", err)
+	}
+	apiSee(t, alpha, "alpha", "beta")
+	type reqRes struct {
+		out actio.Outcome
+		err error
+	}
+	reqCh := make(chan reqRes, 1)
+	go func() {
+		out, err := alpha.Request(ctx, "beta", "echo", map[string]any{}, actio.RequestOptions{Timeout: 10 * time.Second})
+		reqCh <- reqRes{out, err}
+	}()
+	select {
+	case <-handlerCalled:
+	case <-time.After(apiBound): // named bound
+		t.Fatal("the handler was never called within the bound")
+	}
+	// Stop the requestor while the exchange is in flight: the in-flight exchange abandons, with no
+	// captured response.
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stopCancel()
+	if err := alpha.Stop(stopCtx, actio.StopOptions{}); err != nil {
+		t.Fatalf("Stop(alpha): %v", err)
+	}
+	var res reqRes
+	select {
+	case res = <-reqCh:
+	case <-time.After(apiBound): // named bound
+		t.Fatal("the request did not return within the bound of the stop")
+	}
+	if res.err != nil {
+		t.Fatalf("Request: %v", res.err)
+	}
+	if res.out.FinalStatus != "abandoned" {
+		t.Fatalf("final status: %q (want abandoned)", res.out.FinalStatus)
+	}
+	if res.out.Attachments == nil {
+		t.Fatal("the abandoned outcome's Attachments is nil, want a non-nil empty list (A7: never nil)")
+	}
+	if len(res.out.Attachments) != 0 {
+		t.Fatalf("the abandoned outcome's Attachments: %v (want empty)", res.out.Attachments)
+	}
 }

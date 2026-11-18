@@ -182,14 +182,11 @@ func deadlineSignal(now time.Time, confirmTimeout time.Duration, bodyTS int64) (
 	sig := make(chan struct{}, 1)
 	deadline := time.Unix(bodyTS, 0).Add(confirmTimeout - attachmentsDeadlineMargin)
 	if !deadline.After(now) {
-		sig <- struct{}{} // the instant has passed: fire at once
+		sig <- struct{}{} // the instant has passed: fire at once (the channel was just created empty, so it cannot block)
 		return sig, func() {}
 	}
 	timer := time.AfterFunc(deadline.Sub(now), func() {
-		select {
-		case sig <- struct{}{}:
-		default:
-		}
+		fireSignal(sig)
 	})
 	return sig, func() { timer.Stop() }
 }

@@ -183,10 +183,7 @@ func (r *requestor) stop() {
 		close(r.stopCh)
 	}
 	for sig := range r.deadlineSignals {
-		select {
-		case sig <- struct{}{}:
-		default:
-		}
+		fireSignal(sig)
 	}
 	r.mu.Unlock()
 }
@@ -373,15 +370,15 @@ func (r *requestor) confirm(ex *outbound, resRaw []byte, body *ResponseBody, fin
 // callbackCtx is A3 and A6: the callback's context, Done at the deadline (response.ts +
 // ConfirmTimeout - attachmentsDeadlineMargin, read through the agent's clock) or at stop. If the
 // deadline instant has passed, the signal fires at once; a signal registered after stop() fires at
-// once too (r.stopped read under mu at registration). The signal is a capacity-1 channel under mu;
-// firing it is a non-blocking send. No lock is held across the callback (A5); its stop bound is
-// the stopGraceTimer in runCallback (Config.StopGrace).
+// once too (r.stopped read under mu at registration). Invariant: it never blocks while holding mu;
+// every send on a deadline signal is non-blocking (fireSignal). No lock is held across the callback
+// (A5); its stop bound is the stopGraceTimer in runCallback (Config.StopGrace).
 func (r *requestor) callbackCtx(ex *outbound, body *ResponseBody) (context.Context, context.CancelFunc) {
 	st := r.st
 	sig, stopTimer := deadlineSignal(st.now(), st.config.ConfirmTimeout, body.TS)
 	r.mu.Lock()
 	if r.stopped {
-		sig <- struct{}{}
+		fireSignal(sig)
 	}
 	r.deadlineSignals[sig] = struct{}{}
 	r.mu.Unlock()
@@ -414,7 +411,7 @@ func (r *requestor) abandon(ex *outbound) Outcome {
 	if err := r.deleteAttachments(ex); err != nil {
 		r.st.logf("abandon of %s: the attachment deletion failed: %v", ex.rid, err)
 	}
-	return Outcome{FinalStatus: FinalAbandoned}
+	return Outcome{FinalStatus: FinalAbandoned, Attachments: []string{}}
 }
 
 // finishLost is the D-22 loss of the destination inbox mid-exchange: the folder we can no longer

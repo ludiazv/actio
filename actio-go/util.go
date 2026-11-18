@@ -82,3 +82,11 @@ func newNonce() string {
 	}
 	return hex.EncodeToString(b[:])
 }
+
+// fireSignal fires a capacity-1 signal without blocking: a signal already fired stays fired.
+func fireSignal(sig chan struct{}) {
+	select {
+	case sig <- struct{}{}:
+	default:
+	}
+}

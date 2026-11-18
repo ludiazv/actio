@@ -1354,6 +1354,45 @@ func TestRequestorCallbackStartsAfterStop(t *testing.T) {
 		case <-time.After(300 * time.Millisecond): // named bound
 		}
 	})
+	// T15d (Q3-1): the same registration with ConfirmTimeout 1.5 s — below the 15 s margin, so the
+	// deadline signal is already full. callbackCtx must return within the named bound (a blocking
+	// send on the full signal would hold mu for ever), its ctx must be Done, and outboundCount must
+	// then return within the named bound (mu is free). Every wait is bounded, so a deadlock fails
+	// by name; the mutex probe says which half broke.
+	t.Run("after stop with a full signal: callbackCtx returns and mu is free", func(t *testing.T) {
+		events := make(chan Event, 64)
+		x := newReqTest(t, "me", "peer", events)
+		x.r.st.config.ConfirmTimeout = 1500 * time.Millisecond // below the 15 s margin: the deadline has passed, the signal is full
+		x.r.stop()
+		type ctxRes struct {
+			ctx    context.Context
+			cancel context.CancelFunc
+		}
+		ctxCh := make(chan ctxRes, 1)
+		go func() {
+			ctx, cancel := x.r.callbackCtx(&outbound{rid: newULID(time.Now())}, &ResponseBody{TS: time.Now().Unix()})
+			ctxCh <- ctxRes{ctx, cancel}
+		}()
+		var res ctxRes
+		select {
+		case res = <-ctxCh:
+		case <-time.After(100 * time.Millisecond): // named bound
+			t.Fatal("callbackCtx did not return within 100 ms of starting after stop() with a full signal: it must not block while holding mu")
+		}
+		defer res.cancel()
+		select {
+		case <-res.ctx.Done():
+		case <-time.After(100 * time.Millisecond): // named bound
+			t.Fatal("the callback ctx was not Done within 100 ms: a signal registered after stop() must be fired")
+		}
+		countCh := make(chan int, 1)
+		go func() { countCh <- x.r.outboundCount() }()
+		select {
+		case <-countCh:
+		case <-time.After(100 * time.Millisecond): // named bound
+			t.Fatal("outboundCount did not return within 100 ms: callbackCtx left mu held")
+		}
+	})
 }
 
 // --- D-25 attachments: the requestor's callback (A2, A3, A4) ------------------------
