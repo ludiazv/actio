@@ -16,6 +16,12 @@ import (
 	"time"
 )
 
+// answerBound is the named bound on a leg whose only bound is the test's own cooperation (its
+// x.answer, or a test action like deleting the destination folder): if a mutant stops the answer
+// path, the leg fails at this bound with a message instead of hanging the suite (plan §5, oracle
+// rule 3). One constant for the whole family of answer-bounded legs, named again in the message.
+const answerBound = 5 * time.Second
+
 // testCapability is the one capability the fake peers offer; its result schema is what the
 // result-check tests run against.
 func testCapability() Capability {
@@ -319,7 +325,11 @@ func TestRequestSequentialAndConcurrentSameDestination(t *testing.T) {
 		rid := waitForNewRequest(t, x.inbox, seen)
 		seen[rid] = true
 		x.answer(rid, okBody())
-		<-done
+		select {
+		case <-done:
+		case <-time.After(answerBound):
+			t.Fatalf("the exchange never came back within %s: the leg's own bound, not the scheduler", answerBound)
+		}
 	}
 	// Two at once to the same inbox: the two request files of this phase, not the earlier ones.
 	doneA := runRequest(t, x.r, "peer", "cap", nil, RequestOptions{})
@@ -371,7 +381,11 @@ func TestRequestDestinationFolderDeleted(t *testing.T) {
 	if err := os.RemoveAll(x.inbox); err != nil {
 		t.Fatal(err)
 	}
-	<-done
+	select {
+	case <-done:
+	case <-time.After(answerBound):
+		t.Fatalf("the exchange never came back within %s: the leg's own bound, not the scheduler", answerBound)
+	}
 	// The log report for the folder we can no longer watch (not an IgnoredEvent, and no fail).
 	found := false
 	deadline := time.Now().Add(2 * time.Second)
@@ -468,7 +482,11 @@ func TestRequestPeerErrorAnswerIsNotAGoError(t *testing.T) {
 	}()
 	rid := waitForRequest(t, x.inbox)
 	x.answer(rid, errorBody(CodeRequestorNotAllowed, "requestor_not_allowed: not listed in accepts_from"))
-	<-done
+	select {
+	case <-done:
+	case <-time.After(answerBound):
+		t.Fatalf("the exchange never came back within %s: the leg's own bound, not the scheduler", answerBound)
+	}
 	if err != nil {
 		t.Fatalf("a peer's error answer is a Go error: %v", err)
 	}
@@ -500,7 +518,11 @@ func TestRequestResultSchemaViolationIsResultError(t *testing.T) {
 	}()
 	rid := waitForRequest(t, x.inbox)
 	x.answer(rid, ResponseBody{TS: time.Now().Unix(), Nonce: newNonce(), Error: false, Cancellation: false, Result: json.RawMessage(`{"ok":"not a boolean"}`), Attachments: []string{}})
-	<-done
+	select {
+	case <-done:
+	case <-time.After(answerBound):
+		t.Fatalf("the exchange never came back within %s: the leg's own bound, not the scheduler", answerBound)
+	}
 	if err == nil {
 		t.Fatal("no error for a result that violates the schema")
 	}
@@ -825,7 +847,11 @@ func TestRequestAttachmentsPublishedAndDeleted(t *testing.T) {
 	forumFile := filepath.Join(x.root, FolderForum, string(rid)+".req", "a.txt") // I3: forum/<rid>.req/<name>
 	waitForFile(t, forumFile)
 	x.answer(rid, okBody())
-	<-done
+	select {
+	case <-done:
+	case <-time.After(answerBound):
+		t.Fatalf("the exchange never came back within %s: the leg's own bound, not the scheduler", answerBound)
+	}
 	if _, err := os.Stat(filepath.Join(x.root, FolderForum, string(rid)+".req")); !os.IsNotExist(err) {
 		t.Fatal("the <rid>.req/ folder survived the exchange")
 	}
@@ -856,7 +882,11 @@ func TestRequestDiariumKeepsEnvelopesAsExchanged(t *testing.T) {
 	done := runRequest(t, x.r, "peer", "cap", nil, RequestOptions{})
 	rid := waitForRequest(t, x.inbox)
 	x.answer(rid, okBody())
-	<-done
+	select {
+	case <-done:
+	case <-time.After(answerBound):
+		t.Fatalf("the exchange never came back within %s: the leg's own bound, not the scheduler", answerBound)
+	}
 
 	// The raw file, not ReadDiarium: the reader re-validates each line and its decode reorders the
 	// keys, so only the file proves the bytes as exchanged.
