@@ -27,6 +27,7 @@ import referencing
 from jsonschema import Draft202012Validator
 
 from actio import ActioAgent, Capability, CapabilityHandler, CommandHandler, LogEvent
+from actio._attachments import Attachment
 from actio._config import ActioConfig
 from actio._protocol import DiariumEntry
 from actio._receiver import HANDLER_CANCEL_WAIT
@@ -2076,7 +2077,9 @@ class TwoAgentTest(AgentTest):
         released = asyncio.Event()
 
         async def publishing(params: Any, ctx: Any) -> dict[str, Any]:
-            await ctx.publish_attachment("notes/out.txt", b"the answer's own file")
+            await ctx.publish_attachment(
+                Attachment(name="notes/out.txt", data=b"the answer's own file")
+            )
             await released.wait()  # hold the exchange open: no response file yet
             return {"text": "done"}
 
@@ -2086,12 +2089,17 @@ class TwoAgentTest(AgentTest):
             await beta.start()
             await self._see(alpha, "notes")
             call = asyncio.create_task(alpha.request(PEER, "notes", {}, timeout=0))
-            forum_file = root / "forum" / "notes" / "out.txt"
+
+            def res_attachment_files() -> list[Path]:
+                # I5 writes to `forum/<rid>.res/<name>`; the `rid` is the exchange's, not known here.
+                return sorted((root / "forum").glob("*.res/notes/out.txt"))
+
             await wait_for(
                 "the response attachment in the shared forum",
-                lambda: forum_file.exists(),
+                lambda: len(res_attachment_files()) == 1,
                 timeout=WATCH_SETTLE,
             )
+            forum_file = res_attachment_files()[0]
             self.assertEqual(forum_file.read_bytes(), b"the answer's own file")
             # The handler is parked: the file is in the forum before any response exists to list it.
             self.assertEqual(list(inbox_dir(root, PEER).glob("*.res.json")), [])
@@ -2113,7 +2121,8 @@ class TwoAgentTest(AgentTest):
             self.assertEqual([line["final_status"] for line in archived], ["confirmed"])
             res = cast(dict[str, Any], archived[0]["res"])
             self.assertEqual(
-                cast(dict[str, Any], res["response"])["attachments"], ["notes/out.txt"]
+                cast(dict[str, Any], res["response"])["attachments"],
+                [forum_file.relative_to(root / "forum").as_posix()],
             )
             await wait_for(
                 "beta's archive to take the attachment",

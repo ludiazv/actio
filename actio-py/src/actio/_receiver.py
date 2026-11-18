@@ -7,13 +7,24 @@ import contextlib
 import dataclasses
 import os
 import re
+import stat
 from collections.abc import Callable, Coroutine, Mapping
-from pathlib import Path
 from typing import Any, Protocol, cast
 
+from ._attachments import (
+    Attachment,
+    AttachmentItem,
+    _generated_data,
+    attachment_name,
+    contained_name,
+    forum_path,
+    remove_names,
+)
 from ._diarium import inreq_event, log_event
 from ._files import (
+    copy_file,
     dumps,
+    io_hop,
     loads,
     make_dirs,
     mtime_ns,
@@ -141,22 +152,27 @@ class _Exchange:
 
 
 class _CapabilityContext:
-    """The per-request context a handler sees: `rid`, `src`, the cancel flag, attachments, publish."""
+    """The per-request context a handler sees: `rid`, `src`, the cancel flag, the attachment names,
+    their absolute paths, and publish. The paths (H2) are in `forum`, in `attachments`' order, and
+    are guaranteed until the handler returns, unless the request was cancelled; the library copies
+    nothing. `publish_attachment` (I5) takes one item and returns the name it wrote."""
 
     rid: str
     src: AgentId
     cancelled: asyncio.Event
     attachments: list[str]
+    attachment_paths: list[str]
 
     def __init__(self, receiver: Receiver, ex: _Exchange) -> None:
         self.rid, self.src = ex.rid, ex.header["src"]
         self.cancelled = ex.cancelled
         body = ex.request["request"] if ex.request is not None else None
         self.attachments = list(body.get("attachments") or []) if isinstance(body, dict) else []
+        self.attachment_paths = [forum_path(receiver._forum, n) for n in self.attachments]
         self._receiver, self._ex = receiver, ex
 
-    async def publish_attachment(self, name: str, data: bytes) -> str:
-        return await self._receiver._publish_attachment(self._ex, name, data)
+    async def publish_attachment(self, item: AttachmentItem) -> str:
+        return await self._receiver._publish_attachment(self._ex, item)
 
 
 @dataclasses.dataclass(slots=True)
@@ -489,7 +505,7 @@ class Receiver:
             ex.cancelled.set()
         if ex.cancelled.is_set():
             return await self._respond(ex, "cancellation")
-        verdict = self._accept(ex, body)
+        verdict = await self._accept(ex, body)
         if verdict is not None:
             return await self._respond(ex, "error", result={"code": verdict[0], "msg": verdict[1]})
         entry = self._entries[body["name"]]
@@ -528,7 +544,7 @@ class Receiver:
         handler = cast(CapabilityHandler, entry.handler)
         ex.result = await handler(body["parameters"], _CapabilityContext(self, ex))
 
-    def _accept(self, ex: _Exchange, body: RequestBody) -> tuple[int, str] | None:
+    async def _accept(self, ex: _Exchange, body: RequestBody) -> tuple[int, str] | None:
         # A0, in the protocol's table order; the first failure found is answered. There is no 104:
         # a foreign `actio_version` fails the schema first, with a schema reason.
         if self._ctx.spec().get("disabled") is True:
@@ -544,8 +560,8 @@ class Receiver:
             return 103, f"requestor_not_allowed: {body['name']!r} does not accept {src!r}"
         if (reason := check_params(entry.cap, body["parameters"] or {})) is not None:
             return 105, f"invalid_parameters: {body['name']!r}: {reason}"
-        if any(not self._inside_forum(a) for a in body["attachments"] or []):
-            return 105, "invalid_parameters: an attachment path escapes forum"
+        if (missing := await self._attachments_available(body)) is not None:
+            return 109, missing
         peer = self._hooks.peer_spec(src)
         if peer is not None and not self._shares_namespace(self._ctx.spec(), peer):
             return 106, f"namespace_mismatch: no shared namespace with {src!r}"
@@ -555,9 +571,21 @@ class Receiver:
             return 108, f"request_expired: the timeout of {timeout}s passed before acceptance"
         return None
 
-    def _inside_forum(self, name: str) -> bool:
-        forum = Path(self._forum)
-        return (forum / name).resolve().is_relative_to(forum.resolve())
+    async def _attachments_available(self, body: RequestBody) -> str | None:
+        # H1, at A0: every listed request attachment passes C1 and is an existing regular file in
+        # `forum`; the first that is not is named in a 109, and the handler is never called. A
+        # directory does not count. This replaces the old 105 escape check, which now also covers a
+        # missing file and a non-regular one.
+        for name in body["attachments"] or []:
+            if contained_name(name) is None:
+                return f"attachment_unavailable: {name!r} leaves forum"
+            try:
+                st = await io_hop(os.stat, forum_path(self._forum, name))
+            except OSError:
+                return f"attachment_unavailable: {name!r} is not a file in forum"
+            if not stat.S_ISREG(st.st_mode):
+                return f"attachment_unavailable: {name!r} is not a regular file in forum"
+        return None
 
     @staticmethod
     def _shares_namespace(a: Spec, b: Spec) -> bool:
@@ -901,8 +929,11 @@ class Receiver:
         await self._ctx.append_diarium(event)
         for suffix in (".json", ".can.json", ".res.json", ".con.json"):
             await remove(os.path.join(self._inbox, ex.rid + suffix))
-        for name in ex.attachments:
-            await remove(os.path.join(self._forum, name))
+        if ex.attachments:
+            # C3: the response attachments this exchange published, then the folders under
+            # `<rid>.res/`, then `<rid>.res/` — by name, never by listing. This runs for an exchange
+            # answered with a cancellation or an error as well as a confirmed one.
+            await remove_names(self._forum, ex.attachments)
         del self._exchanges[ex.rid]
         self._ctx.emit(InreqEvent(rid=ex.rid, final_status=final_status))
         self._hooks.on_state_change()
@@ -937,15 +968,34 @@ class Receiver:
 
     # --- attachments --------------------------------------------------------------
 
-    async def _publish_attachment(self, ex: _Exchange, name: str, data: bytes) -> str:
-        # Written to `forum` in one atomic operation through the sync provider's hooks; a half-taken
-        # attachment is what a peer reads back as a truncated file. The archive deletes it.
-        target = Path(self._forum) / name
-        if not target.resolve().is_relative_to(Path(self._forum).resolve()):
-            raise ValueError(f"attachment {name!r} escapes forum")
-        await make_dirs(str(target.parent))
-        await write_bytes_atomic(str(target), data, self._ctx.folders.agent, self._ctx.sync)
-        ex.attachments.append(name)
+    async def _publish_attachment(self, ex: _Exchange, item: AttachmentItem) -> str:
+        # I5: publish one response attachment to `forum/<rid>.res/<name>`, through the shared rules.
+        # It fails — writing nothing — on a name that breaks C1, a name already published in this
+        # exchange, or a generator that raises or returns non-bytes. The generator runs inside the
+        # handler's own time: the call is not bounded by the library. The archive (C3) deletes it.
+        name = attachment_name(item)
+        if contained_name(name) is None:
+            raise ValueError(f"attachment name leaves the forum (C1): {name!r}")
+        rel = f"{ex.rid}.res/{name}"
+        if rel in ex.attachments:
+            raise ValueError(f"attachment {name!r} is already published in this exchange (I2)")
+        target = forum_path(self._forum, rel)
+        folder = os.path.dirname(target)
+        await make_dirs(folder)
+        if isinstance(item, Attachment) and item.data is not None:
+            data = item.data
+            payload = data if isinstance(data, bytes) else await _generated_data(data, name)
+            await write_bytes_atomic(target, payload, folder, self._ctx.sync)
+        else:
+            source = item if not isinstance(item, Attachment) else item.path
+            assert source is not None  # a path item names its file (`__post_init__`)
+            try:
+                await copy_file(os.fspath(source), target, folder, self._ctx.sync)
+            except OSError as err:
+                raise ValueError(
+                    f"attachment {name!r}: the path names no regular file (I1): {err}"
+                ) from err
+        ex.attachments.append(rel)
         return name
 
     # --- the entries ----------------------------------------------------------------

@@ -362,9 +362,10 @@ class ShapeTest(unittest.TestCase):
                 self.src = "peer"
                 self.cancelled = asyncio.Event()
                 self.attachments: list[str] = []
+                self.attachment_paths: list[str] = []
 
-            async def publish_attachment(self, name: str, data: bytes) -> str:
-                return name
+            async def publish_attachment(self, item: object) -> str:
+                return "a-name"
 
         self.assertIsInstance(Ctx(), actio.CapabilityContext)
 

@@ -19,6 +19,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, cast
 
+from actio._attachments import Attachment
 from actio._config import load_config
 from actio._diarium import append, read_diarium
 from actio._protocol import CancellationBody, DiariumEntry, ExchangeRecord, Spec, StatusState
@@ -579,23 +580,81 @@ class LaneATest(ReceiverTest):
 
     async def test_the_handler_publishes_an_attachment_that_the_archive_deletes(self) -> None:
         async def handler(parameters: Any, ctx: Any) -> str:
-            await ctx.publish_attachment("notes/out.txt", b"the summary")
+            await ctx.publish_attachment(Attachment(name="notes/out.txt", data=b"the summary"))
             return "short"
 
         with actio_tree() as root:
             await self.boot(root, handlers={"summarize": handler})
             r = rid(2)
             await self.files(root, **{f"{r}.json": request_file(r)})
-            forum_file = agent_dir(root) / "forum" / "notes" / "out.txt"
+            # I5 publishes to `forum/<rid>.res/<name>`; the response carries that forum-relative name.
+            forum_file = agent_dir(root) / "forum" / f"{r}.res" / "notes" / "out.txt"
             await wait_for("the attachment in the forum", lambda: forum_file.exists())
             self.assertEqual(forum_file.read_bytes(), b"the summary")
             await wait_until("the archive", archived_check(root, r))
             record = await inreq_for(root, r)
             assert record is not None
-            self.assertEqual(res_body(record)["attachments"], ["notes/out.txt"])
+            self.assertEqual(res_body(record)["attachments"], [f"{r}.res/notes/out.txt"])
             # The archive's `inreq` line comes first, the deletions after: wait for this one.
             await wait_for("the attachment deleted", lambda: not forum_file.exists())
             self.assertFalse(forum_file.exists())
+            # C3 removes the whole `<rid>.res/` folder, not just the file.
+            self.assertFalse((agent_dir(root) / "forum" / f"{r}.res").exists())
+
+    async def test_publish_attachment_fails_writing_nothing(self) -> None:
+        # T11: `../x` fails and writes nothing; a duplicate name fails the second time, leaving the
+        # first file unchanged; a failing generator writes nothing; a local-file item publishes its
+        # bytes.
+        outcomes: list[str] = []
+        local_src_box: list[Path] = []
+
+        def bad_generator() -> bytes:
+            raise RuntimeError("the generator fails")
+
+        async def handler(parameters: Any, ctx: Any) -> str:
+            try:
+                await ctx.publish_attachment(Attachment(name="../x", data=b"x"))
+                outcomes.append("escape:ok")
+            except ValueError:
+                outcomes.append("escape:refused")
+            await ctx.publish_attachment(Attachment(name="out.txt", data=b"one"))
+            outcomes.append("data:ok")
+            try:
+                await ctx.publish_attachment(Attachment(name="out.txt", data=b"two"))
+                outcomes.append("dup:ok")
+            except ValueError:
+                outcomes.append("dup:refused")
+            try:
+                await ctx.publish_attachment(Attachment(name="gen.bin", data=bad_generator))
+                outcomes.append("gen:ok")
+            except ValueError:
+                outcomes.append("gen:refused")
+            await ctx.publish_attachment(local_src_box[0])
+            outcomes.append("local:ok")
+            return "short"
+
+        with actio_tree() as root:
+            await self.boot(root, handlers={"summarize": handler})
+            local_src = agent_dir(root) / "local-src.txt"
+            local_src.write_bytes(b"the local bytes")
+            local_src_box.append(local_src)
+            r = rid(30)
+            await self.files(root, **{f"{r}.json": request_file(r)})
+            await wait_for("the response", lambda: self.res_path(root, r).exists())
+            self.assertEqual(
+                outcomes, ["escape:refused", "data:ok", "dup:refused", "gen:refused", "local:ok"]
+            )
+            res = await self.read_res(root, r)
+            self.assertFalse(res["response"]["error"])
+            self.assertEqual(
+                res["response"]["attachments"],
+                [f"{r}.res/out.txt", f"{r}.res/local-src.txt"],
+            )
+            res_dir = agent_dir(root) / "forum" / f"{r}.res"
+            self.assertEqual((res_dir / "out.txt").read_bytes(), b"one")  # the first write stands
+            self.assertEqual((res_dir / "local-src.txt").read_bytes(), b"the local bytes")
+            self.assertFalse((res_dir / "x").exists())  # the escape wrote nothing
+            self.assertFalse((res_dir / "gen.bin").exists())  # the failing generator wrote nothing
 
     async def test_work_time_uses_the_clock_the_receiver_reads(self) -> None:
         with actio_tree() as root:
@@ -688,12 +747,62 @@ class AcceptanceTest(ReceiverTest):
                 root, request_file(rid(5), parameters={}), 105, "missing required parameter"
             )
 
-    async def test_attachment_escaping_the_forum_is_105(self) -> None:
+    async def _expect_109(
+        self, root: Path, file: dict[str, Any], calls: list[int], what: str
+    ) -> None:
+        # H1: the response is a 109 whose `msg` names the first unavailable attachment, and the
+        # handler is never called.
+        r = file["rid"]
+        await self.files(root, **{f"{r}.json": file})
+        await wait_for(f"the 109 response for {what}", lambda: self.res_path(root, r).exists())
+        res = await self.read_res(root, r)
+        self.assertTrue(res["response"]["error"])
+        self.assertFalse(res["response"]["cancellation"])
+        self.assertEqual(res["response"]["result"]["code"], 109)
+        self.assertTrue(
+            res["response"]["result"]["msg"].startswith("attachment_unavailable:"),
+            f"the msg does not name the attachment: {res['response']['result']['msg']!r}",
+        )
+        self.assertEqual(calls, [], f"the handler ran on an unavailable attachment: {what}")
+
+    async def test_a_missing_listed_attachment_is_109(self) -> None:
+        # T3: the envelope lists a file that is not in `forum`; the handler is never called.
+        calls: list[int] = []
+
+        async def handler(parameters: Any, ctx: Any) -> str:
+            calls.append(1)
+            return "short"
+
         with actio_tree() as root:
-            await self.boot(root)
-            await self._expect_code(
-                root, request_file(rid(6), attachments=["../evil.txt"]), 105, "escaping attachment"
+            await self.boot(root, handlers={"summarize": handler})
+            await self._expect_109(
+                root, request_file(rid(6), attachments=["req/missing.bin"]), calls, "missing file"
             )
+
+    async def test_an_escaping_or_invalid_attachment_is_109(self) -> None:
+        # T4: an escaping name (a file at the escaped target exists), a double slash, a backslash,
+        # and a directory in `forum` are all 109; the handler is never called and nothing outside
+        # `forum` is read or deleted.
+        calls: list[int] = []
+
+        async def handler(parameters: Any, ctx: Any) -> str:
+            calls.append(1)
+            return "short"
+
+        with actio_tree() as root:
+            await self.boot(root, handlers={"summarize": handler})
+            forum = agent_dir(root) / "forum"
+            outside = forum.parent / "outside.txt"
+            outside.write_text("do not read", encoding="utf-8")
+            (forum / "adir").mkdir()
+            for i, name in enumerate(
+                ["../outside.txt", "a/../../outside.txt", "a//b.txt", "a\\b.txt", "adir"]
+            ):
+                await self._expect_109(
+                    root, request_file(rid(20 + i), attachments=[name]), calls, name
+                )
+            self.assertTrue(outside.exists(), "the escaped file was read or deleted")
+            self.assertEqual(calls, [], "the handler ran on an unavailable attachment")
 
     async def test_no_shared_namespace_is_106(self) -> None:
         with actio_tree() as root:
