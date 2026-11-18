@@ -22,6 +22,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
+from actio._attachments import Attachment, AttachmentsInfo
 from actio._config import load_config
 from actio._diarium import append, read_diarium
 from actio._protocol import DiariumEntry, ResponseBody, Spec, StatusState
@@ -184,13 +185,80 @@ class B1Test(RequestorTestCase):
         self.assertEqual(req["dst"], "summarizer")
         self.assertEqual(req["src"], "planner")
         self.assertEqual(req["request"]["name"], "summarize")
-        self.assertEqual(req["request"]["attachments"], ["a.txt", "b.txt"])
-        # the attachments sit in forum under their names, with the peer's content
-        self.assertEqual((self.root / "forum" / "a.txt").read_text(encoding="utf-8"), "alpha")
-        self.assertEqual((self.root / "forum" / "b.txt").read_text(encoding="utf-8"), "beta")
+        # I3: the items are listed by their `forum/<rid>.req/` names
+        self.assertEqual(req["request"]["attachments"], [f"{rid}.req/a.txt", f"{rid}.req/b.txt"])
+        # the items sit in forum under `forum/<rid>.req/`, with the peer's content
+        self.assertEqual(
+            (self.root / "forum" / f"{rid}.req" / "a.txt").read_text(encoding="utf-8"), "alpha"
+        )
+        self.assertEqual(
+            (self.root / "forum" / f"{rid}.req" / "b.txt").read_text(encoding="utf-8"), "beta"
+        )
         await write_response(self.peer_inbox, req)
         outcome = await asyncio.wait_for(t, WAKE)
         self.assertEqual(outcome.final_status, "confirmed")
+        self.assertFalse((self.root / "forum" / f"{rid}.req").exists())  # B5 took the folder out
+
+    async def test_b1_refuses_before_anything_is_written(self) -> None:
+        """I4: the call is refused locally - no envelope at the peer, nothing in the forum."""
+        # (1) two items of one name
+        a = self.root / "n.txt"
+        a.write_text("one", encoding="utf-8")
+        b = self.root / "m.txt"
+        b.write_text("two", encoding="utf-8")
+        with self.assertRaises(ValueError) as cm:
+            await self.requestor.request(
+                "summarizer",
+                "summarize",
+                attachments=[
+                    Attachment(name="n.txt", path=a),
+                    Attachment(name="n.txt", path=b),
+                ],
+            )
+        self.assertIn("n.txt", str(cm.exception))
+        # (2) a path that names no file
+        with self.assertRaises(ValueError) as cm:
+            await self.requestor.request("summarizer", "summarize", attachments=["ghost.pdf"])
+        self.assertIn("ghost.pdf", str(cm.exception))
+
+        # (3) a generator that raises, after a valid item: the valid item's file goes with it
+        async def boom() -> bytes:
+            raise RuntimeError("the data source failed")
+
+        ok = self.root / "ok.txt"
+        ok.write_text("ok", encoding="utf-8")
+        with self.assertRaises(ValueError) as cm:
+            await self.requestor.request(
+                "summarizer",
+                "summarize",
+                attachments=[str(ok), Attachment(name="bad.txt", data=boom)],
+            )
+        self.assertIn("bad.txt", str(cm.exception))
+        # (4) a call cancelled while a generator is waiting: the generator may finish, the call is refused
+        gate = asyncio.Event()
+        waiting = asyncio.Event()
+
+        async def slow() -> bytes:
+            waiting.set()
+            await gate.wait()
+            return b"late"
+
+        cancel = asyncio.Event()
+        t = asyncio.create_task(
+            self.requestor.request(
+                "summarizer",
+                "summarize",
+                attachments=[Attachment(name="slow.txt", data=slow)],
+                cancel=cancel,
+            )
+        )
+        await asyncio.wait_for(waiting.wait(), WAKE)
+        cancel.set()
+        gate.set()  # the generator may finish; the call is already refused
+        with self.assertRaises(ValueError):
+            await asyncio.wait_for(t, WAKE)
+        self.assertEqual(list(self.peer_inbox.glob("*.json")), [])  # no envelope went out
+        self.assertEqual(sorted(os.listdir(self.root / "forum")), [])  # nothing from the calls
 
     async def test_b1_peer_named_paths_land_inside_the_forum_under_their_basename(self) -> None:
         deep = self.root / "deep" / "deeper"
@@ -202,13 +270,15 @@ class B1Test(RequestorTestCase):
         )
         rid = await self._one_request_rid()
         req = read_envelope(self.peer_inbox, rid)
-        self.assertEqual(req["request"]["attachments"], ["paper.pdf"])
+        self.assertEqual(req["request"]["attachments"], [f"{rid}.req/paper.pdf"])  # I3
         await write_response(self.peer_inbox, req)
         await asyncio.wait_for(t, WAKE)
         (_, forum_at_line) = next(e for e in self.ctx.diarium if e[0]["event"] == "outreq")
-        self.assertIn("paper.pdf", forum_at_line)  # the copy sat in forum under its bare name
+        self.assertIn(
+            f"{rid}.req", forum_at_line
+        )  # the item sat in its folder at the line's moment
         self.assertFalse((self.root / "forum" / "deep").exists())  # no peer-named path inside forum
-        self.assertFalse((self.root / "forum" / "paper.pdf").exists())  # B5 took it out again
+        self.assertFalse((self.root / "forum" / f"{rid}.req").exists())  # B5 took the folder out
 
     async def test_b1_refuses_a_basename_collision_locally(self) -> None:
         a = self.root / "x" / "same.txt"
@@ -219,11 +289,9 @@ class B1Test(RequestorTestCase):
         b.write_text("two", encoding="utf-8")
         with self.assertRaises(ValueError) as cm:
             await self.requestor.request("summarizer", "summarize", attachments=[str(a), str(b)])
-        message = str(cm.exception)
-        self.assertIn(str(a), message)
-        self.assertIn(str(b), message)
+        self.assertIn("same.txt", str(cm.exception))  # the clashing name (I2)
         self.assertEqual(list(self.peer_inbox.glob("*.json")), [])  # no request went out
-        self.assertFalse((self.root / "forum" / "same.txt").exists())  # nothing was copied
+        self.assertEqual(sorted(os.listdir(self.root / "forum")), [])  # nothing was written
 
 
 class B2Test(RequestorTestCase):
@@ -300,9 +368,11 @@ class B3Test(RequestorTestCase):
         self.assertEqual(lines[0]["final_status"], "confirmed")
         self.assertIsNotNone(lines[0]["con"])
         (entry, forum_at_line) = next(e for e in self.ctx.diarium if e[0]["event"] == "outreq")
-        self.assertIn("att.txt", forum_at_line)
-        # B5: our request attachment is gone; the peer's response attachment is not ours to delete
-        self.assertFalse((self.root / "forum" / "att.txt").exists())
+        self.assertIn(
+            f"{rid}.req", forum_at_line
+        )  # the items sat in their folder at the line's moment
+        # B5: our request folder is gone; the peer's response attachment is not ours to delete
+        self.assertFalse((self.root / "forum" / f"{rid}.req").exists())
         self.assertTrue(peer_att.is_file())
 
     async def test_a_peer_that_archived_first_is_recorded_without_a_con(self) -> None:
@@ -342,7 +412,7 @@ class B4Test(RequestorTestCase):
         self.assertEqual(len(lines), 1)
         self.assertEqual(lines[0]["final_status"], "abandoned")
         self.assertIsNotNone(lines[0]["can"])
-        self.assertFalse((self.root / "forum" / "att.txt").exists())  # B5 on the give-up
+        self.assertFalse((self.root / "forum" / f"{rid}.req").exists())  # B5 on the give-up
 
     async def test_a_cancellation_response_ends_the_exchange_cancelled(self) -> None:
         t = asyncio.create_task(self.requestor.request("summarizer", "summarize", timeout=TIMEOUT))
@@ -392,7 +462,7 @@ class CancelledCallerTest(RequestorTestCase):
                     await asyncio.sleep(0.01)
         # the exchange ended in the background: its B4, its give-up, its diarium line, its B5
         self.assertTrue((self.peer_inbox / f"{rid}.can.json").exists())
-        self.assertFalse((self.root / "forum" / "att.txt").exists())
+        self.assertFalse((self.root / "forum" / f"{rid}.req").exists())
         lines = self._outreq_lines()
         self.assertEqual([d["final_status"] for d in lines], ["abandoned"])
 
@@ -504,7 +574,8 @@ class OrderTest(RequestorTestCase):
         order: list[str] = []
         forum = str(self.ctx.folders.forum)
         module = importlib.import_module("actio._requestor")
-        real_write, real_remove = module.write_json_atomic, module.remove
+        att_module = importlib.import_module("actio._attachments")
+        real_write, real_remove = module.write_json_atomic, att_module.remove
 
         async def write(path: str, obj: Any, tmp_dir: str, provider: Any) -> None:
             if path.endswith(".con.json"):
@@ -530,7 +601,7 @@ class OrderTest(RequestorTestCase):
         attachment.write_text("body", encoding="utf-8")
         with (
             mock.patch.object(module, "write_json_atomic", write),
-            mock.patch.object(module, "remove", remove),
+            mock.patch.object(att_module, "remove", remove),
         ):
             task = asyncio.create_task(
                 self.requestor.request(
@@ -683,6 +754,194 @@ class SelfCallTest(RequestorTestCase):
         await write_response(own_inbox, req)  # the receiver writes beside the request, as usual
         outcome = await asyncio.wait_for(t, WAKE)
         self.assertEqual(outcome.final_status, "confirmed")
+
+
+class AttachmentsCallbackTest(RequestorTestCase):
+    """D-25, A1-A7: the `on_attachments` callback of `request()`. The peer is the test: it writes a
+    normal response that lists one attachment under `forum/<rid>.res/`."""
+
+    async def _answer_with_attachment(self, rid: str) -> None:
+        req = read_envelope(self.peer_inbox, rid)
+        target = self.root / "forum" / f"{rid}.res" / "out.txt"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"the answer")
+        await write_response(self.peer_inbox, req, attachments=[f"{rid}.res/out.txt"])
+
+    async def test_the_outcome_lists_the_response_attachments_without_a_callback(self) -> None:
+        # A7: the names the captured response listed, in order
+        t = asyncio.create_task(self.requestor.request("summarizer", "summarize"))
+        rid = await self._one_request_rid()
+        await self._answer_with_attachment(rid)
+        outcome = await asyncio.wait_for(t, WAKE)
+        self.assertEqual(outcome.final_status, "confirmed")
+        self.assertEqual(outcome.attachments, [f"{rid}.res/out.txt"])
+        self.assertIsNone(outcome.attachments_error)
+
+    async def test_the_deadline_signal_is_not_set_when_the_callback_starts(self) -> None:
+        # A3, the real clock: res.ts + confirm_timeout - 15 s is still ahead
+        self.ctx.config = replace(self.ctx.config, confirm_timeout=120.0)
+        seen: list[bool] = []
+
+        async def cb(paths: list[str], info: AttachmentsInfo) -> None:
+            seen.append(info.deadline.is_set())
+
+        t = asyncio.create_task(
+            self.requestor.request("summarizer", "summarize", on_attachments=cb)
+        )
+        rid = await self._one_request_rid()
+        await self._answer_with_attachment(rid)
+        outcome = await asyncio.wait_for(t, WAKE)
+        self.assertEqual(outcome.final_status, "confirmed")
+        self.assertEqual(seen, [False])
+
+    async def test_the_deadline_signal_is_already_set_once_the_window_has_passed(self) -> None:
+        # A3, the agent's clock pushed 110 s forward (the project's clock seam): at once
+        self.ctx.config = replace(
+            self.ctx.config, confirm_timeout=120.0, clock=lambda: time.time() + 110
+        )
+        got = asyncio.Event()
+
+        async def cb(paths: list[str], info: AttachmentsInfo) -> None:
+            await asyncio.wait_for(info.deadline.wait(), 10.0)  # bounded
+            got.set()
+
+        t = asyncio.create_task(
+            self.requestor.request("summarizer", "summarize", on_attachments=cb)
+        )
+        rid = await self._one_request_rid()
+        await self._answer_with_attachment(rid)
+        outcome = await asyncio.wait_for(t, WAKE)
+        self.assertEqual(outcome.final_status, "confirmed")
+        self.assertTrue(got.is_set())
+
+    async def test_a_failing_callback_is_logged_and_the_exchange_confirms(self) -> None:
+        # A4: the message on the outcome, one log event naming the rid; the protocol goes on
+        def cb(paths: list[str], info: AttachmentsInfo) -> None:
+            raise RuntimeError("the copy failed")  # sync: the lane runs it off the loop (A5)
+
+        t = asyncio.create_task(
+            self.requestor.request("summarizer", "summarize", on_attachments=cb)
+        )
+        rid = await self._one_request_rid()
+        await self._answer_with_attachment(rid)
+        outcome = await asyncio.wait_for(t, WAKE)
+        self.assertEqual(outcome.final_status, "confirmed")
+        self.assertEqual(outcome.attachments, [f"{rid}.res/out.txt"])
+        self.assertEqual(outcome.attachments_error, "the copy failed")
+        logs = [e for e in self.ctx.events if isinstance(e, LogEvent) and rid in e.message]
+        self.assertEqual(len(logs), 1)
+        diarium_logs = [
+            entry
+            for entry, _ in self.ctx.diarium
+            if entry["event"] == "log" and rid in str(entry["event_data"])
+        ]
+        self.assertEqual(len(diarium_logs), 1)
+
+    async def test_a_cancelled_call_never_gets_the_callback(self) -> None:
+        # A2: the caller cancelled - the response is captured, the callback is never called
+        calls = 0
+
+        async def cb(paths: list[str], info: AttachmentsInfo) -> None:
+            nonlocal calls
+            calls += 1
+
+        cancel = asyncio.Event()
+        t = asyncio.create_task(
+            self.requestor.request("summarizer", "summarize", cancel=cancel, on_attachments=cb)
+        )
+        rid = await self._one_request_rid()
+        cancel.set()
+        await self._wait_for_files(self.peer_inbox, 2)  # the request, then the can
+        await self._answer_with_attachment(rid)  # a normal response, after the cancellation
+        outcome = await asyncio.wait_for(t, WAKE)
+        self.assertEqual(outcome.final_status, "cancelled")
+        self.assertEqual(calls, 0)
+        self.assertEqual(outcome.attachments, [f"{rid}.res/out.txt"])  # A7 still reports them
+
+
+class D16Test(RequestorTestCase):
+    """D-16, C2: the removal is by name, never a listing of the forum. A file this exchange did not
+    publish survives whatever its exchange does. Several exchanges share one peer inbox here, so the
+    rid is found as the new request file, not by counting all of them."""
+
+    def _req_rids(self) -> set[str]:
+        return {
+            p.name[: -len(".json")]
+            for p in self.peer_inbox.glob("*.json")
+            if not any(s in p.name for s in (".res.", ".can.", ".con."))
+        }
+
+    async def _new_rid(self, before: set[str]) -> str:
+        async with asyncio.timeout(WAKE):
+            while True:
+                if new := self._req_rids() - before:
+                    return sorted(new)[0]
+                await asyncio.sleep(0.01)
+
+    async def _confirmed(self, att: Path) -> str:
+        before = self._req_rids()
+        t = asyncio.create_task(
+            self.requestor.request("summarizer", "summarize", timeout=0, attachments=[str(att)])
+        )
+        rid = await self._new_rid(before)
+        req = read_envelope(self.peer_inbox, rid)
+        await write_response(self.peer_inbox, req)
+        outcome = await asyncio.wait_for(t, WAKE)
+        self.assertEqual(outcome.final_status, "confirmed")
+        return rid
+
+    async def _cancelled(self, att: Path) -> str:
+        before = self._req_rids()
+        cancel = asyncio.Event()
+        t = asyncio.create_task(
+            self.requestor.request(
+                "summarizer", "summarize", timeout=0, attachments=[str(att)], cancel=cancel
+            )
+        )
+        rid = await self._new_rid(before)
+        cancel.set()
+        async with asyncio.timeout(WAKE):
+            while not (self.peer_inbox / f"{rid}.can.json").is_file():
+                await asyncio.sleep(0.01)
+        req = read_envelope(self.peer_inbox, rid)
+        await write_response(self.peer_inbox, req, cancellation=True, result=None)
+        outcome = await asyncio.wait_for(t, WAKE)
+        self.assertEqual(outcome.final_status, "cancelled")
+        return rid
+
+    async def test_the_rid_folder_is_gone_for_each_final_status(self) -> None:
+        att = self.root / "a.txt"
+        att.write_text("a", encoding="utf-8")
+        rid = await self._confirmed(att)
+        self.assertFalse((self.root / "forum" / f"{rid}.req").exists())
+        rid = await self._cancelled(att)
+        self.assertFalse((self.root / "forum" / f"{rid}.req").exists())
+        # abandoned: the timeout, no response
+        before = self._req_rids()
+        t = asyncio.create_task(
+            self.requestor.request(
+                "summarizer", "summarize", timeout=TIMEOUT, attachments=[str(att)]
+            )
+        )
+        rid = await self._new_rid(before)
+        outcome = await asyncio.wait_for(t, WAKE)
+        self.assertEqual(outcome.final_status, "abandoned")
+        self.assertFalse((self.root / "forum" / f"{rid}.req").exists())
+
+    async def test_b5_never_touches_a_file_it_did_not_publish(self) -> None:
+        foreign = self.root / "forum" / "other.req" / "x.bin"
+        foreign.parent.mkdir(parents=True)
+        foreign.write_bytes(b"not mine")
+        flat = self.root / "forum" / "report.pdf"
+        flat.write_bytes(b"not mine")
+        att = self.root / "a.txt"
+        att.write_text("a", encoding="utf-8")
+        await self._confirmed(att)
+        self.assertTrue(foreign.is_file())
+        self.assertTrue(flat.is_file())
+        await self._cancelled(att)
+        self.assertTrue(foreign.is_file())
+        self.assertTrue(flat.is_file())
 
 
 if __name__ == "__main__":

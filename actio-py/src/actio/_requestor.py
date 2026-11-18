@@ -2,19 +2,33 @@
 inbox **before** it writes the request (D-18), then loops: clear `changed`, look for its own
 `<rid>.res.json`, wait on `changed`, the timeout and cancel flag, and unsubscribes when it ends.
 `timeout > 0` ends in B4 and the give-up; `timeout == 0` waits forever, then ends in the background.
+
+B1 writes the request items to `forum/<rid>.req/` (D-25, I3) before the request file; B3 hands the
+captured response attachments to the caller's `on_attachments` callback before it confirms; B5
+removes the request attachments by name (D-16, never by a forum listing).
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, cast
 
+from ._attachments import (
+    AttachmentItem,
+    AttachmentsCallback,
+    AttachmentsInfo,
+    contained_name,
+    forum_path,
+    remove_names,
+    write_items,
+)
 from ._diarium import log_event, outreq_event
-from ._files import copy_file, loads, read_text_with_mtime, remove, write_json_atomic
+from ._files import loads, read_text_with_mtime, write_json_atomic
 from ._protocol import (
     AgentId,
     CancellationFile,
@@ -53,11 +67,18 @@ class _Outbound:
     can: CancellationFile | None = None
     res: ResponseFile | None = None
     response_body: ResponseBody | None = None
-    attachments: list[str] = field(default_factory=list)
+    attachments: list[str] = field(
+        default_factory=list
+    )  # the `<rid>.req/<name>` names written at B1
     cancelled: bool = False
     # A caller that went away: the exchange task ends the exchange anyway (semantics 1), and B4 is its way
     # of saying so to the peer.
     give_up: bool = False
+    on_attachments: AttachmentsCallback | None = None
+    deadline: asyncio.Event | None = None  # A3/A6: the callback's deadline signal
+    deadline_task: asyncio.Task[Any] | None = None
+    outcome_attachments: list[str] = field(default_factory=list)  # A7
+    outcome_attachments_error: str | None = None  # A4
     sub: FolderWatch | None = None  # the exchange's own watch, so a give-up can wake the exchange
     cancel_deadline: float | None = None
     done: bool = False
@@ -82,6 +103,10 @@ async def _peek(path: str) -> tuple[int, str] | None:
         return None
 
 
+# A3: the callback's deadline is `res.ts + confirm_timeout - 15 s`, the 120 s rule at 15 s early.
+_ATTACHMENTS_DEADLINE_MARGIN = 15.0
+
+
 class Requestor:
     """Issues requests and commands for one agent, and ends every exchange it starts."""
 
@@ -101,16 +126,18 @@ class Requestor:
         params: Any = None,
         *,
         timeout: float = 0,
-        attachments: Sequence[str] = (),
+        attachments: Sequence[AttachmentItem] = (),
+        on_attachments: AttachmentsCallback | None = None,
         cancel: asyncio.Event | None = None,
     ) -> RequestOutcome:
         """One exchange, end to end. Raises `OSError` for a write that failed, never for a peer's error.
 
         B1 through B5 run as one exchange task, created with the agent's `Spawn`; this call only awaits it,
         through a shield (D-18). A caller's cancellation therefore cannot interrupt protocol code: the
-        write, the attachment copies, the subscription and the settlement are the task's from end to end.
+        write, the item writes, the subscription and the settlement are the task's from end to end.
         """
         ex = _Outbound(ulid(), dst, name, self._dst_inbox(dst))
+        ex.on_attachments = on_attachments
         ex.task = self._spawn(
             self._exchange(ex, params, timeout, list(attachments), cancel), f"actio.out.{ex.rid}"
         )
@@ -134,7 +161,7 @@ class Requestor:
         ex: _Outbound,
         params: Any,
         timeout: float,
-        attachment_paths: list[str],
+        items: Sequence[AttachmentItem],
         cancel: asyncio.Event | None,
     ) -> RequestOutcome:
         """B1 to B5, one task, one subscription: `sub` is taken before the write and released when the
@@ -145,7 +172,7 @@ class Requestor:
         self._exchanges[ex.rid] = ex
         sub = ex.sub = self._watch.subscribe(ex.inbox)  # D-18: before the write
         try:
-            ex.req = await self._begin_outbound(ex, ex.name, params, timeout, attachment_paths)
+            ex.req = await self._begin_outbound(ex, ex.name, params, timeout, items, cancel)
             self._hooks.on_state_change()
             return await self._loop(ex, sub, timeout, cancel)
         except BaseException:
@@ -184,6 +211,20 @@ class Requestor:
     async def stop(self, *, force: bool = False) -> None:
         """End what is outstanding, in D-9's order; nothing is left armed afterwards."""
         live = list(self._exchanges.values())
+        # A6: a stop that finds a callback running sets its deadline, then gives it the grace stop()
+        # already gives work in progress; past it, the callback's late return is ignored.
+        waiting = [
+            (ex, ex.deadline)
+            for ex in live
+            if ex.deadline is not None and ex.task is not None and not ex.task.done()
+        ]
+        for _, deadline in waiting:
+            deadline.set()  # idempotent: a stop tells the running callback its window is over
+        if waiting and not force:
+            await asyncio.wait(
+                {ex.task for ex, _ in waiting if ex.task is not None},
+                timeout=self._ctx.config.stop_grace,
+            )
         for ex in live:
             if ex.req is None:
                 # B1 never wrote: the peer has nothing, and no line is owed.
@@ -242,28 +283,29 @@ class Requestor:
     # -- B1 ---------------------------------------------------------------
 
     async def _begin_outbound(
-        self, ex: _Outbound, name: str, params: Any, timeout: float, attachment_paths: list[str]
+        self,
+        ex: _Outbound,
+        name: str,
+        params: Any,
+        timeout: float,
+        items: Sequence[AttachmentItem],
+        cancel: asyncio.Event | None,
     ) -> RequestFile:
-        """B1: copy the attachments into `forum` first, then write `<dst inbox>/<rid>.json`."""
+        """B1: write the items to `forum/<rid>.req/` (I3, I4), then write `<dst inbox>/<rid>.json`."""
         ctx = self._ctx
-        by_name: dict[str, str] = {}
-        for path in attachment_paths:
-            base = os.path.basename(path)
-            if not base:
-                raise ValueError(f"attachment path {path!r} names no file")
-            other = by_name.get(base)
-            if other is not None:
-                raise ValueError(f"attachments clash on a forum name: {other!r} and {path!r}")
-            by_name[base] = path
-        copied: list[str] = []
         path = os.path.join(ex.inbox, f"{ex.rid}.json")
         try:
-            forum = ctx.folders.forum
-            for base, src in by_name.items():
-                await copy_file(src, os.path.join(forum, base), ctx.folders.agent, ctx.sync)
-                copied.append(base)
-            ex.attachments.extend(by_name)
-            req = self._envelope(ex.rid, ex.dst, name, params, timeout, list(by_name))
+            if self._refused(ex, cancel):
+                raise ValueError(
+                    f"request {ex.rid} is refused: the caller cancelled before the items (I4)"
+                )
+            written = await write_items(ctx.folders.forum, ex.rid, items, ctx.sync)
+            ex.attachments.extend(written)
+            if self._refused(ex, cancel):
+                raise ValueError(
+                    f"request {ex.rid} is refused: the caller cancelled while the items were written (I4)"
+                )
+            req = self._envelope(ex.rid, ex.dst, name, params, timeout, written)
             reason = validate("request", req)
             if reason is not None:
                 raise ValueError(
@@ -271,20 +313,22 @@ class Requestor:
                 )
             await write_json_atomic(path, req, ctx.folders.agent, ctx.sync)
         except BaseException:
-            # B1 did not finish, and the copies it made are owed an owner. A torn write is not a cancelled
-            # one: `write_json_atomic` runs in a thread that no cancellation stops, so the request may be at
-            # the peer after all — then its attachments stay for the peer to read, and D-16's forum sweep
-            # clears what an exchange never finished. With no request at the peer, nothing may stay.
+            # B1 did not finish, and the items it wrote are this exchange's alone, so they go by name
+            # (D-16). The envelope is the exchange at the peer: where it is, its items are owed to the peer.
             if await _peek(path) is None:
-                await self._remove_from_forum(copied)
+                # No envelope at the peer: nothing may stay (I4).
+                await remove_names(ctx.folders.forum, ex.attachments)
                 ex.attachments.clear()
+            # Where the envelope is, the items stay on purpose: the write was torn by the caller's
+            # cancellation, the request may already be at the peer, so the items stay for the peer to
+            # read, and nothing removes them later (D-16, case 5).
             raise
         return req
 
-    async def _remove_from_forum(self, names: list[str]) -> None:
-        for name in names:
-            with contextlib.suppress(OSError):
-                await remove(os.path.join(self._ctx.folders.forum, name))
+    @staticmethod
+    def _refused(ex: _Outbound, cancel: asyncio.Event | None) -> bool:
+        """I4: the caller's cancellation - its `cancel` signal, or its own task - during the item phase."""
+        return ex.give_up or (cancel is not None and cancel.is_set())
 
     # -- B2 ---------------------------------------------------------------
 
@@ -389,8 +433,16 @@ class Requestor:
         return True
 
     async def _complete(self, ex: _Outbound) -> RequestOutcome:
-        """B3 (+ the D-13 guard) and B5: the `outreq` line, the con (if due), the B5 deletions."""
+        """B3 (+ the D-13 guard) and B5: the callback, the `outreq` line, the con (if due), B5."""
         con: ConfirmationFile | None = None
+        body = ex.response_body
+        listed = body.get("attachments") if body is not None else None
+        ex.outcome_attachments = (
+            [n for n in listed if isinstance(n, str)] if isinstance(listed, list) else []
+        )
+        # A2: the callback runs after the capture, and only then do the `outreq` line and the con follow.
+        if ex.on_attachments is not None and ex.outcome_attachments and not ex.cancelled:
+            await self._on_attachments(ex)
         try:
             if await _peek(os.path.join(ex.inbox, f"{ex.rid}.json")) is not None:
                 # the request is still there: confirm it (the protocol's SHOULD)
@@ -405,6 +457,55 @@ class Requestor:
             con = None
         return await self._settle(ex, "cancelled" if ex.cancelled else "confirmed", con)
 
+    async def _on_attachments(self, ex: _Outbound) -> None:
+        """A1-A5: the `on_attachments` callback, on the names the captured response lists."""
+        for name in ex.outcome_attachments:
+            if contained_name(name) is None:  # A1: a name that breaks C1 is left out, logged once
+                message = f"attachment of {ex.rid} leaves the forum (C1): {name!r}"
+                self._ctx.emit(LogEvent(message=message))
+                await self._ctx.append_diarium(log_event(self._ctx.id, self._ctx.now(), message))
+        kept = [n for n in ex.outcome_attachments if contained_name(n) is not None]
+        if not kept:
+            return
+        body = ex.response_body
+        assert body is not None  # the names came from it
+        due = float(body["ts"]) + self._ctx.config.confirm_timeout - _ATTACHMENTS_DEADLINE_MARGIN
+        deadline = asyncio.Event()
+        ex.deadline = deadline
+        clock = self._ctx.config.clock
+        if clock() < due:
+            ex.deadline_task = self._spawn(
+                self._arm_deadline(deadline, due, clock), f"actio.attach.{ex.rid}"
+            )
+        else:
+            deadline.set()  # A3: at once, if that moment has passed
+        callback = ex.on_attachments
+        assert callback is not None
+        info = AttachmentsInfo(ex.rid, kept, deadline)
+        paths = [forum_path(self._ctx.folders.forum, n) for n in kept]
+        try:
+            if inspect.iscoroutinefunction(callback):
+                await callback(paths, info)
+            else:  # A5: a sync callback must not block the loop
+                await asyncio.to_thread(callback, paths, info)
+        except Exception as err:  # A4: the protocol goes on; the message lands on the outcome
+            message = f"attachments callback of {ex.rid} failed: {err}"
+            self._ctx.emit(LogEvent(message=message))
+            await self._ctx.append_diarium(log_event(self._ctx.id, self._ctx.now(), message))
+            ex.outcome_attachments_error = str(err)
+        finally:
+            if (task := ex.deadline_task) is not None:
+                task.cancel()
+                ex.deadline_task = None
+
+    async def _arm_deadline(
+        self, deadline: asyncio.Event, due: float, clock: Callable[[], float]
+    ) -> None:
+        """A3: the deadline signal, on the agent's clock, at `res.ts + confirm_timeout - 15 s`."""
+        while not deadline.is_set() and clock() < due:
+            await asyncio.sleep(min(0.5, max(0.01, due - clock())))
+        deadline.set()
+
     async def _settle(
         self, ex: _Outbound, final: SettleStatus, con: ConfirmationFile | None
     ) -> RequestOutcome:
@@ -412,7 +513,12 @@ class Requestor:
         cancelled waiter can't orphan its writes; `stop()` awaits it like any other (D-9)."""
         if ex.settling is None:
             ex.done = True
-            ex.outcome = RequestOutcome(final_status=final, response=ex.response_body)
+            ex.outcome = RequestOutcome(
+                final_status=final,
+                response=ex.response_body,
+                attachments=ex.outcome_attachments,
+                attachments_error=ex.outcome_attachments_error,
+            )
             ex.settling = self._spawn(self._settle_now(ex, final, con), f"actio.settle.{ex.rid}")
         return await asyncio.shield(ex.settling)
 
@@ -432,7 +538,9 @@ class Requestor:
                     await write_json_atomic(con_path, con, self._ctx.folders.agent, self._ctx.sync)
                 except Exception as err:
                     self._ctx.emit(LogEvent(message=f"confirmation of {ex.rid} failed: {err}"))
-            await self._remove_from_forum(ex.attachments)
+            await remove_names(
+                self._ctx.folders.forum, ex.attachments
+            )  # B5, D-16: by name, never a listing
             ex.attachments.clear()
         except Exception as err:
             self._ctx.emit(LogEvent(message=f"requestor: settlement of {ex.rid} failed: {err}"))
