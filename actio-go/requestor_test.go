@@ -1183,9 +1183,10 @@ func TestRequestAttachmentRefusalLeavesNothing(t *testing.T) {
 					}
 				}
 			}
-			rc := context.Background()
+			rc, rcCancel := context.WithTimeout(context.Background(), jBound) // every leg is bounded
+			defer rcCancel()
 			if tc.ctx != nil {
-				rc = tc.ctx // the J/L legs' bounded ctx: a mutant that lets the item through fails fast
+				rc = tc.ctx // the J/L legs' bounded ctx overrides the default
 			}
 			out, err := x.r.request(rc, "peer", "cap", nil, RequestOptions{Attachments: tc.items})
 			if err == nil {
@@ -1403,11 +1404,16 @@ const n1StopBound = 2 * time.Second
 // A callback ctx is registered with ConfirmTimeout 1.5 s (the deadline instant has passed, so the
 // signal is full at registration — the state T15d proved callbackCtx survives). That signal's
 // draining goroutine (the one callbackCtx starts to cancel the ctx) receives from the signal and
-// removes it from r.deadlineSignals, racing stop(); so the row also pins a second, full signal with
-// no draining goroutine. stop()'s loop must fire every registered signal without blocking, and this
-// undrained one is what pins the blocking-send bug (M11) deterministically. stop() is called once,
-// from a goroutine, waited on the named bound. After it returns: the ctx is Done, and outboundCount()
-// — in a goroutine, bounded at the named 100 ms — returns, proving r.mu is free.
+// calls the context's cancel; the removal from r.deadlineSignals happens in the returned cancel
+// function, under r.mu. The drain races stop(), so a full signal at stop() time is a window, and
+// the constructed undrained signal is that window's deterministic form. Production reaches the same
+// state by two routes: (a) the deadline AfterFunc has fired and the callback goroutine has not yet
+// received, and (b) the deadline instant had already passed at registration (the r.stopped branch
+// or the at-once send filled it) and the goroutine has not yet been scheduled. stop()'s loop must
+// fire every registered signal without blocking, and this undrained one is what pins the
+// blocking-send bug (M11) deterministically. stop() is called once, from a goroutine, waited on the
+// named bound. After it returns: the ctx is Done, and outboundCount() — in a goroutine, bounded at
+// the named 100 ms — returns, proving r.mu is free.
 func TestRequestorStopFiresAFullSignal(t *testing.T) {
 	events := make(chan Event, 64)
 	x := newReqTest(t, "me", "peer", events)
