@@ -43,13 +43,15 @@ export async function publishStatus(folder: string, status: Status): Promise<voi
 
 /** Writes `<nuntiumDir>/<id>.n.json` (the shared signal folder at the `.actio` root) and appends the
  * diarium announce event to `<agentFolder>/diarium.jsonl` (I-5: two folders, one call). The caller
- * applies the announceDelay between its status write and this call (*Agent's status* rule 2). */
+ * applies the announceDelay between its status write and this call (*Agent's status* rule 2).
+ * The diarium line is appended BEFORE the announce file (workflow D2: "append `status`/`announce`
+ * events to `diarium.jsonl`, then write the announce file"). */
 export async function announce(agentFolder: string, nuntiumDir: string, id: AgentId, text: string, nowMs: number): Promise<void> {
   const file: Announce = { id, datetime: toIso(nowMs), ts: Math.floor(nowMs / 1000), nuntium: text };
   const validated = mustValidate(`announce file for "${id}"`, validateAnnounce(file));
+  await diarium.append(agentFolder, diarium.announceEvent(id, nowMs)); // D2: the line first
   await makeDir(nuntiumDir); // idempotent; writeJsonAtomic only creates its tmpDir
   await writeJsonAtomic(path.join(nuntiumDir, `${id}.n.json`), validated, agentFolder);
-  await diarium.append(agentFolder, diarium.announceEvent(id, nowMs)); // records the completed announce
 }
 
 /** Health of a status at `nowMs`: healthy|online|degraded|zombie; undefined for inactive/error. */

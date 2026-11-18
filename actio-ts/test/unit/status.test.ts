@@ -175,10 +175,10 @@ test("announce writes the signal to the nuntium folder only, never into the agen
   assert.equal(await io.exists(path.join(agent, "nuntium")), false); // no per-agent nuntium folder
   assert.equal(await io.exists(path.join(agent, "nuntium", `${ID}.n.json`)), false);
   assert.equal(await io.exists(path.join(agent, "diarium.jsonl")), true); // the event went to the agent folder
-  assert.deepEqual(await io.listDir(agent), ["diarium.jsonl", "status.json"]); // nothing else at all
+  assert.deepEqual((await io.listDir(agent)).sort(), ["diarium.jsonl", "status.json"]); // nothing else at all
 });
 
-test("announce appends the diarium announce event after the announce file", async (t) => {
+test("announce appends the diarium announce event BEFORE the announce file (D2)", async (t) => {
   const { agent, nuntium } = await makeLayout(t);
   await announce(agent, nuntium, ID, "agent is active", T0);
   await announce(agent, nuntium, ID, "agent is inactive", T0 + 5000);
@@ -187,7 +187,7 @@ test("announce appends the diarium announce event after the announce file", asyn
   for (const line of lines) assert.ok(validateDiarium(line).ok, errorText(validateDiarium(line)));
   const announceMtime = await mtimeMs(announceFile(nuntium));
   const diariumMtime = await mtimeMs(path.join(agent, "diarium.jsonl"));
-  assert.ok(announceMtime <= diariumMtime, "the event records the completed announce, never before it");
+  assert.ok(diariumMtime <= announceMtime, "the line is appended first, then the announce file (D2)");
 });
 
 test("announce rewrites the same announce file on every announcement", async (t) => {
