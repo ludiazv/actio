@@ -19,6 +19,7 @@ from actio._files import (
     append_jsonl,
     copy_file,
     dumps,
+    is_regular_file,
     list_dir,
     loads,
     make_dirs,
@@ -277,6 +278,27 @@ class TextAndStatTest(unittest.IsolatedAsyncioTestCase):
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write("bb")
             self.assertGreaterEqual(await mtime_ns(path), first)
+
+    async def test_is_regular_file_tells_the_four_cases_apart(self) -> None:
+        # A regular file is True; a missing file, a directory and a dangling symlink are False;
+        # a symlink to a regular file is True, because the probe follows it (the containment rule is
+        # about the name, not where the link points).
+        with actio_tree() as root:
+            here = str(root)
+            regular = os.path.join(here, "file.txt")
+            with open(regular, "w", encoding="utf-8") as fh:
+                fh.write("a")
+            self.assertTrue(await is_regular_file(regular))
+            self.assertFalse(await is_regular_file(os.path.join(here, "missing.txt")))
+            folder = os.path.join(here, "adir")
+            os.mkdir(folder)
+            self.assertFalse(await is_regular_file(folder))
+            dangling = os.path.join(here, "dangling")
+            os.symlink(os.path.join(here, "gone.txt"), dangling)
+            self.assertFalse(await is_regular_file(dangling))
+            link = os.path.join(here, "link.txt")
+            os.symlink(regular, link)
+            self.assertTrue(await is_regular_file(link))
 
 
 class ReadTreeTest(unittest.IsolatedAsyncioTestCase):

@@ -7,7 +7,6 @@ import contextlib
 import dataclasses
 import os
 import re
-import stat
 from collections.abc import Callable, Coroutine, Mapping
 from typing import Any, Protocol, cast
 
@@ -24,7 +23,7 @@ from ._diarium import inreq_event, log_event
 from ._files import (
     copy_file,
     dumps,
-    io_hop,
+    is_regular_file,
     loads,
     make_dirs,
     mtime_ns,
@@ -579,11 +578,7 @@ class Receiver:
         for name in body["attachments"] or []:
             if contained_name(name) is None:
                 return f"attachment_unavailable: {name!r} leaves forum"
-            try:
-                st = await io_hop(os.stat, forum_path(self._forum, name))
-            except OSError:
-                return f"attachment_unavailable: {name!r} is not a file in forum"
-            if not stat.S_ISREG(st.st_mode):
+            if not await is_regular_file(forum_path(self._forum, name)):
                 return f"attachment_unavailable: {name!r} is not a regular file in forum"
         return None
 

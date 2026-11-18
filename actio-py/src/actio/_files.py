@@ -218,6 +218,12 @@ async def mtime_ns(path: str) -> int:
     return (await io_hop(os.stat, path)).st_mtime_ns
 
 
+async def is_regular_file(path: str) -> bool:
+    """Whether `path` is an existing regular file, in one thread hop: `False` when it is missing, a
+    directory, a special file, or a dangling symlink. A symlink to a regular file counts — it follows."""
+    return await io_hop(os.path.isfile, path)
+
+
 async def read_text_with_mtime(path: str) -> tuple[int, str] | None:
     """`(mtime_ns, text)` of one file in a single thread hop.
 
