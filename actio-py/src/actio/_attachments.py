@@ -14,7 +14,7 @@ import asyncio
 import dataclasses
 import inspect
 import os
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 from ._files import copy_file, list_dir, make_dirs, remove, remove_empty_dir, write_bytes_atomic
@@ -25,12 +25,12 @@ from ._types import SyncProvider
 @dataclasses.dataclass(frozen=True, slots=True)
 class Attachment:
     """One attachment item (I1): a local file (`path`), data (`name` plus bytes), or generated data
-    (`name` plus a callable that returns bytes, an awaitable of bytes, or an async generator of
-    bytes chunks). Exactly one of `path` and `data`; a `data` item needs its `name`."""
+    (`name` plus a callable that returns bytes, sync or async). Exactly one of `path` and `data`; a
+    `data` item needs its `name`."""
 
     name: str | None = None
     path: str | os.PathLike[str] | None = None
-    data: bytes | Callable[[], bytes | Awaitable[bytes] | AsyncIterator[bytes]] | None = None
+    data: bytes | Callable[[], bytes | Awaitable[bytes]] | None = None
 
     def __post_init__(self) -> None:
         if (self.path is None) == (self.data is None):
@@ -86,21 +86,16 @@ async def _is_dir(folder: str) -> bool:
 async def _generated_data(data: Any, name: str) -> bytes:
     """The bytes of a generated item (I1): the callable is the generator, called exactly once.
 
-    Raises `ValueError` when it raises, rejects, or returns something that is not bytes.
+    Raises `ValueError` when it raises, rejects, or returns something that is not bytes. A
+    cancellation of the caller's task is not a generator error — `CancelledError` is not an
+    `Exception`, so it passes through to `write_items`'s cleanup, which removes and re-raises.
     """
     try:
         result = data()
-        if inspect.isasyncgen(result):
-            chunks: list[bytes] = []
-            async for chunk in result:
-                if not isinstance(chunk, bytes):
-                    raise ValueError(f"attachment {name!r}: a generator chunk is not bytes (I1)")
-                chunks.append(chunk)
-            return b"".join(chunks)
         value = await result if inspect.isawaitable(result) else result
     except ValueError:
         raise
-    except BaseException as err:
+    except Exception as err:
         raise ValueError(f"attachment {name!r}: the generator raised (I1)") from err
     if not isinstance(value, bytes):
         raise ValueError(f"attachment {name!r}: the generator did not return bytes (I1)")

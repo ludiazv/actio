@@ -1,5 +1,6 @@
 """`_attachments.py`: D-25's shared rules — the containment rule (C1), the item kinds (I1, I2), the
-write and its refusals (I3, I4), the removal (C2, C3), and the copy helper (A8).
+write and its refusals (I3, I4), the cancellation pass-through, the removal (C2, C3), and the copy
+helper (A8).
 
 No agents here: the rows drive the rules directly on a temporary tree, and the public-vocabulary
 row builds every item kind through `actio.` names only.
@@ -10,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import os
 import unittest
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -23,6 +24,7 @@ from actio._attachments import (
     remove_names,
     write_items,
 )
+from actio._files import list_dir
 from actio._sync import create_sync_provider
 from actio._types import SyncProvider
 from helpers import ActioTestCase, actio_tree, spawn
@@ -95,7 +97,7 @@ class GeneratorTest(ActioTestCase):
         with actio_tree() as root:
             forum = str(root / "forum")
             os.makedirs(forum)
-            calls = {"sync": 0, "async": 0, "asyncgen": 0}
+            calls = {"sync": 0, "async": 0}
 
             def sync() -> bytes:
                 calls["sync"] += 1
@@ -105,27 +107,60 @@ class GeneratorTest(ActioTestCase):
                 calls["async"] += 1
                 return b"async-bytes"
 
-            async def asyncgen() -> AsyncIterator[bytes]:
-                calls["asyncgen"] += 1
-                yield b"chunk-"
-                yield b"one"
-                yield b"chunk-two"
-
             names = await write_items(
                 forum,
                 Rid_,
                 [
                     actio.Attachment(name="s.bin", data=sync),
                     actio.Attachment(name="a.bin", data=async_),
-                    actio.Attachment(name="g.bin", data=asyncgen),
                 ],
                 provider(),
             )
-            self.assertEqual(names, [f"{Rid_}.req/s.bin", f"{Rid_}.req/a.bin", f"{Rid_}.req/g.bin"])
-            self.assertEqual(calls, {"sync": 1, "async": 1, "asyncgen": 1})
-            self.assertEqual(
-                (root / "forum" / f"{Rid_}.req" / "g.bin").read_bytes(), b"chunk-onechunk-two"
+            self.assertEqual(names, [f"{Rid_}.req/s.bin", f"{Rid_}.req/a.bin"])
+            self.assertEqual(calls, {"sync": 1, "async": 1})
+
+
+class CancellationTest(ActioTestCase):
+    """A cancellation of the caller's task is not a generator error: it reaches the caller as the
+    cancellation it is, and the cleanup still empties the forum."""
+
+    bound = 5.0  # the bound on awaiting the cancelled task
+
+    @staticmethod
+    def _items(gate: asyncio.Event) -> list[actio.Attachment]:
+        async def hang() -> bytes:
+            await gate.wait()  # an event nobody sets
+            return b"never"
+
+        return [
+            actio.Attachment(name="a.bin", data=b"written-first"),
+            actio.Attachment(name="g.bin", data=hang),
+        ]
+
+    async def test_a_cancelled_task_sees_cancelled_error_and_the_forum_is_empty(self) -> None:
+        with actio_tree() as root:
+            forum = str(root / "forum")
+            os.makedirs(forum)
+            task = asyncio.create_task(
+                write_items(forum, Rid_, self._items(asyncio.Event()), provider())
             )
+            await asyncio.sleep(0.1)  # the task reaches the hanging generator
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=self.bound)
+            self.assertEqual(await list_dir(forum), [])
+
+    async def test_a_timeout_around_the_write_sees_timeout_error_and_the_forum_is_empty(
+        self,
+    ) -> None:
+        bound = 0.3  # the bound: the timeout itself
+        with actio_tree() as root:
+            forum = str(root / "forum")
+            os.makedirs(forum)
+            with self.assertRaises(TimeoutError):
+                async with asyncio.timeout(bound):
+                    await write_items(forum, Rid_, self._items(asyncio.Event()), provider())
+            self.assertEqual(await list_dir(forum), [])
 
 
 class RefusalTest(ActioTestCase):

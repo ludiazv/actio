@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from ._config import ActioConfig
 from ._protocol import (
@@ -25,6 +25,9 @@ from ._protocol import (
     Status,
     StatusState,
 )
+
+if TYPE_CHECKING:
+    from ._attachments import AttachmentItem
 
 # Health as derived from a peer's status age (*Status* rules 5-8); None for inactive and error.
 Health = Literal["healthy", "online", "degraded", "zombie"] | None
@@ -42,14 +45,16 @@ type Spawn = Callable[[Coroutine[Any, Any, Any], str], asyncio.Task[Any]]
 
 @runtime_checkable
 class CapabilityContext(Protocol):
-    """One per request: who asked, how to notice a cancellation, and the attachments."""
+    """One per request: who asked, how to notice a cancellation, the attachment names and their
+    absolute paths in `forum` (same order as `attachments`), and the publish."""
 
     rid: Rid
     src: AgentId
     cancelled: asyncio.Event  # set when the request is cancelled (TS: ctx.signal)
     attachments: list[str]
+    attachment_paths: list[str]
 
-    async def publish_attachment(self, name: str, data: bytes) -> str: ...
+    async def publish_attachment(self, item: AttachmentItem) -> str: ...
 
 
 @runtime_checkable
