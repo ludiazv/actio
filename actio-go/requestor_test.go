@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -165,6 +166,12 @@ func okBody() ResponseBody {
 
 func cancelBody() ResponseBody {
 	return ResponseBody{TS: time.Now().Unix(), Nonce: newNonce(), Error: false, Cancellation: true, Result: nil, Attachments: []string{}}
+}
+
+// okBodyWithAttachment is a normal (non-error, non-cancellation) response that lists one attachment,
+// so the requestor's attachments callback is invoked (A2).
+func okBodyWithAttachment(name string) ResponseBody {
+	return ResponseBody{TS: time.Now().Unix(), Nonce: newNonce(), Error: false, Cancellation: false, Result: json.RawMessage(`{"ok":true}`), Attachments: []string{name}}
 }
 
 func errorBody(code int, msg string) ResponseBody {
@@ -1197,4 +1204,188 @@ func TestRequestAttachmentRefusalLeavesNothing(t *testing.T) {
 			}
 		}
 	})
+}
+
+// --- D-25 attachments: the requestor's callback (A2, A3, A4) ------------------------
+
+// TestRequestDeadlineSignal (D-25 T9, A3): the deadline signal fires at response.ts + 120s - 15s,
+// measured with the agent's clock. (a) With the real clock the deadline is 105s in the future, so the
+// signal is not fired when the callback starts (the callback's bounded wait runs to the bound).
+// (b) With the requestor's clock pushed forward 110s the deadline is 5s in the past, so the signal
+// fires at once; the callback waits on it (bounded) and returns promptly, and the outcome is confirmed.
+func TestRequestDeadlineSignal(t *testing.T) {
+	run := func(t *testing.T, pushedClock bool, signalBound time.Duration) {
+		events := make(chan Event, 64)
+		x := newReqTest(t, "me", "peer", events)
+		x.r.st.config.ConfirmTimeout = 120 * time.Second // the protocol's: the deadline is 105s after the response
+		if pushedClock {
+			base := time.Now()
+			// Push the requestor's clock forward 110s: the deadline (response.ts + 105s) is 5s in the
+			// past. Production sets st.now = cfg.Clock; the harness sets st.now directly, so push both to
+			// honour the Config.Clock seam (see the report's API finding).
+			pushed := func() time.Time { return base.Add(110 * time.Second) }
+			x.r.st.config.Clock = pushed
+			x.r.st.now = pushed
+		}
+		var waitDurNS atomic.Int64 // the time the callback spent waiting on the signal, in ns
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		type res struct {
+			outcome Outcome
+			err     error
+		}
+		done := make(chan res, 1)
+		go func() {
+			out, err := x.r.request(ctx, "peer", "cap", nil, RequestOptions{
+				OnAttachments: func(cbCtx context.Context, rid RID, names, paths []string) error {
+					start := time.Now()
+					select {
+					case <-cbCtx.Done():
+					case <-time.After(signalBound): // named bound
+					}
+					waitDurNS.Store(int64(time.Since(start)))
+					return nil
+				},
+			})
+			done <- res{out, err}
+		}()
+		rid := waitForRequest(t, x.inbox)
+		x.answer(rid, okBodyWithAttachment("me.res/report.txt"))
+		select {
+		case r := <-done:
+			if r.err != nil {
+				t.Fatalf("the request failed: %v", r.err)
+			}
+			if r.outcome.FinalStatus != FinalConfirmed {
+				t.Fatalf("want confirmed, got %s", r.outcome.FinalStatus)
+			}
+		case <-time.After(10 * time.Second): // named bound
+			t.Fatal("the request never returned")
+		}
+		d := time.Duration(waitDurNS.Load())
+		if pushedClock {
+			if d > time.Second {
+				t.Fatalf("the callback waited %v on the signal, want < 1s (the signal fires at once when the clock is 110s ahead)", d)
+			}
+		} else {
+			if d < signalBound/2 {
+				t.Fatalf("the callback waited only %v on the signal, want ~%v (the deadline is 105s ahead, so it must not fire)", d, signalBound)
+			}
+		}
+	}
+	t.Run("real clock: not fired at start", func(t *testing.T) {
+		run(t, false, 200*time.Millisecond) // the callback's bounded wait on the deadline signal
+	})
+	t.Run("pushed clock: fires at once", func(t *testing.T) {
+		run(t, true, 5*time.Second) // the callback's bounded wait on the deadline signal
+	})
+}
+
+// TestRequestCallbackErrorStillConfirmed (D-25 T10, A4): a callback that fails never stops the
+// protocol. The outcome is still confirmed, the attachments error holds the callback's message, and
+// exactly one log event names the rid.
+func TestRequestCallbackErrorStillConfirmed(t *testing.T) {
+	events := make(chan Event, 64)
+	x := newReqTest(t, "me", "peer", events)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	type res struct {
+		outcome Outcome
+		err     error
+	}
+	done := make(chan res, 1)
+	go func() {
+		out, err := x.r.request(ctx, "peer", "cap", nil, RequestOptions{
+			OnAttachments: func(cbCtx context.Context, rid RID, names, paths []string) error {
+				return fmt.Errorf("the callback failed for %s", rid)
+			},
+		})
+		done <- res{out, err}
+	}()
+	rid := waitForRequest(t, x.inbox)
+	x.answer(rid, okBodyWithAttachment("me.res/report.txt"))
+	select {
+	case r := <-done:
+		if r.err != nil {
+			t.Fatalf("the request failed: %v", r.err)
+		}
+		if r.outcome.FinalStatus != FinalConfirmed {
+			t.Fatalf("want confirmed, got %s", r.outcome.FinalStatus)
+		}
+		if !strings.Contains(r.outcome.AttachmentsError, "the callback failed for "+string(rid)) {
+			t.Fatalf("the attachments error does not hold the callback's message: %q", r.outcome.AttachmentsError)
+		}
+	case <-time.After(10 * time.Second): // named bound
+		t.Fatal("the request never returned")
+	}
+	// Exactly one log event names the rid: drain the (now quiet) events channel, bounded.
+	logCount := 0
+	drainDeadline := time.Now().Add(2 * time.Second) // named bound
+	for time.Now().Before(drainDeadline) {
+		select {
+		case e := <-events:
+			if le, ok := e.(LogEvent); ok && strings.Contains(le.Message, string(rid)) {
+				logCount++
+			}
+		case <-time.After(20 * time.Millisecond):
+			// The channel is quiet: the request is complete and its events are drained.
+			if logCount > 0 {
+				goto drained
+			}
+			continue
+		}
+	}
+drained:
+	if logCount != 1 {
+		t.Fatalf("want exactly one log event naming the rid, got %d", logCount)
+	}
+}
+
+// TestRequestCallbackNotCalledWhenCancelled (D-25 T13, A2): with a raw test receiver, the requestor
+// cancels; once <rid>.can.json appears the test writes a normal response that lists an attachment. The
+// callback is never called (the request was cancelled) and the outcome is cancelled.
+func TestRequestCallbackNotCalledWhenCancelled(t *testing.T) {
+	events := make(chan Event, 64)
+	x := newReqTest(t, "me", "peer", events)
+	var mu sync.Mutex
+	cbCalled := false
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	type res struct {
+		outcome Outcome
+		err     error
+	}
+	done := make(chan res, 1)
+	go func() {
+		out, err := x.r.request(ctx, "peer", "cap", nil, RequestOptions{
+			OnAttachments: func(cbCtx context.Context, rid RID, names, paths []string) error {
+				mu.Lock()
+				cbCalled = true
+				mu.Unlock()
+				return nil
+			},
+		})
+		done <- res{out, err}
+	}()
+	rid := waitForRequest(t, x.inbox)
+	cancel() // the requestor cancels: it writes <rid>.can.json
+	waitForFile(t, filepath.Join(x.inbox, string(rid)+".can.json"))
+	// A normal response that lists an attachment (the "cancelled after the response" path).
+	x.answer(rid, okBodyWithAttachment("me.res/report.txt"))
+	select {
+	case r := <-done:
+		if r.err != nil {
+			t.Fatalf("the request failed: %v", r.err)
+		}
+		if r.outcome.FinalStatus != FinalCancelled {
+			t.Fatalf("want cancelled, got %s", r.outcome.FinalStatus)
+		}
+	case <-time.After(10 * time.Second): // named bound
+		t.Fatal("the request never returned")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if cbCalled {
+		t.Fatal("the callback was called, want not called (the request was cancelled)")
+	}
 }

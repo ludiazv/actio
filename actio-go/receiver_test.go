@@ -653,6 +653,108 @@ func nilHandler() CapabilityHandler {
 	}
 }
 
+// writeRequestWithAttachments writes a valid request envelope for the capability name into the inbox,
+// listing the given forum-relative attachment names. It is the raw-envelope shape T3/T4 need: a fixture
+// that must not cooperate with the H1 rule it tests (the requestor is not involved).
+func (tt *recvTest) writeRequestWithAttachments(t *testing.T, rid RID, name string, params json.RawMessage, attachments []string) {
+	t.Helper()
+	now := tt.now()
+	body := RequestBody{
+		TS: now.Unix(), Nonce: newNonce(), Signature: nil,
+		Name: name, Parameters: params, Timeout: 0, Attachments: attachments,
+	}
+	raw, _ := marshalJSON(body)
+	file := RequestFile{
+		Header:  Header{RID: rid, Src: "peer", Dst: "agent", Datetime: formatISO(now), Type: TypeRequest, ActioVersion: "1.0"},
+		Request: raw,
+	}
+	path := filepath.Join(tt.st.folders.inbox, string(rid)+".json")
+	if err := tt.st.files.writeJSONAtomic(path, file, tt.st.folders.agent); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRecvCode109MissingAttachment (D-25 T3, H1): a raw request envelope that lists a request
+// attachment which does not exist is rejected with code 109 before any work starts, and the handler is
+// never called. The fixture is a raw envelope (the requestor is not involved): it must not cooperate
+// with the rule it tests.
+func TestRecvCode109MissingAttachment(t *testing.T) {
+	tt := newRecvTest(t, 5*time.Second)
+	tt.registerEcho()
+	tt.start()
+	rid := tt.newRID()
+	tt.writeRequestWithAttachments(t, rid, "echo", json.RawMessage(`{}`), []string{string(rid) + ".req/missing.bin"})
+	b := tt.readResponse(t, rid)
+	er := tt.errorResult(t, b)
+	if !b.Error || er.Code == nil || *er.Code != CodeAttachmentUnavailable {
+		t.Fatalf("want code 109, got %+v", er)
+	}
+	if !strings.HasPrefix(er.Msg, "attachment_unavailable:") {
+		t.Fatalf("want msg starting attachment_unavailable:, got %q", er.Msg)
+	}
+	if tt.calls() != 0 {
+		t.Fatalf("the handler ran %d times, want 0", tt.calls())
+	}
+}
+
+// TestRecvCode109AttachmentEscapesForum (D-25 T4, H1 + C1): for each of the escape names, with a real
+// file at the escaped target, and for a name that is a directory in the forum, the request is rejected
+// with 109, the handler is not called, and nothing outside the forum is read or deleted (the escaped
+// target still exists).
+func TestRecvCode109AttachmentEscapesForum(t *testing.T) {
+	escapes := []string{"../outside.txt", "a/../../x", "a//b", `a\b`}
+	for _, name := range escapes {
+		t.Run(name, func(t *testing.T) {
+			tt := newRecvTest(t, 5*time.Second)
+			tt.registerEcho()
+			// A real file at the escaped target: proves the 109 is the C1 rejection, not a missing file.
+			target := filepath.Join(tt.st.folders.forum, filepath.FromSlash(name))
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(target, []byte("outside"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			tt.start()
+			rid := tt.newRID()
+			tt.writeRequestWithAttachments(t, rid, "echo", json.RawMessage(`{}`), []string{name})
+			b := tt.readResponse(t, rid)
+			er := tt.errorResult(t, b)
+			if !b.Error || er.Code == nil || *er.Code != CodeAttachmentUnavailable {
+				t.Fatalf("want code 109 for %q, got %+v", name, er)
+			}
+			if tt.calls() != 0 {
+				t.Fatalf("the handler ran %d times for %q, want 0", tt.calls(), name)
+			}
+			// Nothing outside the forum is read or deleted: the escaped target still exists.
+			if _, err := os.Stat(target); err != nil {
+				t.Fatalf("the escaped target %q was read or deleted: %v", target, err)
+			}
+		})
+	}
+	// A name that is a directory in the forum: C1 passes, the file check rejects it (a directory is not
+	// a regular file).
+	t.Run("directory in forum", func(t *testing.T) {
+		tt := newRecvTest(t, 5*time.Second)
+		tt.registerEcho()
+		dirName := "somedir"
+		if err := os.MkdirAll(filepath.Join(tt.st.folders.forum, dirName), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		tt.start()
+		rid := tt.newRID()
+		tt.writeRequestWithAttachments(t, rid, "echo", json.RawMessage(`{}`), []string{dirName})
+		b := tt.readResponse(t, rid)
+		er := tt.errorResult(t, b)
+		if !b.Error || er.Code == nil || *er.Code != CodeAttachmentUnavailable {
+			t.Fatalf("want code 109 for a directory, got %+v", er)
+		}
+		if tt.calls() != 0 {
+			t.Fatalf("the handler ran %d times for a directory, want 0", tt.calls())
+		}
+	})
+}
+
 // --- the normal exchange and the response-once rules ---------------------------
 
 func TestRecvNormalExchangeConfirmed(t *testing.T) {
