@@ -292,7 +292,7 @@ class ShapeTest(unittest.TestCase):
 
     def test_request_outcome(self) -> None:
         fields = [f.name for f in dataclasses.fields(actio.RequestOutcome)]
-        self.assertEqual(fields, ["final_status", "response"])
+        self.assertEqual(fields, ["final_status", "response", "attachments", "attachments_error"])
         self.assertEqual(
             set(typing.get_args(typing.get_type_hints(actio.RequestOutcome)["final_status"])),
             {"confirmed", "cancelled", "abandoned"},
