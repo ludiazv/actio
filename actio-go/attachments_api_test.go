@@ -458,9 +458,9 @@ func TestAPIT16CopyAttachmentsToCopiesAndNamesFailures(t *testing.T) {
 			t.Fatal("a copy of the missing b.txt exists")
 		}
 	})
-	// Q3-2 (MO7): the FIRST of two listed files is missing. A helper that stops at the first failure
-	// would copy nothing after it, so the second copy is the witness: the helper tries every file,
-	// and the error names the first file and not the second.
+	// The FIRST of two listed files is missing (control MO7 breaks on that branch). A helper that
+	// stops at the first failure would copy nothing after it, so the second copy is the witness: the
+	// helper tries every file, and the error names the first file and not the second.
 	t.Run("the_first_listed_file_missing_still_copies_the_rest", func(t *testing.T) {
 		root := t.TempDir()
 		aBytes, bBytes := []byte("the api attachment a"), []byte("the api attachment b")
@@ -608,7 +608,7 @@ func TestAPIT16CopyAttachmentsToCopiesAndNamesFailures(t *testing.T) {
 	})
 }
 
-// TestAPIConfirmedOutcomeAttachmentsAreAnEmptyList is Q3-3a (A7): a confirmed request whose
+// TestAPIConfirmedOutcomeAttachmentsAreAnEmptyList pins the never-nil half of A7: a confirmed request whose
 // response lists no attachments has an outcome whose Attachments is a non-nil empty list, never nil.
 func TestAPIConfirmedOutcomeAttachmentsAreAnEmptyList(t *testing.T) {
 	root := t.TempDir()
@@ -648,7 +648,7 @@ func TestAPIConfirmedOutcomeAttachmentsAreAnEmptyList(t *testing.T) {
 	}
 }
 
-// TestAPIAbandonedOutcomeAttachmentsAreAnEmptyList is Q3-3b (A7): an abandoned request with no
+// TestAPIAbandonedOutcomeAttachmentsAreAnEmptyList pins the same half of A7 on the other path: an abandoned request with no
 // captured response (the requestor stops while the exchange is waiting for an answer) has an
 // outcome whose Attachments is a non-nil empty list, never nil.
 func TestAPIAbandonedOutcomeAttachmentsAreAnEmptyList(t *testing.T) {

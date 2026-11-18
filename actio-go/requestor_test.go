@@ -1354,11 +1354,11 @@ func TestRequestorCallbackStartsAfterStop(t *testing.T) {
 		case <-time.After(300 * time.Millisecond): // named bound
 		}
 	})
-	// T15d (Q3-1): the same registration with ConfirmTimeout 1.5 s — below the 15 s margin, so the
-	// deadline signal is already full. callbackCtx must return within the named bound (a blocking
-	// send on the full signal would hold mu for ever), its ctx must be Done, and outboundCount must
-	// then return within the named bound (mu is free). Every wait is bounded, so a deadlock fails
-	// by name; the mutex probe says which half broke.
+	// The same registration with ConfirmTimeout 1.5 s — below the 15 s margin, so the deadline
+	// signal is already full (control M10 blocks on the send there). callbackCtx must return within
+	// the named bound (a blocking send on the full signal would hold mu for ever), its ctx must be
+	// Done, and outboundCount must then return within the named bound (mu is free). Every wait is
+	// bounded, so a deadlock fails by name; the mutex probe says which half broke.
 	t.Run("after stop with a full signal: callbackCtx returns and mu is free", func(t *testing.T) {
 		events := make(chan Event, 64)
 		x := newReqTest(t, "me", "peer", events)
