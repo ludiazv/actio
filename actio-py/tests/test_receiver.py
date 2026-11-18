@@ -804,6 +804,60 @@ class AcceptanceTest(ReceiverTest):
             self.assertTrue(outside.exists(), "the escaped file was read or deleted")
             self.assertEqual(calls, [], "the handler ran on an unavailable attachment")
 
+    async def test_a_link_to_a_file_outside_the_forum_is_109(self) -> None:
+        # T4, leg (a): C1 is name-based and does not resolve, so a name that stays inside `forum` by
+        # string can still be a link to a file outside it. The resolved check rejects it: 109, and the
+        # handler is never called.
+        calls: list[int] = []
+
+        async def handler(parameters: Any, ctx: Any) -> str:
+            calls.append(1)
+            return "short"
+
+        with actio_tree() as root:
+            await self.boot(root, handlers={"summarize": handler})
+            forum = agent_dir(root) / "forum"
+            outside = forum.parent / "outside-file.txt"
+            outside.write_text("TOP-SECRET", encoding="utf-8")
+            (forum / "link.txt").symlink_to(outside)
+            await self._expect_109(
+                root,
+                request_file(rid(40), attachments=["link.txt"]),
+                calls,
+                "a link to a file outside",
+            )
+            self.assertTrue(outside.exists(), "the outside file was read or deleted")
+            self.assertEqual(calls, [], "the handler ran on an attachment that leads out of forum")
+
+    async def test_a_linked_req_folder_that_leads_out_is_109(self) -> None:
+        # T4, leg (b): `<rid>.req` itself is a link to an outside folder that holds a real file. The
+        # name is contained by C1, but the resolved path leaves `forum`: 109, and the handler is never
+        # called.
+        calls: list[int] = []
+
+        async def handler(parameters: Any, ctx: Any) -> str:
+            calls.append(1)
+            return "short"
+
+        with actio_tree() as root:
+            await self.boot(root, handlers={"summarize": handler})
+            forum = agent_dir(root) / "forum"
+            outside_dir = forum.parent / "outside-dir"
+            outside_dir.mkdir()
+            (outside_dir / "x.txt").write_text("TOP-SECRET", encoding="utf-8")
+            r = rid(41)
+            (forum / f"{r}.req").symlink_to(outside_dir)
+            await self._expect_109(
+                root,
+                request_file(r, attachments=[f"{r}.req/x.txt"]),
+                calls,
+                "a linked <rid>.req folder",
+            )
+            self.assertTrue(
+                (outside_dir / "x.txt").exists(), "the outside file was read or deleted"
+            )
+            self.assertEqual(calls, [], "the handler ran on an attachment that leads out of forum")
+
     async def test_no_shared_namespace_is_106(self) -> None:
         with actio_tree() as root:
             peer = make_spec(namespaces=["b"])

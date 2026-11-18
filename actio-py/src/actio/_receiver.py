@@ -23,11 +23,11 @@ from ._diarium import inreq_event, log_event
 from ._files import (
     copy_file,
     dumps,
-    is_regular_file,
     loads,
     make_dirs,
     mtime_ns,
     read_text_with_mtime,
+    regular_file_inside,
     remove,
     unreadable_reason,
     write_bytes_atomic,
@@ -571,14 +571,14 @@ class Receiver:
         return None
 
     async def _attachments_available(self, body: RequestBody) -> str | None:
-        # H1, at A0: every listed request attachment passes C1 and is an existing regular file in
-        # `forum`; the first that is not is named in a 109, and the handler is never called. A
-        # directory does not count. This replaces the old 105 escape check, which now also covers a
-        # missing file and a non-regular one.
+        # H1, at A0: every listed request attachment passes C1 and, once resolved (symlinks followed),
+        # is a regular file inside `forum`; the first that is not is named in a 109, and the handler
+        # is never called. A directory does not count, and a link that leads out of `forum` — through
+        # the name's own folder or through the file — does not either.
         for name in body["attachments"] or []:
             if contained_name(name) is None:
                 return f"attachment_unavailable: {name!r} leaves forum"
-            if not await is_regular_file(forum_path(self._forum, name)):
+            if not await regular_file_inside(self._forum, forum_path(self._forum, name)):
                 return f"attachment_unavailable: {name!r} is not a regular file in forum"
         return None
 

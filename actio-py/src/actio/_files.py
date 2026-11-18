@@ -23,6 +23,7 @@ import os
 import shutil
 from collections.abc import Callable, Container, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
 from ._types import SyncProvider
@@ -218,10 +219,18 @@ async def mtime_ns(path: str) -> int:
     return (await io_hop(os.stat, path)).st_mtime_ns
 
 
-async def is_regular_file(path: str) -> bool:
-    """Whether `path` is an existing regular file, in one thread hop: `False` when it is missing, a
-    directory, a special file, or a dangling symlink. A symlink to a regular file counts — it follows."""
-    return await io_hop(os.path.isfile, path)
+async def regular_file_inside(root: str, path: str) -> bool:
+    """Whether `path`, once resolved (every symlink followed), is a regular file inside `root`, in one hop.
+
+    The containment is on the resolved path, not the name: a link inside `root` that points outside it
+    fails, as does a link in `root`'s own tree that leads out. A missing path, a directory, a special
+    file, and a dangling link are all `False`."""
+
+    def _check() -> bool:
+        target = Path(path).resolve()
+        return target.is_relative_to(Path(root).resolve()) and target.is_file()
+
+    return await io_hop(_check)
 
 
 async def read_text_with_mtime(path: str) -> tuple[int, str] | None:

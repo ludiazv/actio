@@ -10,6 +10,7 @@ import asyncio
 import datetime
 import json
 import os
+import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -19,7 +20,6 @@ from actio._files import (
     append_jsonl,
     copy_file,
     dumps,
-    is_regular_file,
     list_dir,
     loads,
     make_dirs,
@@ -29,6 +29,7 @@ from actio._files import (
     read_text,
     read_text_with_mtime,
     read_tree,
+    regular_file_inside,
     remove,
     remove_empty_dir,
     scan_tree,
@@ -279,26 +280,35 @@ class TextAndStatTest(unittest.IsolatedAsyncioTestCase):
                 fh.write("bb")
             self.assertGreaterEqual(await mtime_ns(path), first)
 
-    async def test_is_regular_file_tells_the_four_cases_apart(self) -> None:
-        # A regular file is True; a missing file, a directory and a dangling symlink are False;
-        # a symlink to a regular file is True, because the probe follows it (the containment rule is
-        # about the name, not where the link points).
+    async def test_regular_file_inside_tells_the_cases_apart(self) -> None:
+        # A regular file inside `root` is True; a missing file, a directory and a dangling link are
+        # False. The containment is on the resolved path: a link inside `root` to a file inside it is
+        # True, but a link that leads outside `root` is False — that is the case a plain stat misses.
         with actio_tree() as root:
             here = str(root)
             regular = os.path.join(here, "file.txt")
             with open(regular, "w", encoding="utf-8") as fh:
                 fh.write("a")
-            self.assertTrue(await is_regular_file(regular))
-            self.assertFalse(await is_regular_file(os.path.join(here, "missing.txt")))
+            self.assertTrue(await regular_file_inside(here, regular))
+            self.assertFalse(await regular_file_inside(here, os.path.join(here, "missing.txt")))
             folder = os.path.join(here, "adir")
             os.mkdir(folder)
-            self.assertFalse(await is_regular_file(folder))
+            self.assertFalse(await regular_file_inside(here, folder))
             dangling = os.path.join(here, "dangling")
             os.symlink(os.path.join(here, "gone.txt"), dangling)
-            self.assertFalse(await is_regular_file(dangling))
-            link = os.path.join(here, "link.txt")
-            os.symlink(regular, link)
-            self.assertTrue(await is_regular_file(link))
+            self.assertFalse(await regular_file_inside(here, dangling))
+            # a link inside `root` to a file inside `root` stays in: True
+            inside_link = os.path.join(here, "inside-link.txt")
+            os.symlink(regular, inside_link)
+            self.assertTrue(await regular_file_inside(here, inside_link))
+            # a link inside `root` to a file outside `root` leads out: False
+            with tempfile.TemporaryDirectory(prefix="actio-outside-") as out:
+                outside_file = os.path.join(out, "secret.txt")
+                with open(outside_file, "w", encoding="utf-8") as fh:
+                    fh.write("top secret")
+                outside_link = os.path.join(here, "outside-link.txt")
+                os.symlink(outside_file, outside_link)
+                self.assertFalse(await regular_file_inside(here, outside_link))
 
 
 class ReadTreeTest(unittest.IsolatedAsyncioTestCase):
