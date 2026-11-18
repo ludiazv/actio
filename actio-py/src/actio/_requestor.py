@@ -14,7 +14,7 @@ import asyncio
 import contextlib
 import inspect
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, cast
 
@@ -118,6 +118,7 @@ class Requestor:
         self._watch = watch
         self._spawn = spawn  # every task this lane starts, including a settlement, is the agent's
         self._exchanges: dict[Rid, _Outbound] = {}
+        self._stopping = False  # A6: set at the top of `stop`; a callback that starts after it gets its deadline at once
 
     async def request(
         self,
@@ -210,6 +211,7 @@ class Requestor:
 
     async def stop(self, *, force: bool = False) -> None:
         """End what is outstanding, in D-9's order; nothing is left armed afterwards."""
+        self._stopping = True  # A6: a callback that starts now gets its deadline at once
         live = list(self._exchanges.values())
         # A6: a stop that finds a callback running sets its deadline, then gives it the grace stop()
         # already gives work in progress; past it, the callback's late return is ignored.
@@ -294,17 +296,17 @@ class Requestor:
         """B1: write the items to `forum/<rid>.req/` (I3, I4), then write `<dst inbox>/<rid>.json`."""
         ctx = self._ctx
         path = os.path.join(ex.inbox, f"{ex.rid}.json")
+        if self._refused(ex, cancel):
+            raise ValueError(
+                f"request {ex.rid} is refused: the caller cancelled before the items (I4)"
+            )
+        written = await self._items(ex, items, cancel)
+        ex.attachments.extend(written)
+        if self._refused(ex, cancel):
+            raise ValueError(
+                f"request {ex.rid} is refused: the caller cancelled while the items were written (I4)"
+            )
         try:
-            if self._refused(ex, cancel):
-                raise ValueError(
-                    f"request {ex.rid} is refused: the caller cancelled before the items (I4)"
-                )
-            written = await write_items(ctx.folders.forum, ex.rid, items, ctx.sync)
-            ex.attachments.extend(written)
-            if self._refused(ex, cancel):
-                raise ValueError(
-                    f"request {ex.rid} is refused: the caller cancelled while the items were written (I4)"
-                )
             req = self._envelope(ex.rid, ex.dst, name, params, timeout, written)
             reason = validate("request", req)
             if reason is not None:
@@ -324,6 +326,53 @@ class Requestor:
             # read, and nothing removes them later (D-16, case 5).
             raise
         return req
+
+    async def _items(
+        self, ex: _Outbound, items: Sequence[AttachmentItem], cancel: asyncio.Event | None
+    ) -> list[str]:
+        """I4: the items, raced against the caller's cancellation and its going away.
+
+        The caller's cancellation is the only bound on a generator that waits, so the write runs as a
+        task and loses to the cancel event or the give-up: the task is cancelled (its own cleanup removes
+        what it wrote) and the call is refused - or, when the caller is gone, the exchange just ends.
+        """
+        sub = ex.sub
+        assert sub is not None  # D-18: the watch is taken before the write
+        items_task: asyncio.Task[list[str]] = self._spawn(
+            write_items(self._ctx.folders.forum, ex.rid, items, self._ctx.sync),
+            f"actio.items.{ex.rid}",
+        )
+        waiters: list[asyncio.Task[Any]] = [items_task]
+        if cancel is not None:
+            waiters.append(
+                asyncio.create_task(cancel.wait())  # fan-out
+            )
+        waiters.append(asyncio.create_task(self._give_up(ex, sub)))  # fan-out
+        try:
+            done, _ = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+            if items_task in done:
+                return await items_task
+            items_task.cancel()
+            with contextlib.suppress(BaseException):
+                await items_task
+            if ex.give_up:
+                raise asyncio.CancelledError()  # no refusal is owed to a caller that is gone
+            raise ValueError(
+                f"request {ex.rid} is refused: the caller cancelled while the items were written (I4)"
+            )
+        finally:
+            for task in waiters:
+                if task is not items_task:
+                    task.cancel()
+            await asyncio.gather(*waiters, return_exceptions=True)
+
+    async def _give_up(self, ex: _Outbound, sub: FolderWatch) -> None:
+        """The give-up wake-up: `sub.changed` is set, and `ex.give_up` says the caller is the one gone."""
+        while True:
+            sub.changed.clear()
+            if ex.give_up:
+                return
+            await sub.changed.wait()
 
     @staticmethod
     def _refused(ex: _Outbound, cancel: asyncio.Event | None) -> bool:
@@ -473,21 +522,25 @@ class Requestor:
         deadline = asyncio.Event()
         ex.deadline = deadline
         clock = self._ctx.config.clock
-        if clock() < due:
+        if clock() < due and not self._stopping:
             ex.deadline_task = self._spawn(
                 self._arm_deadline(deadline, due, clock), f"actio.attach.{ex.rid}"
             )
         else:
-            deadline.set()  # A3: at once, if that moment has passed
-        callback = ex.on_attachments
-        assert callback is not None
+            deadline.set()  # A3: at once, if that moment has passed - or the lane is stopping
+        callback = cast("Callable[[list[str], AttachmentsInfo], object]", ex.on_attachments)
         info = AttachmentsInfo(ex.rid, kept, deadline)
         paths = [forum_path(self._ctx.folders.forum, n) for n in kept]
         try:
+            result: object
             if inspect.iscoroutinefunction(callback):
-                await callback(paths, info)
+                result = callback(paths, info)
             else:  # A5: a sync callback must not block the loop
-                await asyncio.to_thread(callback, paths, info)
+                result = await asyncio.to_thread(callback, paths, info)
+            if inspect.isawaitable(result):
+                await cast(
+                    "Awaitable[None]", result
+                )  # a callable that returns a coroutine is the coroutine
         except Exception as err:  # A4: the protocol goes on; the message lands on the outcome
             message = f"attachments callback of {ex.rid} failed: {err}"
             self._ctx.emit(LogEvent(message=message))

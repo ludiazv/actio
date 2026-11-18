@@ -38,6 +38,7 @@ AUDIT = 0.1  # watcher audit interval: generous on purpose, as in test_watch.py
 CANCEL_WAIT = 0.3  # config cancel_wait_timeout for the tests
 TIMEOUT = 0.25  # the call timeouts
 WAKE = 5.0  # ceilings for waiting on outcomes: a failure, not a timing expectation
+REFUSAL_BOUND = 2.0  # the bound a refused B1 owes: well under the 5 s an unraced write waited
 
 
 def spawn(coro: Coroutine[Any, Any, Any], name: str) -> asyncio.Task[Any]:
@@ -234,8 +235,8 @@ class B1Test(RequestorTestCase):
                 attachments=[str(ok), Attachment(name="bad.txt", data=boom)],
             )
         self.assertIn("bad.txt", str(cm.exception))
-        # (4) a call cancelled while a generator is waiting: the generator may finish, the call is refused
-        gate = asyncio.Event()
+        # (4a) `cancel` set while a generator that never returns waits: refused within the bound
+        gate = asyncio.Event()  # the generator is released only after both legs' assertions
         waiting = asyncio.Event()
 
         async def slow() -> bytes:
@@ -254,11 +255,36 @@ class B1Test(RequestorTestCase):
         )
         await asyncio.wait_for(waiting.wait(), WAKE)
         cancel.set()
-        gate.set()  # the generator may finish; the call is already refused
         with self.assertRaises(ValueError):
-            await asyncio.wait_for(t, WAKE)
+            await asyncio.wait_for(t, REFUSAL_BOUND)
         self.assertEqual(list(self.peer_inbox.glob("*.json")), [])  # no envelope went out
         self.assertEqual(sorted(os.listdir(self.root / "forum")), [])  # nothing from the calls
+        # (4b) the caller's task cancelled while such a generator waits: the exchange ends by itself,
+        # not at `stop()` time
+        waiting2 = asyncio.Event()
+
+        async def slow2() -> bytes:
+            waiting2.set()
+            await gate.wait()
+            return b"late"
+
+        t = asyncio.create_task(
+            self.requestor.request(
+                "summarizer",
+                "summarize",
+                attachments=[Attachment(name="s.txt", data=slow2)],
+            )
+        )
+        await asyncio.wait_for(waiting2.wait(), WAKE)
+        t.cancel()  # the caller goes away; the exchange is not owed a refusal
+        with self.assertRaises(asyncio.CancelledError):
+            await t
+        async with asyncio.timeout(REFUSAL_BOUND):  # the exchange task ends, without a `stop()`
+            while self.requestor._exchanges:
+                await asyncio.sleep(0.01)
+        self.assertEqual(list(self.peer_inbox.glob("*.json")), [])  # no envelope went out
+        self.assertEqual(sorted(os.listdir(self.root / "forum")), [])  # nothing from the calls
+        gate.set()  # the generators are released only now, after the assertions
 
     async def test_b1_peer_named_paths_land_inside_the_forum_under_their_basename(self) -> None:
         deep = self.root / "deep" / "deeper"
@@ -857,6 +883,81 @@ class AttachmentsCallbackTest(RequestorTestCase):
         self.assertEqual(outcome.final_status, "cancelled")
         self.assertEqual(calls, 0)
         self.assertEqual(outcome.attachments, [f"{rid}.res/out.txt"])  # A7 still reports them
+
+    async def test_a_callback_dispatched_after_the_stop_begins_finds_its_deadline_set(self) -> None:
+        # A6: `stop()` builds what it waits for once, so the exchange whose response is captured while
+        # the stop is in its grace phase starts its callback after that list is built - its deadline
+        # must be set on the callback's first line, and `stop()` still returns in stop_grace + margin.
+        GRACE = 5.0  # the stop grace for this row
+        MARGIN = 5.0  # named slack on top of the grace: a bound, not an expectation
+        self.ctx.config = replace(self.ctx.config, stop_grace=GRACE)
+        seen_b: list[bool] = []
+
+        def req_rids() -> set[str]:
+            return {
+                p.name[: -len(".json")]
+                for p in self.peer_inbox.glob("*.json")
+                if not any(s in p.name for s in (".res.", ".can.", ".con."))
+            }
+
+        async def new_rid(before: set[str]) -> str:
+            async with asyncio.timeout(WAKE):
+                while not (rids := req_rids()) - before:
+                    await asyncio.sleep(0.01)
+                return sorted(rids - before)[0]
+
+        async def cb_a(paths: list[str], info: AttachmentsInfo) -> None:
+            await info.deadline.wait()  # set by `stop`: it is in the list the stop built
+            await asyncio.sleep(2.0)  # keeps the exchange's task alive through the grace phase
+
+        async def cb_b(paths: list[str], info: AttachmentsInfo) -> None:
+            seen_b.append(info.deadline.is_set())  # the first line of the callback
+            await asyncio.wait_for(info.deadline.wait(), MARGIN)
+
+        t_a = asyncio.create_task(
+            self.requestor.request("summarizer", "summarize", on_attachments=cb_a)
+        )
+        rid_a = await new_rid(set())
+        t_b = asyncio.create_task(
+            self.requestor.request("summarizer", "summarize", on_attachments=cb_b)
+        )
+        rid_b = await new_rid({rid_a})
+        await self._answer_with_attachment(rid_a)  # a's response, before the stop
+        async with asyncio.timeout(WAKE):  # a's callback is dispatched: it is in the stop's list
+            while self.requestor._exchanges[rid_a].deadline is None:
+                await asyncio.sleep(0.01)
+        stop_task = asyncio.create_task(self.requestor.stop())
+        await asyncio.sleep(0.5)  # the stop is in its grace phase now
+        await self._answer_with_attachment(rid_b)  # b's response is captured while the stop runs
+        await asyncio.wait_for(stop_task, GRACE + MARGIN)
+        self.assertEqual(seen_b, [True])  # b's deadline was set on its first line
+        outcome_a = await asyncio.wait_for(t_a, WAKE)
+        outcome_b = await asyncio.wait_for(t_b, WAKE)
+        self.assertEqual(outcome_a.final_status, "confirmed")
+        self.assertEqual(outcome_b.final_status, "confirmed")
+        self.assertEqual(outcome_a.attachments, [f"{rid_a}.res/out.txt"])
+        self.assertEqual(outcome_b.attachments, [f"{rid_b}.res/out.txt"])
+
+    async def test_a_callable_object_with_an_async_call_is_awaited(self) -> None:
+        # A5: the dispatch is on what the callback returns, not on its type: a callable object with
+        # an `async __call__` is not a coroutine function, and it must run on the loop
+        ran = asyncio.Event()
+
+        class Callback:
+            async def __call__(self, paths: list[str], info: AttachmentsInfo) -> None:
+                ran.set()
+
+        t = asyncio.create_task(
+            self.requestor.request("summarizer", "summarize", on_attachments=Callback())
+        )
+        rid = await self._one_request_rid()
+        await self._answer_with_attachment(rid)
+        outcome = await asyncio.wait_for(t, WAKE)
+        self.assertEqual(outcome.final_status, "confirmed")
+        self.assertTrue(
+            ran.is_set()
+        )  # the callback ran; under `-W error` an unawaited coroutine errors
+        self.assertIsNone(outcome.attachments_error)
 
 
 class D16Test(RequestorTestCase):
