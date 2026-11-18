@@ -45,7 +45,10 @@ type CallContext struct {
 	AttachmentPaths []string // absolute paths of the request attachments in forum, same order (H2)
 	// PublishAttachment writes one response attachment into forum and returns its forum-relative
 	// name (I5). It fails, and writes nothing, when the name breaks C1, the name was already
-	// published in this exchange, or the item's generator fails.
+	// published in this exchange, or the item's generator fails. It is safe to call from goroutines
+	// the handler starts: the name is reserved for the exchange at the call, so two concurrent
+	// publishes of one name cannot both write, and the handler's context is valid until the handler
+	// returns.
 	PublishAttachment func(a Attachment) (string, error)
 }
 

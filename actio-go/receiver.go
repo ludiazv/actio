@@ -19,6 +19,7 @@ import (
 	"io/fs"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -804,6 +805,13 @@ func (r *receiver) startWork(ex *exchange, entry *capabilityEntry, body *Request
 		var result any
 		var err error
 		var atts []string
+		// I5: a handler may publish from its own goroutines. This per-exchange mutex guards `atts`
+		// (the published names) only. It is created in the handler goroutine's closure, is not
+		// reachable from the receiver loop, never takes another lock, and is never held across
+		// writeAttachmentItem: it is held only for the check-and-reserve, the release on a failed
+		// write, and the snapshot for the completion. Reserving the name before the write is what
+		// makes a concurrent publish of the same name refuse, not the mutex alone.
+		var attsMu sync.Mutex
 		func() {
 			defer func() {
 				if p := recover(); p != nil { // a panic is answered as any other failure
@@ -819,16 +827,20 @@ func (r *receiver) startWork(ex *exchange, entry *capabilityEntry, body *Request
 						return "", err
 					}
 					rel := path.Join(string(ex.rid)+".res", name)
-					for _, published := range atts {
-						if published == rel { // no silent overwrite: the name was already published
-							return "", fmt.Errorf("actio: the attachment name %q was already published in this exchange", name)
-						}
+					attsMu.Lock()
+					if slices.Contains(atts, rel) { // no silent overwrite: published, or being published
+						attsMu.Unlock()
+						return "", fmt.Errorf("actio: the attachment name %q was already published in this exchange", name)
 					}
+					atts = append(atts, rel) // reserved before the write, so a concurrent publish of it is refused
+					attsMu.Unlock()
 					written, err := writeAttachmentItem(ctx, r.st.files, r.st.folders.forum, string(ex.rid)+".res", r.st.folders.agent, name, a)
 					if err != nil {
+						attsMu.Lock()
+						atts = slices.DeleteFunc(atts, func(n string) bool { return n == rel }) // release the reservation
+						attsMu.Unlock()
 						return "", err
 					}
-					atts = append(atts, written)
 					return written, nil
 				},
 			}
@@ -838,8 +850,11 @@ func (r *receiver) startWork(ex *exchange, entry *capabilityEntry, body *Request
 		if err == nil {
 			raw, err = marshalJSON(result)
 		}
+		attsMu.Lock()
+		published := slices.Clone(atts) // the snapshot of the list, under the lock, for the completion
+		attsMu.Unlock()
 		select {
-		case r.completions <- completion{rid: ex.rid, result: raw, err: err, attachments: atts}:
+		case r.completions <- completion{rid: ex.rid, result: raw, err: err, attachments: published}:
 		case <-r.done:
 		}
 	}()

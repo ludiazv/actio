@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1827,4 +1828,96 @@ func TestRecvPublishAttachmentRules(t *testing.T) {
 			tc.run(tt, t)
 		})
 	}
+}
+
+// TestRecvPublishAttachmentConcurrent (I5): a handler that publishes from its own goroutines is a
+// shape a user writes. Leg (a): eight names from eight goroutines — all eight publishes succeed and the
+// response lists all eight (the list is what the unsynchronised append breaks). Leg (b): one name from
+// two goroutines — exactly one publish succeeds and the other is refused (no silent overwrite), and the
+// file keeps the winner's bytes.
+func TestRecvPublishAttachmentConcurrent(t *testing.T) {
+	// Leg (a): eight names from eight goroutines. All eight publishes succeed and the response lists all
+	// eight. The response's attachment list is what (a) breaks, so assert it, not only the forum's count.
+	t.Run("eight names from eight goroutines", func(t *testing.T) {
+		tt := newRecvTest(t, 5*time.Second)
+		tt.registerCap(echoCap(), func(ctx context.Context, params json.RawMessage, call *CallContext) (any, error) {
+			var wg sync.WaitGroup
+			for i := 0; i < 8; i++ {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					name := fmt.Sprintf("g%d.bin", i)
+					if _, err := call.PublishAttachment(DataAttachment(name, []byte("payload-"+name))); err != nil {
+						t.Errorf("publish %s: %v", name, err) // t.Errorf, not t.Fatalf, from the handler goroutine
+					}
+				}(i)
+			}
+			wg.Wait()
+			return map[string]any{}, nil
+		})
+		tt.start()
+		rid := tt.newRID()
+		tt.writeRequest(t, rid, "echo", json.RawMessage(`{}`), 0)
+		b := tt.readResponse(t, rid)
+		if len(b.Attachments) != 8 {
+			t.Fatalf("the response lists %d attachments, want 8: %v", len(b.Attachments), b.Attachments)
+		}
+		for i := 0; i < 8; i++ {
+			want := string(rid) + ".res/g" + fmt.Sprintf("%d", i) + ".bin"
+			if !slices.Contains(b.Attachments, want) {
+				t.Fatalf("the response does not list %s: %v", want, b.Attachments)
+			}
+		}
+	})
+	// Leg (b): one name from two goroutines. Exactly one publish succeeds and the other is refused, and
+	// the file keeps the winner's bytes. The successes are counted in the handler under a mutex and
+	// asserted from the test goroutine.
+	t.Run("one name from two goroutines", func(t *testing.T) {
+		tt := newRecvTest(t, 5*time.Second)
+		var successMu sync.Mutex
+		successes := 0
+		tt.registerCap(echoCap(), func(ctx context.Context, params json.RawMessage, call *CallContext) (any, error) {
+			var wg sync.WaitGroup
+			for i := 0; i < 2; i++ {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					// A generator that takes 50 ms, so the two publishes overlap in the write phase.
+					gen := GeneratedAttachment("shared.bin", func(ctx context.Context) ([]byte, error) {
+						time.Sleep(50 * time.Millisecond)
+						return []byte(fmt.Sprintf("writer-%d", i)), nil
+					})
+					if _, err := call.PublishAttachment(gen); err != nil {
+						return // the refusal is expected for one of the two
+					}
+					successMu.Lock()
+					successes++
+					successMu.Unlock()
+				}(i)
+			}
+			wg.Wait()
+			return map[string]any{}, nil
+		})
+		tt.start()
+		rid := tt.newRID()
+		tt.writeRequest(t, rid, "echo", json.RawMessage(`{}`), 0)
+		b := tt.readResponse(t, rid)
+		if len(b.Attachments) != 1 {
+			t.Fatalf("the response lists %d attachments for the shared name, want 1: %v", len(b.Attachments), b.Attachments)
+		}
+		successMu.Lock()
+		defer successMu.Unlock()
+		if successes != 1 {
+			t.Fatalf("exactly one publish of the shared name should succeed, got %d (a silent overwrite)", successes)
+		}
+		// The file keeps the winner's bytes: one of the two generators' payloads, not a mix.
+		filePath := filepath.Join(tt.st.folders.forum, string(rid)+".res", "shared.bin")
+		raw, err := os.ReadFile(filePath)
+		if err != nil {
+			t.Fatalf("the shared attachment file is missing: %v", err)
+		}
+		if string(raw) != "writer-0" && string(raw) != "writer-1" {
+			t.Fatalf("the file does not keep the winner's bytes: %q", string(raw))
+		}
+	})
 }

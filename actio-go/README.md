@@ -193,7 +193,9 @@ window: those paths are guaranteed until the handler returns — **unless the re
 which the requestor may give up and delete them (spec `B2`). A handler publishes with
 `call.PublishAttachment(actio.DataAttachment("out/report.txt", b))`, which writes `forum/<rid>.res/<name>` and
 returns that forum-relative name; it fails, and writes nothing, when the name breaks the containment rule, the
-name was already published in this exchange (no silent overwrite), or the item's generator fails. Published
+name was already published in this exchange (no silent overwrite), or the item's generator fails. It is safe
+to call from goroutines the handler starts — the name is reserved for the exchange at the call, so two
+concurrent publishes of one name cannot both write. Published
 names go into the response's `attachments` list, so the requestor's callback sees them.
 
 The layout is the protocol's recommended one and it is not negotiable at the wire level: `forum/<rid>.req/`
