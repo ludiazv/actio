@@ -188,7 +188,9 @@ class AttachmentsInfo:
 type AttachmentsCallback = Callable[[list[str], AttachmentsInfo], Awaitable[None] | None]
 
 
-def copy_attachments_to(dir: str | os.PathLike[str]) -> AttachmentsCallback:
+def copy_attachments_to(
+    dir: str | os.PathLike[str],
+) -> Callable[[list[str], AttachmentsInfo], Awaitable[None]]:
     """A8: a ready callback that copies each attachment, atomically, to
     `<dir>/<rid>/<forum-relative name>`, creating the folders. It tries every file, then raises one
     error naming the files it could not copy. The library never deletes the copies. The copies go

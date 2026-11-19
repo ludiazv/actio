@@ -9,11 +9,12 @@ row builds every item kind through `actio.` names only.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import unittest
-from collections.abc import Sequence
+from collections.abc import Awaitable, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, cast, get_args, get_type_hints
 
 import actio
 from actio._attachments import (
@@ -367,6 +368,29 @@ class CopyTest(ActioTestCase):
                 f"{Rid_}.res/first-missing.bin, {Rid_}.res/last-missing.bin",
             )
             # the copy between the two failures exists, with exact bytes
+            self.assertEqual((dest / Rid_ / f"{Rid_}.res" / "a.bin").read_bytes(), b"alpha")
+
+    async def test_the_copy_callback_promises_an_awaitable_so_the_user_can_await_it(self) -> None:
+        # A8: the ready callback is an `async def`, so its type promises an awaitable
+        # and its call returns one: the user's `await` needs no narrowing.
+        hints = get_type_hints(copy_attachments_to)
+        args = get_args(hints["return"])
+        self.assertEqual(len(args), 2, "the callback type takes the paths and the info")
+        self.assertEqual(
+            args[-1], Awaitable[None], "the return is an awaitable, not a union with None"
+        )
+        with actio_tree() as root:
+            src = root / "a.bin"
+            src.write_bytes(b"alpha")
+            dest = root / "mine"
+            result = copy_attachments_to(str(dest))(
+                [str(src)],
+                actio.AttachmentsInfo(
+                    rid=Rid_, names=[f"{Rid_}.res/a.bin"], deadline=asyncio.Event()
+                ),
+            )
+            self.assertTrue(inspect.isawaitable(result), "the call returns an awaitable")
+            await result
             self.assertEqual((dest / Rid_ / f"{Rid_}.res" / "a.bin").read_bytes(), b"alpha")
 
 
