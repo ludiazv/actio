@@ -7,6 +7,7 @@ package actio
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1924,4 +1925,138 @@ func TestRecvPublishAttachmentConcurrent(t *testing.T) {
 			t.Fatalf("the file holds %q, want %q: the surviving bytes must be the succeeding writer's", string(raw), want)
 		}
 	})
+}
+
+// --- the envelope-file duty and the cancellation-response duty (no-row rules) ---
+
+// Each envelope file is written once and never modified afterwards (the envelope file table's closing
+// sentence). This row pins the response file: it is written by the receiver, then read by the requestor
+// (picking up the answer), then the inbox is touched again (a second file lands and the watcher scans),
+// then the confirmation arrives and the archive runs. None of those touches may change the bytes. The
+// assertion is on content (a hash), not mtime: mtime is a scheduler/OS detail, content is the protocol's
+// claim. Control: a mutant that rewrites the response path a second time with different bytes at the
+// archive is caught by name here.
+func TestRecvEnvelopeWrittenOnceNeverModified(t *testing.T) {
+	tt := newRecvTest(t, 5*time.Second)
+	tt.registerEcho()
+	tt.start()
+	rid := tt.newRID()
+	tt.writeRequest(t, rid, "echo", json.RawMessage(`{"x":1}`), 0)
+
+	// The response is written: capture its bytes (the hash is the content's identity) and verify it
+	// is a valid response (the control's mutant writes non-response bytes, which this catches).
+	first := tt.waitForFile(t, tt.resPath(rid), 3*time.Second)
+	var firstRes ResponseFile
+	if err := json.Unmarshal(first, &firstRes); err != nil || firstRes.RID != rid {
+		t.Fatalf("the response is not a valid ResponseFile for %s: %v", rid, err)
+	}
+	h1 := sha256.Sum256(first)
+
+	// The requestor picks up the response (reads it): the bytes must be unchanged and still valid.
+	second, err := os.ReadFile(tt.resPath(rid))
+	if err != nil {
+		t.Fatalf("the requestor cannot read the response: %v", err)
+	}
+	var secondRes ResponseFile
+	if err := json.Unmarshal(second, &secondRes); err != nil || secondRes.RID != rid {
+		t.Fatalf("the response is no longer a valid ResponseFile for %s after the requestor read it: %v", rid, err)
+	}
+	if h2 := sha256.Sum256(second); h1 != h2 {
+		t.Fatalf("the response bytes changed when the requestor read them: written once, never modified")
+	}
+
+	// The folder is scanned for real: a second exchange is driven to its own response, which cannot
+	// happen unless the watcher read this inbox after the first response was written. The wait observes
+	// the condition the assertion is about (a scan of this folder happened), not an earlier side effect
+	// of the same operation; a poll that exits on the first successful read would not have seen a scan
+	// at all.
+	rid2 := tt.newRID()
+	tt.writeRequest(t, rid2, "echo", json.RawMessage(`{"x":2}`), 0)
+	tt.readResponse(t, rid2)
+	third, rerr := os.ReadFile(tt.resPath(rid))
+	if rerr != nil {
+		t.Fatalf("the response is gone after the folder was scanned: it must persist until the archive: %v", rerr)
+	}
+	var thirdRes ResponseFile
+	if err := json.Unmarshal(third, &thirdRes); err != nil || thirdRes.RID != rid {
+		t.Fatalf("the response is no longer a valid ResponseFile for %s after a scan: %v", rid, err)
+	}
+	if h3 := sha256.Sum256(third); h1 != h3 {
+		t.Fatalf("the response bytes changed after a scan of the folder: written once, never modified")
+	}
+
+	// The confirmation arrives: the response bytes must be unchanged.
+	tt.writeConfirmation(t, rid)
+	fourth, err := os.ReadFile(tt.resPath(rid))
+	if err != nil {
+		t.Fatalf("the response is gone after the confirmation: %v", err)
+	}
+	var fourthRes ResponseFile
+	if err := json.Unmarshal(fourth, &fourthRes); err != nil || fourthRes.RID != rid {
+		t.Fatalf("the response is no longer a valid ResponseFile for %s after the confirmation: %v", rid, err)
+	}
+	if h4 := sha256.Sum256(fourth); h1 != h4 {
+		t.Fatalf("the response bytes changed after the confirmation: written once, never modified")
+	}
+
+	// The archive runs: the files are deleted (not rewritten).
+	tt.waitForInreqLines(t, 1, 3*time.Second)
+	if _, err := os.Stat(tt.resPath(rid)); !os.IsNotExist(err) {
+		t.Fatalf("the response file survived the archive: it must be deleted, not rewritten")
+	}
+}
+
+// A cancellation response is only an acknowledgement of a requestor's cancellation: a receiver never
+// sends one on its own (the stopping section). This row pins that a receiver which stops while a request
+// it accepted is still being worked answers with the 300 error (agent_stopping), and that no envelope with
+// "cancellation": true appears for that exchange (no .can.json was present). The absence is the rule: the
+// 300 presence alone does not carry it. Control: a mutant that makes the stop path emit a cancellation
+// response without a .can.json is caught by name here.
+func TestRecvStopNeverSendsCancellationOnItsOwn(t *testing.T) {
+	tt := newRecvTest(t, 5*time.Second)
+	tt.registerCap(echoCap(), func(ctx context.Context, params json.RawMessage, call *CallContext) (any, error) {
+		<-ctx.Done() // never finishes on its own: the request is still being worked when the stop arrives
+		return nil, ctx.Err()
+	})
+	tt.start()
+	rid := tt.newRID()
+	tt.writeRequest(t, rid, "echo", json.RawMessage(`{}`), 0)
+	tt.waitForBusy(t, 3*time.Second)
+	if err := tt.r.stop(true, 0); err != nil {
+		t.Fatal(err)
+	}
+	tt.waitForInreqLines(t, 1, 3*time.Second) // the stop archives the exchange
+	lines := tt.inreqLines(t)
+	if len(lines) != 1 {
+		t.Fatalf("want one inreq line, got %d", len(lines))
+	}
+	var env ExchangeEnvelopes
+	if err := json.Unmarshal(lines[0].EventData, &env); err != nil {
+		t.Fatal(err)
+	}
+	var res ResponseFile
+	if err := json.Unmarshal(env.Res, &res); err != nil {
+		t.Fatal(err)
+	}
+	var resBody ResponseBody
+	if err := json.Unmarshal(res.Response, &resBody); err != nil {
+		t.Fatal(err)
+	}
+	// Presence: the stop answers with the 300 error (agent_stopping).
+	var er ErrorResult
+	if err := json.Unmarshal(resBody.Result, &er); err != nil {
+		t.Fatal(err)
+	}
+	if !resBody.Error || er.Code == nil || *er.Code != CodeAgentStopping {
+		t.Fatalf("the stop must answer with the 300 error, got %+v", er)
+	}
+	// Absence (the rule): no cancellation response on its own. The receiver never sends one without a
+	// .can.json, and no .can.json was present.
+	if resBody.Cancellation {
+		t.Fatalf("the stop emitted a cancellation response on its own: a receiver never sends one without a .can.json")
+	}
+	// No .can.json appeared for this exchange (no cancellation was requested by the requestor).
+	if tt.st.files.exists(filepath.Join(tt.st.folders.inbox, string(rid)+".can.json")) {
+		t.Fatalf("a .can.json appeared for this exchange: no cancellation was requested")
+	}
 }
