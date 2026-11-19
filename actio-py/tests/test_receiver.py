@@ -595,11 +595,14 @@ class LaneATest(ReceiverTest):
             record = await inreq_for(root, r)
             assert record is not None
             self.assertEqual(res_body(record)["attachments"], [f"{r}.res/notes/out.txt"])
-            # The archive's `inreq` line comes first, the deletions after: wait for this one.
-            await wait_for("the attachment deleted", lambda: not forum_file.exists())
+            # The archive removes the forum names, then the folders that held them, deepest first: the
+            # `<rid>.res/` folder is the last artefact in that order, so wait for it, not the file it
+            # covers.
+            res_folder = agent_dir(root) / "forum" / f"{r}.res"
+            await wait_for("the attachment folder deleted", lambda: not res_folder.exists())
             self.assertFalse(forum_file.exists())
             # C3 removes the whole `<rid>.res/` folder, not just the file.
-            self.assertFalse((agent_dir(root) / "forum" / f"{r}.res").exists())
+            self.assertFalse(res_folder.exists())
 
     async def test_publish_attachment_fails_writing_nothing(self) -> None:
         # T11: `../x` fails and writes nothing; a duplicate name fails the second time, leaving the
