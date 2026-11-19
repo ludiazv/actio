@@ -301,6 +301,9 @@ class CopyTest(ActioTestCase):
     async def test_one_missing_file_yields_one_error_naming_it_and_the_other_copy_exists(
         self,
     ) -> None:
+        # A8: the helper tries every file, then raises one error naming the files it could not
+        # copy. The missing file comes first, so a helper that gave up at its first failure
+        # would have left the copy behind it undone.
         with actio_tree() as root:
             forum = root / "forum"
             (forum / f"{Rid_}.res").mkdir(parents=True)
@@ -310,19 +313,60 @@ class CopyTest(ActioTestCase):
             with self.assertRaises(ValueError) as ctx:
                 result = callback(
                     [
+                        str(forum / f"{Rid_}.res" / "missing.bin"),  # never created: it is missing
                         str(forum / f"{Rid_}.res" / "a.bin"),
-                        str(forum / f"{Rid_}.res" / "missing.bin"),
                     ],
                     actio.AttachmentsInfo(
                         rid=Rid_,
-                        names=[f"{Rid_}.res/a.bin", f"{Rid_}.res/missing.bin"],
+                        names=[f"{Rid_}.res/missing.bin", f"{Rid_}.res/a.bin"],
                         deadline=asyncio.Event(),
                     ),
                 )
                 assert result is not None  # the A8 callback is the async form
                 await result
-            self.assertIn(f"{Rid_}.res/missing.bin", str(ctx.exception))
-            # the other copy still exists, at <dir>/<rid>/<forum-relative name>
+            # the one error names the missing attachment by its forum-relative name and counts one failure
+            self.assertEqual(
+                str(ctx.exception),
+                f"copy_attachments_to: could not copy 1 attachment(s): {Rid_}.res/missing.bin",
+            )
+            # the copy of the file that comes after the failure exists, with exact bytes,
+            # at <dir>/<rid>/<forum-relative name>
+            self.assertEqual((dest / Rid_ / f"{Rid_}.res" / "a.bin").read_bytes(), b"alpha")
+
+    async def test_two_missing_files_yield_one_error_naming_both_and_counting_two(self) -> None:
+        # A8, missing first and missing last with a real file between: the copy between the
+        # failures still lands, and the one error names both missing files and counts two.
+        with actio_tree() as root:
+            forum = root / "forum"
+            (forum / f"{Rid_}.res").mkdir(parents=True)
+            (forum / f"{Rid_}.res" / "a.bin").write_bytes(b"alpha")
+            dest = root / "mine"
+            callback = copy_attachments_to(str(dest))
+            with self.assertRaises(ValueError) as ctx:
+                result = callback(
+                    [
+                        str(forum / f"{Rid_}.res" / "first-missing.bin"),
+                        str(forum / f"{Rid_}.res" / "a.bin"),
+                        str(forum / f"{Rid_}.res" / "last-missing.bin"),
+                    ],
+                    actio.AttachmentsInfo(
+                        rid=Rid_,
+                        names=[
+                            f"{Rid_}.res/first-missing.bin",
+                            f"{Rid_}.res/a.bin",
+                            f"{Rid_}.res/last-missing.bin",
+                        ],
+                        deadline=asyncio.Event(),
+                    ),
+                )
+                assert result is not None  # the A8 callback is the async form
+                await result
+            self.assertEqual(
+                str(ctx.exception),
+                f"copy_attachments_to: could not copy 2 attachment(s): "
+                f"{Rid_}.res/first-missing.bin, {Rid_}.res/last-missing.bin",
+            )
+            # the copy between the two failures exists, with exact bytes
             self.assertEqual((dest / Rid_ / f"{Rid_}.res" / "a.bin").read_bytes(), b"alpha")
 
 
