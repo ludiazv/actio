@@ -125,7 +125,7 @@ The agent object:
 | `wait_stopped()` | return once the agent has stopped, by command or by `fail` |
 | `async with ActioAgent(config) as agent:` | start and stop, including on an exception |
 | `agmen()` / `refresh()` | the callable peers, and a forced discovery scan |
-| `request(dst, name, params, timeout=…, attachments=…, cancel=…)` | lane B: a request, and its `RequestOutcome` |
+| `request(dst, name, params, timeout=…, attachments=…, on_attachments=…, cancel=…)` | lane B: a request, and its `RequestOutcome` |
 | `command(dst, name, params)` | lane D: a command, returning its `rid` |
 | `fail(message)` | stop because of an unrecoverable error, after a `status.json` of `error` |
 
@@ -133,6 +133,22 @@ Module functions: `load_config()`, `scan()`, `health()`, `check_params()`, `read
 Exceptions: `ActioError` (a handler's refusal, `code >= 1000`), `ActioCallError` (the callability
 rules refused it before anything was written), `ActioResultError` (the peer's answer broke its own
 declared `result` schema).
+
+Attachments ride an exchange as files in `forum` (D-25). A request item is a local path (published
+under its basename), an `Attachment` of `name` plus bytes, or `name` plus a sync or async function
+that returns bytes — the three kinds of `AttachmentItem`. The requestor publishes them under
+`forum/<rid>.req/` before the request file, and the receiver's handler publishes its own under
+`forum/<rid>.res/` with `ctx.publish_attachment(item)`; while the work runs, `ctx.attachment_paths`
+holds their absolute paths, in order. A response that lists attachments hands its absolute paths,
+in response order, to the caller's `on_attachments(paths, info)` callback — `info` is the
+`AttachmentsInfo`: the `rid`, the forum-relative names, and a `deadline` event set 15 s before the
+receiver's confirmation timeout, a warning, not a cutoff. The callback runs between the response and
+the confirmation; a sync one runs on asyncio's default executor; one that raises is logged and lands
+in `outcome.attachments_error`, and the exchange confirms as usual. `outcome.attachments` lists what
+the captured response listed. `copy_attachments_to(dir)` is a ready-made callback: it copies each
+file to `<dir>/<rid>/<name>` and keeps the copies. A listed request attachment that is not a regular
+file inside `forum` — missing, escaping, a link that leads out — is answered `109
+attachment_unavailable` at acceptance, and the handler is never called.
 
 Inside a handler, a peer's cancellation reaches the work as a **task cancellation**: `ctx.cancelled`
 is set and the handler's task is cancelled, so the handler gets `CancelledError` at its next `await`
@@ -165,7 +181,7 @@ choice is what the code is doing.
 | **D-13** | The confirmation guard: the requestor checks that the request still exists before writing its confirmation, because the receiver may have archived it. |
 | **D-14** | Encrypted bodies: the core profile writes and reads plaintext envelopes. The protocol's encryption fields are accepted where the schema allows them and are never produced here. |
 | **D-15** | Malformed files are reported, never raised and never silent. A rejection reason is one line of at most 200 characters, built from the path and the schema and never from the peer's value: `(root) missing 'rid', 'src'`, `/status must be one of 'inactive', 'idle'`, `/code must be of type integer`, otherwise `/src fails 'maxLength'`. A path segment can be a peer's key, so it is escaped. The wording is by context: an inbox file that is not JSON says `malformed JSON: <the parser's error>`, an unparsable publication in a scan and an unparsable diarium line say `not valid JSON`, flat. `unreadable: <error>` is ours, because the reference has no counterpart for it. |
-| **D-16** | Housekeeping: removing a file or folder that is already gone is not an error; request attachments left in `forum` are swept once their exchange ends. |
+| **D-16** | Housekeeping, and the attachments' removal: removing a file or folder that is already gone is not an error; the requestor removes the request attachments it wrote when its exchange settles, whatever the final status (`confirmed`, `cancelled` or `abandoned`), after the `outreq` line and the confirmation, in B5's order — each `<rid>.req/<name>`, then the folders those names created, deepest first, then `<rid>.req/`; the receiver's archive removes the response attachments its exchange published; it removes by name, never by listing, so a foreign file is never touched; the one case that leaves files is a B1 whose envelope write is torn with the request possibly already at the peer, where the items stay for the peer to read and nothing removes them later. |
 | **D-17** | `nuntium`: any change under the root's `nuntium/` schedules one debounced full scan, so a peer that starts later is found without anyone calling `refresh()`. |
 | **D-18** | Watching the destination (`B2`): an exchange subscribes to the destination's inbox on the agent's one watcher *before* writing its request, then loops — clear the wake flag, look for its own `<rid>.res.json`, then wait on the flag, the timer, the cancellation and its own task. Whoever owns the exchange when the caller is cancelled keeps that subscription, so the exchange can still finish in the background. `actio-go` learned this the hard way; the reference keeps a per-destination subscription instead. |
 | **D-19** | Capability schemas: each capability gets its own validator with an empty registry, so a repeated `$id` is harmless and no external reference resolves. A capability whose own `check_schema` fails, or which uses an unknown keyword, is a registration error. |
@@ -174,6 +190,7 @@ choice is what the code is doing.
 | **D-22** | Watch errors: no retry and no re-arm. If the agent's own inbox or `nuntium/` is lost, it logs `watch lost <dir>: <error>` and fails. |
 | **D-23** | The watcher: one `watchdog` observer per agent, non-recursive. An event only wakes whoever subscribes to that folder: `subscribe(folder)` returns a `FolderWatch` with a `changed` event and a `lost` exception slot. A periodic audit tick catches events the observer never delivered. |
 | **D-24** | Announcements: every announcement appends an `announce` diarium event (`event_data: null`) — step 3, `enable`, `ping`, the re-announce, and the shutdown announce — and the diarium line is written before the `nuntium` file that carries it. |
+| **D-25** | Attachments: items in, paths out; unique forum names; availability checked at acceptance; the requestor's callback runs strictly before the confirmation. An item is a local path (published under its basename), a `name` plus bytes, or a `name` plus a function that returns bytes. Request items go to `forum/<rid>.req/<name>` and response attachments to `forum/<rid>.res/<name>` — the layout the protocol recommends — and a name is unique within the exchange; a name that breaks the containment rule, a path that names no file, a failing generator, or the caller's own cancellation refuses the call with `ValueError` before the envelope. At acceptance, a listed request attachment that is not a regular file inside `forum` — resolved, so a link that leads out is caught — is answered `109 attachment_unavailable`, and the handler is never called. The handler publishes with `ctx.publish_attachment` and reads `ctx.attachment_paths`; the requestor's `on_attachments` callback gets the response's absolute paths in order, with a `deadline` that is a warning 15 s before the confirmation timeout, and runs between the response and the confirmation — a sync one on the default executor, a failure contained in `outcome.attachments_error`. The stop sets the deadline of every running callback at its top, holds the grace for them, and ignores a late return. |
 
 ---
 
