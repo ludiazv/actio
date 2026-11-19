@@ -3109,3 +3109,128 @@ class TwoAgentTest(AgentTest):
                 for task in work:
                     task.cancel()
                 await asyncio.gather(*work, return_exceptions=True)
+
+    # --- D-9's grace: the outbound side, and A6's place in it -----------------------------------------
+
+    async def test_an_idle_stop_with_one_exchange_in_b2_spends_no_grace(self) -> None:
+        """The grace is a wait for work the agent owes — an inbound handler, or an attachments
+        callback. The agent's own outbound exchange in B2 is not such work: it is served until the
+        stop's last phase, which abandons it. So an idle graceful stop with one exchange in B2
+        returns well under `stop_grace`, and the exchange settles `abandoned`.
+
+        Waits for: the request file in the peer's inbox (the exchange is in B2), then the stop's
+        return, measured. The grace is 10.0 so a phase that spends it is visible; the bound the row
+        measures against is named below.
+        """
+        GRACE = 10.0
+        BOUND = 3.0  # well under the grace: a bound, not an expectation
+        async with self.tree() as root:
+            peer_tree(root, PEER)  # published, and never booted: the answer never comes
+            alpha, _ = await self.boot(root, stop_grace=GRACE)
+            await self._see(alpha, "echo")
+            call = asyncio.create_task(alpha.request(PEER, "echo", {}, timeout=0))
+            await wait_for(
+                "the request file in the peer's inbox",
+                lambda: bool(inbox_dir(root, PEER).glob("*.json")),
+                timeout=WATCH_SETTLE,
+            )
+            took = await self._stop_and_time(alpha, BOUND)
+            self.assertLess(
+                took,
+                BOUND,
+                f"stop() took {took:.2f}s: an idle stop spent the grace for a B2 exchange",
+            )
+            outcome = await asyncio.wait_for(call, SETTLE)
+            self.assertEqual(outcome.final_status, "abandoned")
+
+    async def test_a_stop_during_a_running_callback_with_no_inbound_work_spends_one_grace(
+        self,
+    ) -> None:
+        """The grace is the wait A6 belongs to: the callback running when the stop begins is signalled
+        at the top of the stop and holds the grace — under the same single `stop_grace` as an inbound
+        handler. With no inbound work, the stop returns within `stop_grace` + 1 s + the named margin,
+        and never near 2 × `stop_grace`: the stop's last phase settles, and waits for nothing.
+
+        Exchange A's callback runs and ignores its deadline, holding the grace, released by the row
+        only after the stop has returned. Exchange B's handler is parked; the stop begins; the row
+        releases B inside the grace, so B's response lands in it, and B's callback — dispatched after
+        the stop began — sees its deadline set at its first line. B is confirmed; A's late return is
+        ignored, and A is abandoned.
+
+        Waits for: A's callback to be running (its own first line says so), the stop's return
+        (measured against the named bound), and B's callback to have run.
+        """
+        GRACE = 3.0
+        MARGIN = 1.0  # the named margin: a bound, so load cannot flip the verdict
+        BOUND = GRACE + 1.0 + MARGIN  # the stop's total, against the single grace
+        a_started = asyncio.Event()
+        release_a, release_b = asyncio.Event(), asyncio.Event()
+        b_first: list[bool] = []
+
+        async def publishing(params: Any, ctx: Any) -> dict[str, Any]:
+            await ctx.publish_attachment(Attachment(name="out.txt", data=b"the answer's own file"))
+            return {"text": "done"}
+
+        async def parked(params: Any, ctx: Any) -> dict[str, Any]:
+            await release_b.wait()
+            await ctx.publish_attachment(Attachment(name="out.txt", data=b"the late answer's file"))
+            return {"text": "done"}
+
+        async def cb_a(paths: list[str], info: AttachmentsInfo) -> None:
+            a_started.set()  # the first line of the callback: it is running now
+            await release_a.wait()  # ignores its deadline: it holds the grace
+
+        async def cb_b(paths: list[str], info: AttachmentsInfo) -> None:
+            b_first.append(info.deadline.is_set())  # the first line of the callback
+
+        async with self.tree() as root:
+            beta, _ = self.build_peer(
+                root,
+                caps={"notes": publishing, "late": parked},
+                stop_grace=GRACE,
+                confirm_timeout=30.0,
+            )
+            await beta.start()
+            alpha, _ = await self.boot(root, stop_grace=GRACE, confirm_timeout=30.0)
+            await self._see(alpha, "notes")
+            await self._see(alpha, "late")
+            t_a = asyncio.create_task(
+                alpha.request(PEER, "notes", {}, on_attachments=cb_a, timeout=0)
+            )
+            t_b = asyncio.create_task(
+                alpha.request(PEER, "late", {}, on_attachments=cb_b, timeout=0)
+            )
+            await wait_for("A's callback to be running", a_started.is_set, timeout=WATCH_SETTLE)
+            loop = asyncio.get_running_loop()
+            t0 = loop.time()
+            stop = asyncio.create_task(alpha.stop())
+            await asyncio.sleep(0.5)  # the stop is in its grace now: A holds it
+            release_b.set()  # B's response lands in the grace
+            _, pending = await asyncio.wait({stop}, timeout=BOUND + 5.0)
+            for stuck in pending:
+                stuck.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            if pending:
+                raise AssertionError(
+                    f"alpha.stop() returned nothing within {BOUND + 5.0}s: the stop's total bound did not hold"
+                )
+            took = loop.time() - t0
+            stop.result()
+            release_a.set()  # the stop is over: the parked callback is the row's to release
+            self.assertLess(
+                took,
+                BOUND,
+                f"stop() took {took:.2f}s: the stop spent more than its one grace "
+                f"(bound {BOUND:.1f}s = stop_grace + 1 s + margin)",
+            )
+            self.assertLess(
+                took,
+                2 * GRACE,
+                f"stop() took {took:.2f}s: a second grace ran (2 × stop_grace = {2 * GRACE:.1f}s)",
+            )
+            await wait_for("B's callback to have run", lambda: bool(b_first), timeout=WATCH_SETTLE)
+            self.assertEqual(b_first, [True])  # B's deadline was set on its first line
+            outcome_a = await asyncio.wait_for(t_a, SETTLE)
+            outcome_b = await asyncio.wait_for(t_b, SETTLE)
+            self.assertEqual(outcome_a.final_status, "abandoned")  # the late return is ignored
+            self.assertEqual(outcome_b.final_status, "confirmed")

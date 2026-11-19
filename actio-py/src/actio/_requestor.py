@@ -77,6 +77,7 @@ class _Outbound:
     on_attachments: AttachmentsCallback | None = None
     deadline: asyncio.Event | None = None  # A3/A6: the callback's deadline signal
     deadline_task: asyncio.Task[Any] | None = None
+    callback_running: bool = False  # A6: the callback is between its first line and its return
     outcome_attachments: list[str] = field(default_factory=list)  # A7
     outcome_attachments_error: str | None = None  # A4
     sub: FolderWatch | None = None  # the exchange's own watch, so a give-up can wake the exchange
@@ -118,7 +119,10 @@ class Requestor:
         self._watch = watch
         self._spawn = spawn  # every task this lane starts, including a settlement, is the agent's
         self._exchanges: dict[Rid, _Outbound] = {}
-        self._stopping = False  # A6: set at the top of `stop`; a callback that starts after it gets its deadline at once
+        self._stopping = (
+            False  # A6: set by `signal_stop` at D-9's phase (1); a callback that starts
+        )
+        # after it finds its deadline set at once
 
     async def request(
         self,
@@ -209,24 +213,27 @@ class Requestor:
         self._ctx.emit(OutreqEvent(rid=rid, final_status="sent"))
         return rid
 
-    async def stop(self, *, force: bool = False) -> None:
-        """End what is outstanding, in D-9's order; nothing is left armed afterwards."""
-        self._stopping = True  # A6: a callback that starts now gets its deadline at once
+    def signal_stop(self) -> None:
+        """A6, at D-9's phase (1): the stopping mark, and the deadline of every running callback.
+        Synchronous: it runs at the top of the stop, before the grace the signal belongs to; the mark
+        is what a callback dispatched later in that grace finds its deadline set by. Phase (2) waits
+        for the callbacks; phase (4) settles, and waits for nothing."""
+        self._stopping = True
+        for ex in self._exchanges.values():
+            if ex.deadline is not None:
+                ex.deadline.set()  # idempotent: a stop tells the running callback its window is over
+
+    def callback_running(self) -> bool:
+        """The second term of the agent's grace condition: a D-25 attachments callback running now.
+        The agent's own outbound exchanges in B2 are not a term: they are served until phase (4)."""
+        return any(ex.callback_running for ex in self._exchanges.values())
+
+    async def stop(self) -> None:
+        """D-9's phase (4): settle what is outstanding — the abandoned `outreq` lines, then the
+        cancelled tasks. The signal and the mark are the agent's phase (1), the grace its phase (2);
+        this starts no wait of its own. A callback still running past the grace is the late return A6
+        ignores: its exchange is abandoned like any other. Nothing is left armed afterwards."""
         live = list(self._exchanges.values())
-        # A6: a stop that finds a callback running sets its deadline, then gives it the grace stop()
-        # already gives work in progress; past it, the callback's late return is ignored.
-        waiting = [
-            (ex, ex.deadline)
-            for ex in live
-            if ex.deadline is not None and ex.task is not None and not ex.task.done()
-        ]
-        for _, deadline in waiting:
-            deadline.set()  # idempotent: a stop tells the running callback its window is over
-        if waiting and not force:
-            await asyncio.wait(
-                {ex.task for ex, _ in waiting if ex.task is not None},
-                timeout=self._ctx.config.stop_grace,
-            )
         for ex in live:
             if ex.req is None:
                 # B1 never wrote: the peer has nothing, and no line is owed.
@@ -541,6 +548,7 @@ class Requestor:
         callback = cast("Callable[[list[str], AttachmentsInfo], object]", ex.on_attachments)
         info = AttachmentsInfo(ex.rid, kept, deadline)
         paths = [forum_path(self._ctx.folders.forum, n) for n in kept]
+        ex.callback_running = True  # A6: the agent's grace counts this callback while it runs
         try:
             result: object
             if inspect.iscoroutinefunction(callback):
@@ -557,6 +565,7 @@ class Requestor:
             await self._ctx.append_diarium(log_event(self._ctx.id, self._ctx.now(), message))
             ex.outcome_attachments_error = str(err)
         finally:
+            ex.callback_running = False
             if (task := ex.deadline_task) is not None:
                 task.cancel()
                 ex.deadline_task = None

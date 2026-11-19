@@ -885,9 +885,11 @@ class AttachmentsCallbackTest(RequestorTestCase):
         self.assertEqual(outcome.attachments, [f"{rid}.res/out.txt"])  # A7 still reports them
 
     async def test_a_callback_dispatched_after_the_stop_begins_finds_its_deadline_set(self) -> None:
-        # A6: `stop()` builds what it waits for once, so the exchange whose response is captured while
-        # the stop is in its grace phase starts its callback after that list is built - its deadline
-        # must be set on the callback's first line, and `stop()` still returns in stop_grace + margin.
+        # A6: the stop begins with the signal and the stopping mark (the agent's phase (1)), and the
+        # callback dispatched while the stop's grace (phase (2)) is running must find its deadline set
+        # on its first line. The settlement (phase (4)) starts no wait of its own: it returns once the
+        # lines are down and the tasks are cancelled — a callback still running then is the late return
+        # A6 ignores, and its exchange is abandoned like any other.
         #
         # The row keeps b's deadline window in the future at its arming point (b's response, captured
         # in the grace phase), so the only thing that can set it is the stop: with `confirm_timeout`
@@ -895,8 +897,6 @@ class AttachmentsCallbackTest(RequestorTestCase):
         # `response.ts + AHEAD`, 15 s ahead. At `confirm_timeout` 1.0 (the harness default) the due is
         # 14 s *behind*, the window sets the deadline on its own, and the flag is not the difference -
         # that is what this row must not measure.
-        GRACE = 5.0  # the stop grace for this row
-        MARGIN = 5.0  # named slack on top of the grace: a bound, not an expectation
         CONFIRM_TIMEOUT = 30.0
         AHEAD = (
             CONFIRM_TIMEOUT - _ATTACHMENTS_DEADLINE_MARGIN
@@ -904,9 +904,8 @@ class AttachmentsCallbackTest(RequestorTestCase):
         self.assertGreater(
             AHEAD, 0.0
         )  # b's due is ahead at the arming point: with a past window the flag is not the difference
-        self.ctx.config = replace(
-            self.ctx.config, stop_grace=GRACE, confirm_timeout=CONFIRM_TIMEOUT
-        )
+        SETTLE_BOUND = 5.0  # phase (4) waits for nothing: a bound on the settlement, not a grace
+        self.ctx.config = replace(self.ctx.config, confirm_timeout=CONFIRM_TIMEOUT)
         seen_b: list[bool] = []
 
         def req_rids() -> set[str]:
@@ -923,12 +922,14 @@ class AttachmentsCallbackTest(RequestorTestCase):
                 return sorted(rids - before)[0]
 
         async def cb_a(paths: list[str], info: AttachmentsInfo) -> None:
-            await info.deadline.wait()  # set by `stop`: it is in the list the stop built
-            await asyncio.sleep(2.0)  # keeps the exchange's task alive through the grace phase
+            await info.deadline.wait()  # set by the signal at the stop's phase (1)
+            await asyncio.sleep(
+                2.0
+            )  # keeps the callback running past the settlement: the late return
 
         async def cb_b(paths: list[str], info: AttachmentsInfo) -> None:
             seen_b.append(info.deadline.is_set())  # the first line of the callback
-            await asyncio.wait_for(info.deadline.wait(), MARGIN)
+            await asyncio.wait_for(info.deadline.wait(), 5.0)
 
         t_a = asyncio.create_task(
             self.requestor.request("summarizer", "summarize", on_attachments=cb_a)
@@ -939,17 +940,26 @@ class AttachmentsCallbackTest(RequestorTestCase):
         )
         rid_b = await new_rid({rid_a})
         await self._answer_with_attachment(rid_a)  # a's response, before the stop
-        async with asyncio.timeout(WAKE):  # a's callback is dispatched: it is in the stop's list
+        async with asyncio.timeout(WAKE):  # a's callback is running: the signal must reach it
             while self.requestor._exchanges[rid_a].deadline is None:
                 await asyncio.sleep(0.01)
-        stop_task = asyncio.create_task(self.requestor.stop())
-        await asyncio.sleep(0.5)  # the stop is in its grace phase now
+        self.requestor.signal_stop()  # the stop begins: the mark, and a's deadline
+        await asyncio.sleep(0.5)  # the agent's grace (phase (2)) is running now
         await self._answer_with_attachment(rid_b)  # b's response is captured while the stop runs
-        await asyncio.wait_for(stop_task, GRACE + MARGIN)
+        async with asyncio.timeout(
+            WAKE
+        ):  # b is confirmed before the settlement: the line it owes is down
+            while not any(
+                line["req"]["rid"] == rid_b and line["final_status"] == "confirmed"
+                for line in self._outreq_lines()
+            ):
+                await asyncio.sleep(0.01)
+        stop_task = asyncio.create_task(self.requestor.stop())  # the settlement, phase (4)
+        await asyncio.wait_for(stop_task, SETTLE_BOUND)
         self.assertEqual(seen_b, [True])  # b's deadline was set on its first line
         outcome_a = await asyncio.wait_for(t_a, WAKE)
         outcome_b = await asyncio.wait_for(t_b, WAKE)
-        self.assertEqual(outcome_a.final_status, "confirmed")
+        self.assertEqual(outcome_a.final_status, "abandoned")  # the late return is ignored
         self.assertEqual(outcome_b.final_status, "confirmed")
         self.assertEqual(outcome_a.attachments, [f"{rid_a}.res/out.txt"])
         self.assertEqual(outcome_b.attachments, [f"{rid_b}.res/out.txt"])

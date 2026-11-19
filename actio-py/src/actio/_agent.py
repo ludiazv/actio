@@ -461,28 +461,39 @@ class ActioAgent:
             self._restart_task = None
         if run is None or run.stopped.is_set():
             return  # not running, or a second stop: it only waited for the first
-        # (1) The heartbeat and any pending discovery scan.
+        # (1) The heartbeat and any pending discovery scan. A6's signal fires here, at the top of the
+        # stop: every running attachments callback is told its window is over, and the requestor is
+        # marked stopping, so a callback dispatched later in the grace finds its deadline set.
         run.stopped.set()
+        if run.requestor is not None:
+            run.requestor.signal_stop()
         if run.scan_task is not None:
             run.scan_task.cancel()
             with contextlib.suppress(BaseException):
                 await asyncio.shield(run.scan_task)
             run.scan_task = None
-        # (2) The grace wait (D-9: only in-flight WORK). The requestor is not stopped yet: a handler
-        # may still issue a request and receive its response inside the grace. `force` skips the
-        # wait, it does not reorder the steps.
+        # (2) The grace wait (D-9: only in-flight WORK): an inbound handler, or a D-25 attachments
+        # callback — both under the one `stop_grace` deadline. The requestor is not stopped yet: a
+        # handler may still issue a request and receive its response inside the grace, and the callback
+        # that response dispatches runs under the same deadline. The agent's own outbound exchanges in
+        # B2 do not hold the grace: they are served until phase (4), which abandons what is left.
+        # `force` skips the wait, it does not reorder the steps.
         if not force:
             loop = asyncio.get_running_loop()
             deadline = loop.time() + run.config.stop_grace
-            while self._inbound_running(run) > 0 and loop.time() < deadline:
+            while (
+                self._inbound_running(run) > 0
+                or (run.requestor is not None and run.requestor.callback_running())
+            ) and loop.time() < deadline:
                 await asyncio.sleep(GRACE_STEP)
         # (3) The receiver: the accepted and unanswered get code 300, the answered are archived.
         if run.receiver is not None:
             await self._stop_step("receiver", run.receiver.stop(force=force))
         # (4) Last, the outbound side: what is in B2 is abandoned, and every owed `outreq` line is on
-        # disk before C1 (D-9).
+        # disk before C1 (D-9). The signal fired in (1) and the grace spent itself in (2); this
+        # settles, and waits for nothing.
         if run.requestor is not None:
-            await self._stop_step("requestor", run.requestor.stop(force=force))
+            await self._stop_step("requestor", run.requestor.stop())
         # (5) The heartbeat: a slow tick must not land after `inactive`, and none may follow.
         if run.heartbeat is not None:
             with contextlib.suppress(BaseException):
