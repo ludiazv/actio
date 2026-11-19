@@ -1,5 +1,5 @@
 // D-25 e2e: the full attachment lifecycle on real files — the <rid>.req/ and <rid>.res/ layout,
-// the response-attachments callback with the ready `copyAttachmentsTo` helper, the H1 109 after
+// the response-attachments callback with the ready `copyAttachmentsTo` helper, the 109 after
 // the requestor gave up (D-17), the B4 strict-UTF-8 inbox rule, the B1 restart-delay clamp, and
 // the A3 CLI-through-a-symlink entry point.
 import assert from "node:assert/strict";
@@ -158,7 +158,7 @@ test("the full D-25 round trip: <rid>.req/ in, <rid>.res/ out, copyAttachmentsTo
     await fsp.readFile(path.join(copies, rid, `${rid}.res`, "out", "report.bin"), "utf8"),
     "the report",
   );
-  // the forum ends empty on both counts (B5 and C3) — the receiver's archive runs when it sees
+  // the forum ends empty on both counts (B5) — the receiver's archive runs when it sees
   // the confirmation, so wait for it
   await waitFor(() => forumNames(h.root).then((n) => n.length === 0), 8_000);
   assert.deepEqual(await forumNames(h.root), []);
@@ -171,7 +171,7 @@ test("the full D-25 round trip: <rid>.req/ in, <rid>.res/ out, copyAttachmentsTo
   assert.equal(bLines.filter((l) => l.event === "inreq").length, 1);
 });
 
-// --- H1 + D-17: the requestor's files are gone by the time the receiver starts (crash, no can) -----
+// --- D-17: the requestor's files are gone by the time the receiver starts (crash, no can) -----
 
 test("a receiver that starts after the requestor's files are gone answers 109 (H1, D-17)", opts, async (t) => {
   const h = await harness(t);
@@ -205,7 +205,7 @@ test("a receiver that starts after the requestor's files are gone answers 109 (H
   // the requestor's files are gone by the time beta starts
   await fsp.rm(path.join(forum, `${rid}.req`), { recursive: true, force: true });
 
-  // beta starts: its initial scan (D-4) picks up the pending request; H1 sees that the
+  // beta starts: its initial scan (D-4) picks up the pending request; the 109 check sees that the
   // attachments are gone → 109. The short confirmTimeout lets the exchange archive on its own.
   const { agent: b } = makeAgent(h, "beta", {}, { confirmTimeout: 500 });
   b.capability(ECHO, echoHandler);
@@ -279,7 +279,7 @@ test("A3: the CLI entry point runs through a symlink (no silent exit 0)", opts, 
   assert.match(r.stderr, /usage: actio/);
 });
 
-// --- T2: a cancelled exchange keeps its request attachments until the end (C2-cancel) -----------------
+// --- A cancelled exchange keeps its request attachments until the end (C2-cancel) -----------------
 
 test("T2: a cancelled exchange keeps the request attachments for the handler, and deletes them at the end", opts, async (t) => {
   const h = await harness(t);
@@ -312,7 +312,7 @@ test("T2: a cancelled exchange keeps the request attachments for the handler, an
   await waitFor(() => fsp.readdir(path.join(h.root, "forum")).then((n) => n.length === 0), 8_000);
 });
 
-// --- T5: two concurrent requestors attaching the same name --------------------------------------------
+// --- Two concurrent requestors attaching the same name --------------------------------------------
 
 test("T5: two concurrent requestors attaching data.bin each get their own content back", opts, async (t) => {
   const h = await harness(t);
@@ -337,7 +337,7 @@ test("T5: two concurrent requestors attaching data.bin each get their own conten
   await waitFor(() => fsp.readdir(path.join(h.root, "forum")).then((n) => n.length === 0), 8_000);
 });
 
-// --- T8: the same exchange as T7 without a callback -----------------------------------------------------
+// --- The same exchange without a callback -----------------------------------------------------
 
 test("T8: without a callback the outcome lists the attachments, and nothing is created outside the root", opts, async (t) => {
   const h = await harness(t);
@@ -361,7 +361,7 @@ test("T8: without a callback the outcome lists the attachments, and nothing is c
   assert.deepEqual(await fsp.readdir(path.join(h.root, "beta", "inbox")).catch(() => []), []);
 });
 
-// --- T12: a cancelled exchange deletes the published response attachments too (C3-cancel) --------------
+// --- A cancelled exchange deletes the published response attachments too (C3-cancel) --------------
 
 test("T12: a cancelled exchange deletes the published response attachments; the cancellation response lists []", opts, async (t) => {
   const h = await harness(t);
@@ -388,9 +388,9 @@ test("T12: a cancelled exchange deletes the published response attachments; the 
   assert.equal(out.finalStatus, "cancelled");
   assert.equal(out.response?.cancellation, true);
   assert.deepEqual(out.response?.attachments, [], "the cancellation response lists []");
-  await waitFor(() => fsp.readdir(forum).then((n) => n.length === 0), 10_000); // the <rid>.res/ folder is gone (C3)
+  await waitFor(() => fsp.readdir(forum).then((n) => n.length === 0), 10_000); // the <rid>.res/ folder is gone
 });
-// --- T15b: a callback that ignores the signal — the stop's bound is the stop's bound (R4-1) -------------
+// --- A callback that ignores the signal — the stop's bound is the stop's bound -------------
 
 test("T15b: a callback that ignores the signal — stop() returns at the bound, the exchange ends abandoned, the late return writes nothing", { timeout: 15_000 }, async (t) => {
   const h = await harness(t);
@@ -476,7 +476,7 @@ test("T15b: a callback that ignores the signal — stop() returns at the bound, 
   assert.equal((await diaries(h.root, "alpha")).filter((l) => l.event === "outreq").length, 1, "the late return wrote no diarium line");
 });
 
-// --- T15: a callback that returns when its signal fires confirms within the bound ---------------------
+// --- A callback that returns when its signal fires confirms within the bound ---------------------
 
 test("T15: a callback that returns when its signal fires confirms — one outreq, the receiver confirms too", { timeout: 10_000 }, async (t) => {
   const h = await harness(t);
@@ -549,7 +549,7 @@ test("T15: a callback that returns when its signal fires confirms — one outreq
   assert.ok(elapsed < 3_000, `stop() returned within stopGrace + 2 s (took ${elapsed} ms)`);
 
   const out = await p;
-  // R4-10 fix: the callback returned within the bound, so the exchange goes on as normal and
+  // The callback returned within the bound, so the exchange goes on as normal and
   // CONFIRMS — one owner, decided once, at the post-callback check.
   assert.equal(out.finalStatus, "confirmed", "a callback that returns within the bound confirms");
   assert.deepEqual(out.attachments, [`${rid}.res/out.bin`]);
@@ -563,7 +563,7 @@ test("T15: a callback that returns when its signal fires confirms — one outreq
   assert.equal((bLines[0]!.event_data as { final_status: string }).final_status, "confirmed", "the receiver's inreq is confirmed");
 });
 
-// --- T15d: the stop race (R4-9) — the callback schedules stop() with setImmediate and returns ---------
+// --- The stop race — the callback schedules stop() with setImmediate and returns ---------
 
 test("T15d: the stop race — stop() starts a tick after the callback returns; one record, both diarios agree (20 runs)", { timeout: 10_000 }, async (t) => {
   for (let i = 0; i < 20; i++) {
@@ -645,7 +645,7 @@ test("T15d: the stop race — stop() starts a tick after the callback returns; o
   }
 });
 
-// --- R4-13: a request made during the stop's bound is refused (the p6 shape) -------------------------
+// --- A request made during the stop's bound is refused (the p6 shape) -------------------------
 
 test("R4-13: a request made during the stop's bound is refused — the p6 shape is closed (Y1 is unreachable)", { timeout: 10_000 }, async (t) => {
   const h = await harness(t);
@@ -726,7 +726,7 @@ test("R4-13: a request made during the stop's bound is refused — the p6 shape 
   }
 });
 
-// --- R4-14: a request made while the agent is stopping is refused (the p7 shape) ---------------------
+// --- A request made while the agent is stopping is refused (the p7 shape) ---------------------
 
 test("R4-14: a request made while the agent is stopping is refused — no outreq line after inactive (the p7 shape)", { timeout: 10_000 }, async (t) => {
   const h = await harness(t);
@@ -793,7 +793,7 @@ test("R4-14: a request made while the agent is stopping is refused — no outreq
   const stopP = a.stop();
   // 300 ms into the stop: the requestor is stopped and the bound is running; the agent is `stopping`
   await sleep(300);
-  // R4-14: a request made from step 4 on is refused by the requestor with "the agent is stopping"
+  // A request made from step 4 on is refused by the requestor with "the agent is stopping"
   // — beta serves echo, so without the refusal the request would go out
   await assert.rejects(a.request("beta", "echo", { text: "x" }), /the agent is stopping/, "a request while stopping is refused by the requestor");
   await stopP; // returns at the bound
@@ -814,7 +814,7 @@ test("R4-14: a request made while the agent is stopping is refused — no outreq
   }
 });
 
-// --- R4-14 (the p8 shape): a handler's request started during the grace is confirmed ------------------
+// --- A handler's request started during the grace is confirmed ------------------
 
 test("R4-14 (p8): a handler's request started during the grace is confirmed — the client gets the result", { timeout: 15_000 }, async (t) => {
   const h = await harness(t);
@@ -829,7 +829,7 @@ test("R4-14 (p8): a handler's request started during the grace is confirmed — 
   a.capability(TRIGGER, async () => {
     handlerStarted = true;
     // hold until the stop is underway, so the request is issued DURING the grace (step 2): the
-    // requestor is not stopped yet (R4-14's refusal starts at step 4), so the request goes out
+    // requestor is not stopped yet (the requestor's refusal starts at step 4), so the request goes out
     // and confirms
     await handlerGate;
     const out = await a.request("beta", "echo", { text: "grace" });
@@ -870,7 +870,7 @@ test("R4-14 (p8): a handler's request started during the grace is confirmed — 
   );
 });
 
-// --- R4-16 (the p9 shape): a command issued after the stop is refused ---------------------------------
+// --- A command issued after the stop is refused ---------------------------------
 
 test("R4-16 (p9): a command issued while the agent is in C1 is refused — no outreq line after inactive", { timeout: 10_000 }, async (t) => {
   const h = await harness(t);
@@ -897,7 +897,7 @@ test("R4-16 (p9): a command issued while the agent is in C1 is refused — no ou
     6_000,
     25,
   );
-  // R4-16: a new command is refused by the requestor with "the agent is stopping"
+  // A new command is refused by the requestor with "the agent is stopping"
   await assert.rejects(a.command("beta", "mark"), /the agent is stopping/, "a command in C1 is refused by the requestor");
   await stopP;
   // nothing was sent: no outreq line after `status: inactive`, the peer's inbox is empty, the
@@ -914,7 +914,7 @@ test("R4-16 (p9): a command issued while the agent is in C1 is refused — no ou
   assert.equal(marked, false, "the command handler never ran");
 });
 
-// --- R4-16 (D-9 step 2): a command sent during the grace still goes out -------------------------------
+// --- D-9 step 2: a command sent during the grace still goes out -------------------------------
 
 test("R4-16: a command sent during the grace (step 2) goes out — outreq sent, the peer processes it", { timeout: 15_000 }, async (t) => {
   const h = await harness(t);
@@ -933,7 +933,7 @@ test("R4-16: a command sent during the grace (step 2) goes out — outreq sent, 
   a.capability(TRIGGER, async () => {
     handlerStarted = true;
     // hold until the stop is underway, so the command is sent DURING the grace (step 2): the
-    // requestor is not stopped yet (the R4-16 refusal starts at step 4), so the command goes out
+    // requestor is not stopped yet (the command refusal starts at step 4), so the command goes out
     await handlerGate;
     const rid = await a.command("beta", "mark", { x: 1 });
     return { echoed: rid, status: "sent" };

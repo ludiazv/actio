@@ -136,7 +136,7 @@ test("publishStatus creates the agent folder when it is missing (tmpDir is the f
   assert.ok(validateStatus((await io.readJson(path.join(root, "status.json"))) as Status).ok);
 });
 
-// --- announce (I-5: the agent folder and the shared nuntium folder are different folders) ---
+// --- announce (the agent folder and the shared nuntium folder are different folders) ---
 
 /** A temp root standing for `.actio`: agent folders live directly at the root, `nuntium/` is shared. */
 async function makeLayout(t: TestContext): Promise<{ root: string; agent: string; nuntium: string }> {
@@ -209,7 +209,7 @@ test("announce rewrites the same announce file on every announcement", async (t)
 
 test("announce throws on an invalid announce document and writes nothing", async (t) => {
   const { agent, nuntium } = await makeLayout(t);
-  const invalidThrown = /status\.ts: invalid announce file/; // self-validation before any write (I-2)
+  const invalidThrown = /status\.ts: invalid announce file/; // self-validation before any write
   await assert.rejects(() => announce(agent, nuntium, "bad id", "x", T0), invalidThrown); // agentId pattern
   await assert.rejects(() => announce(agent, nuntium, ID, "x", -5000), invalidThrown); // negative ts
   assert.equal(await io.exists(nuntium), false); // the nuntium folder was not even created

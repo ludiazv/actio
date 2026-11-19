@@ -1,5 +1,5 @@
-// D-25 (requestor side): I3/I4 — the `<rid>.req/` layout and the local refusal with cleanup —
-// and A1–A7 — the response-attachments callback (before the confirmation, bounded deadline,
+// D-25 (requestor side): the `<rid>.req/` layout and the local refusal with cleanup —
+// and the response-attachments callback (before the confirmation, bounded deadline,
 // error isolation, stop).
 import assert from "node:assert/strict";
 import fsp from "node:fs/promises";
@@ -126,7 +126,7 @@ async function makeFile(t: TestContext, name: string, content: string): Promise<
   return p;
 }
 
-// --- I3: the <rid>.req/ layout -----------------------------------------------------------------
+// --- The <rid>.req/ layout -----------------------------------------------------------------
 
 test("I3: the items are written to <rid>.req/ BEFORE the envelope, named per item", async (t) => {
   const fx = await makeFixture(t);
@@ -149,7 +149,7 @@ test("I3: the items are written to <rid>.req/ BEFORE the envelope, named per ite
   await assert.rejects(fsp.access(forumDir));
 });
 
-// --- I4: the local refusal, with the cleanup -----------------------------------------------------
+// --- The local refusal, with the cleanup -----------------------------------------------------
 
 test("I4: a duplicate name rejects and removes what the call wrote", async (t) => {
   const fx = await makeFixture(t);
@@ -209,7 +209,7 @@ test("I4: a mid-list failure removes the items written before it", async (t) => 
   assert.deepEqual(await fsp.readdir(fx.alphaForum), [], "first.txt was written and then removed");
 });
 
-// --- A1/A2: the callback is called with the resolved paths, BEFORE the confirmation --------------
+// --- The callback is called with the resolved paths, BEFORE the confirmation --------------
 
 test("A1/A2: the callback runs with forum-resolved paths and info, strictly before the .con.json", async (t) => {
   const fx = await makeFixture(t);
@@ -239,7 +239,7 @@ test("A1/A2: the callback runs with forum-resolved paths and info, strictly befo
   assert.deepEqual(seenInfo, { rid, names: [`${rid}.res/out.bin`], aborted: false });
 });
 
-// --- A4: a failing callback never stops the protocol ----------------------------------------------
+// --- A failing callback never stops the protocol ----------------------------------------------
 
 test("A4: a throwing callback is recorded in the outcome; the confirmation still goes on", async (t) => {
   const fx = await makeFixture(t);
@@ -262,7 +262,7 @@ test("A4: a throwing callback is recorded in the outcome; the confirmation still
   assert.ok(lines.some((l) => l.event === "outreq" && (l.event_data as { final_status?: string }).final_status === "confirmed"));
 });
 
-// --- A7: the outcome lists what the captured response listed ---------------------------------------
+// --- The outcome lists what the captured response listed ---------------------------------------
 
 test("A7: outcome.attachments lists the response attachments, [] when the response had none", async (t) => {
   const fx = await makeFixture(t);
@@ -298,7 +298,7 @@ test("the callback is not called for a cancelled request, nor when the response 
   assert.equal(calls, 0, "no callback for a cancelled request");
 });
 
-// --- A3: the deadline of the callback ----------------------------------------------------------------
+// --- The deadline of the callback ----------------------------------------------------------------
 
 test("A3: when the deadline has already passed, the signal is aborted when the callback starts", async (t) => {
   const fx = await makeFixture(t);
@@ -319,13 +319,13 @@ test("A3: when the deadline has already passed, the signal is aborted when the c
   assert.equal(abortedAtStart, true, "the deadline had already passed");
 });
 
-// --- A6: stop() fires the deadline signal of a running callback ---------------------------------------
-// The brief's T15 row (a cooperative callback that returns when the signal fires, then confirms)
+// --- stop() fires the deadline signal of a running callback ---------------------------------------
+// The cooperative-callback case (a callback that returns when the signal fires, then confirms)
 // lives in the e2e suite, where it can assert BOTH diaria (attachments.e2e.test.ts): it needs a
-// real receiver to confirm the exchange. The unit suite keeps T15c (below), which stages the
+// real receiver to confirm the exchange. The unit suite keeps the case below, which stages the
 // capture-during-stop race without a second agent.
 
-// --- T15c / R4-12: a response captured DURING a first-phase abandon — the callback is not run --------
+// --- A response captured DURING a first-phase abandon — the callback is not run --------
 
 test("A6/T15c (R4-12): a response captured while a first-phase abandon is in flight does not run the callback", async (t) => {
   const fx = await makeFixture(t, { stopGrace: 2_000 });
@@ -362,7 +362,7 @@ test("A6/T15c (R4-12): a response captured while a first-phase abandon is in fli
   assert.equal((outreq[0]!.event_data as { final_status: string }).final_status, "abandoned");
 });
 
-// --- M12 control: a completion that commits during the stop's bound is never recorded twice -----------
+// --- A completion that commits during the stop's bound is never recorded twice -----------
 
 test("A6: a completion that commits during the stop's bound is recorded once, even when the stop's own diarium write is delayed", async (t) => {
   // The stop-race window that the `stoppedOut`-before-first-await claim in `abandonAtStop` closes:
@@ -391,7 +391,7 @@ test("A6: a completion that commits during the stop's bound is recorded once, ev
   await waitFor(() => callbackStarted, 2_000, 5); // the callback is running (waiting for the signal)
   fx.openDiariumGate(); // hold EVERY diarium append, so both writers queue on the gate
   const stopP = fx.requestor.stop();
-  // R4-11: track the stop's resolution. The committed completion is blocked on its gated append,
+  // Track the stop's resolution. The committed completion is blocked on its gated append,
   // so the committed-I/O wait must keep stop() unresolved until the gate is released.
   let stopResolved = false;
   stopP.then(() => {
@@ -406,7 +406,7 @@ test("A6: a completion that commits during the stop's bound is recorded once, ev
     "stop() has NOT resolved at the 700 ms point: it is in the committed-I/O wait (R4-11)",
   );
   fx.closeDiariumGate();
-  // R4-11: when stopP resolves, the outreq line is already in the diarium (the stop waited for the
+  // When stopP resolves, the outreq line is already in the diarium (the stop waited for the
   // committed completion's write, it did not return before it)
   const linesAtStopResolve = stopP.then(() => outreqLines(fx.diarium));
   await stopP;
@@ -422,7 +422,7 @@ test("A6: a completion that commits during the stop's bound is recorded once, ev
   assert.equal((outreq[0]!.event_data as { final_status: string }).final_status, "confirmed");
 });
 
-// --- M12 control: a callback that returns while the stop's abandon is in flight -----------------------
+// --- A callback that returns while the stop's abandon is in flight -----------------------
 
 test("A6: a callback that returns while the stop's abandon is in flight writes nothing — one outreq line", async (t) => {
   // The window the `stoppedOut`-before-first-await claim in `abandonAtStop` closes: the callback
@@ -470,7 +470,7 @@ test("A6: a callback that returns while the stop's abandon is in flight writes n
   assert.equal((outreq[0]!.event_data as { final_status: string }).final_status, "abandoned");
 });
 
-// --- A3/T9(b): the 15 s margin, measured (confirmTimeout 120 s) --------------------------------------
+// --- A3: the 15 s margin, measured (confirmTimeout 120 s) --------------------------------------
 
 test("A3/T9(b): the 15 s margin — fired at ts+110 s, not fired at the ts+100 s control (confirmTimeout 120 s)", async (t) => {
   const run = async (advanceMs: number, expectAborted: boolean, label: string): Promise<void> => {
@@ -501,7 +501,7 @@ test("A3/T9(b): the 15 s margin — fired at ts+110 s, not fired at the ts+100 s
   await run(100_000, false, "(b2) at ts+100 s the deadline (ts+105 s) has NOT passed: not fired");
 });
 
-// --- A1: response names that break the containment rule are kept from the callback --------------------
+// --- Response names that break the containment rule are kept from the callback --------------------
 
 test("A1: response names that break the containment rule are kept from the callback, each logged once", async (t) => {
   const fx = await makeFixture(t);
@@ -537,7 +537,7 @@ test("A1: response names that break the containment rule are kept from the callb
   );
 });
 
-// --- T6: a call cancelled while a generator waits ----------------------------------------------------
+// --- A call cancelled while a generator waits ----------------------------------------------------
 
 test("I4: a call cancelled while a generator waits rejects, and writes nothing", async (t) => {
   const fx = await makeFixture(t);
@@ -569,7 +569,7 @@ test("I4: a call cancelled while a generator waits rejects, and writes nothing",
   release(); // unstick the generator (its late result is ignored)
 });
 
-// --- T13: a response that lists attachments, after the cancellation ---------------------------------
+// --- A response that lists attachments, after the cancellation ---------------------------------
 
 test("A2/T13: a response that lists attachments AFTER the cancellation never calls the callback", async (t) => {
   const fx = await makeFixture(t, { cancelWaitTimeout: 5_000 });
@@ -595,7 +595,7 @@ test("A2/T13: a response that lists attachments AFTER the cancellation never cal
   assert.deepEqual(out.attachments, [`${rid}.res/out.bin`], "A7: the outcome still lists what the response listed");
 });
 
-// --- T14: a slow callback does not block a concurrent request (A5) ----------------------------------
+// --- A slow callback does not block a concurrent request ----------------------------------
 
 test("A5: two concurrent requests; the first callback may wait for the second outcome", async (t) => {
   const fx = await makeFixture(t);
@@ -631,7 +631,7 @@ test("A5: two concurrent requests; the first callback may wait for the second ou
   assert.equal(o2.finalStatus, "confirmed");
 });
 
-// --- R4-14: a request to a stopped requestor is refused before a byte is written ---------------------
+// --- A request to a stopped requestor is refused before a byte is written ---------------------
 
 test("R4-14: a request to a stopped requestor is refused — no envelope, no folder, no outreq line", async (t) => {
   const fx = await makeFixture(t);
@@ -654,7 +654,7 @@ test("R4-14: a request to a stopped requestor is refused — no envelope, no fol
   assert.equal(out.finalStatus, "abandoned");
 });
 
-// --- R4-14: a request whose items are still being written when stop() starts -------------------------
+// --- A request whose items are still being written when stop() starts -------------------------
 
 test("R4-14: a request whose items are still being written when stop() starts ends abandoned — no exchange, no watcher, nothing after the stop", async (t) => {
   const fx = await makeFixture(t, { stopGrace: 500 });

@@ -117,7 +117,7 @@ export interface AgentOptions {
   id: AgentId;
   description: string;
   /** Absent = not set in spec.json; null = explicit null; [] = empty; ["*"] = all namespaces.
-   * Items may be strings or the JSON literal null (the void namespace) — widened in I-9. */
+   * Items may be strings or the JSON literal null (the void namespace). */
   namespaces?: (string | null)[] | null;
   depends?: string[];
   wants?: string[];
@@ -126,7 +126,7 @@ export interface AgentOptions {
   config?: Partial<ActioConfig>;
 }
 
-/** One attachment item (D-25, I1): a local file (a path, with an optional `name` that defaults to
+/** One attachment item (D-25): a local file (a path, with an optional `name` that defaults to
  * the file's basename), data (a `name` plus bytes), or generated data (a `name` plus a function
  * that returns the bytes, synchronously or asynchronously). */
 export type AttachmentItem =
@@ -134,7 +134,7 @@ export type AttachmentItem =
   | { path: string; name?: string }
   | { name: string; data: Uint8Array | (() => Uint8Array | Promise<Uint8Array>) };
 
-/** What the attachments callback (A1) learns about the exchange; `signal` is the deadline (A3). */
+/** What the attachments callback learns about the exchange; `signal` is the deadline. */
 export interface AttachmentsInfo {
   rid: string;
   /** The forum-relative names of the response attachments, in response order. */
@@ -144,7 +144,7 @@ export interface AttachmentsInfo {
   signal: AbortSignal;
 }
 
-/** The per-request callback that reads or copies the response attachments (A1/A2). May be sync or
+/** The per-request callback that reads or copies the response attachments. May be sync or
  * async; the library awaits it either way. */
 export type AttachmentsCallback = (paths: string[], info: AttachmentsInfo) => void | Promise<void>;
 
@@ -152,7 +152,7 @@ export type AttachmentsCallback = (paths: string[], info: AttachmentsInfo) => vo
 export interface RequestOptions {
   /** Requestor timeout in seconds; 0 = wait forever unless `signal` aborts (D-6). */
   timeout?: number;
-  /** The request attachments (D-25, I1/I3): each item is written to `forum/<rid>.req/<name>`
+  /** The request attachments (D-25): each item is written to `forum/<rid>.req/<name>`
    * before the request file, and the envelope lists `<rid>.req/<name>`. A bare path keeps working.
    * Names must pass the containment rule and be unique within the call; a refusal is a local error
    * and nothing is written. */
@@ -166,7 +166,7 @@ export interface RequestOptions {
 /** Result of `agent.request(...)`; `response` is present whenever one was received and confirmed.
  * `attachments` lists the forum-relative names the captured response carried (in order, `[]` when
  * there is none); `attachmentsError` holds the attachments callback's error message, when one had
- * one (A4/A7). */
+ * one. */
 export interface RequestOutcome {
   finalStatus: "confirmed" | "cancelled" | "abandoned";
   response?: ResponseBody;
@@ -181,10 +181,10 @@ export interface CapabilityContext {
   signal: AbortSignal;
   /** Request attachments, as paths relative to `forum` (the names passed the 109 check). */
   attachments: string[];
-  /** The absolute paths of the request attachments in `forum`, in the same order (D-25, H2).
+  /** The absolute paths of the request attachments in `forum`, in the same order (D-25).
    * Guaranteed until the handler returns, unless the request was cancelled. */
   attachmentPaths: string[];
-  /** Publishes one response attachment item (D-25, I1/I5) to `forum/<rid>.res/<name>` and returns
+  /** Publishes one response attachment item (D-25) to `forum/<rid>.res/<name>` and returns
    * its forum-relative name. Fails, writing nothing, on a bad name, a duplicate name of this
    * exchange, or a failing generator. */
   publishAttachment(item: AttachmentItem): Promise<string>;

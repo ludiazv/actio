@@ -45,7 +45,7 @@ import type {
 export interface ReceiverHooks {
   /** Watch error on the own inbox (D-22): the agent logs and fails itself. */
   onWatchError(dir: string, err: Error): void;
-  /** I-11: the requestor's spec as DISCOVERED by the last scan (before the callability rules),
+  /** The requestor's spec as DISCOVERED by the last scan (before the callability rules),
    * or undefined when the scan did not find it: D-7's code 106 needs exactly this view, because a peer
    * with no shared namespace is never in the Agmen view. */
   peerSpec(src: AgentId): Spec | undefined;
@@ -88,7 +88,7 @@ interface ExchangeState {
   con: ConfirmationFile | null;
   /** Response attachments published to `forum`; deleted at A4. */
   responseAttachments: string[];
-  /** R4-5: names reserved by a publish that is in flight (reserved BEFORE the first await, so two
+  /** Names reserved by a publish that is in flight (reserved BEFORE the first await, so two
    * concurrent publishes of one name cannot both succeed); released when the publish fails. */
   reservedAttachments: Set<string>;
   abort?: AbortController;
@@ -642,7 +642,7 @@ export class Receiver {
       });
       return;
     }
-    // H1 (109, required): before any work starts, every listed request attachment must pass the
+    // 109 (required): before any work starts, every listed request attachment must pass the
     // containment rule and be an existing regular file in `forum` (a directory does not count).
     // This also covers a request picked up after its requestor gave up and deleted the files.
     const unavailable = await this.firstUnavailableAttachment(request.attachments);
@@ -658,7 +658,7 @@ export class Receiver {
     await this.run(ex, verdict.entry, request);
   }
 
-  /** H1: the first listed attachment that is not a file inside `forum` (bad name, missing, or a
+  /** The first listed attachment that is not a file inside `forum` (bad name, missing, or a
    * directory); `null` when every one is available. */
   private async firstUnavailableAttachment(attachments: string[]): Promise<string | null> {
     for (const name of attachments) {
@@ -697,7 +697,7 @@ export class Receiver {
     if (!entry.compiled.validateParams(request.parameters ?? {})) {
       return { ok: false, code: 105, msg: `invalid_parameters: parameters of "${request.name}" do not conform` };
     }
-    const peer = this.hooks.peerSpec(src); // I-11: the discovered spec, not the filtered Agmen view
+    const peer = this.hooks.peerSpec(src); // The discovered spec, not the filtered Agmen view
     if (peer !== undefined && !sharesNamespace(this.ctx.spec(), peer)) {
       return { ok: false, code: 106, msg: `namespace_mismatch: no shared namespace with "${src}"` };
     }
@@ -731,7 +731,7 @@ export class Receiver {
         src: ex.header.src,
         signal: ex.abort.signal,
         attachments: request.attachments,
-        attachmentPaths: request.attachments.map((n) => resolveAttachment(this.ctx.folders.forum, n)), // H2
+        attachmentPaths: request.attachments.map((n) => resolveAttachment(this.ctx.folders.forum, n)), // resolved inside forum
         publishAttachment: (item: AttachmentItem) => this.publishAttachment(ex, item),
       });
     } catch (err) {
@@ -802,7 +802,7 @@ export class Receiver {
     ex.confirmTimer = setTimeout(() => this.startArchive(ex), this.ctx.config.confirmTimeout);
   }
 
-  /** A2 core: build the response, self-validate it (I-2), write it to the OWN inbox. */
+  /** A2 core: build the response, self-validate it, write it to the OWN inbox. */
   private async writeResponse(ex: ExchangeState, options: ResponseOptions): Promise<void> {
     const now = this.ctx.now();
     const body: ResponseBody = {
@@ -848,7 +848,7 @@ export class Receiver {
     for (const suffix of [".json", ".can.json", ".res.json", ".con.json"]) {
       await io.remove(path.join(this.ctx.folders.inbox, `${ex.rid}${suffix}`));
     }
-    // C3: the published response attachments, then the `<rid>.res/` folder. This includes the
+    // The published response attachments, then the `<rid>.res/` folder. This includes the
     // attachments of a handler whose exchange ended in a cancellation or an error response.
     for (const name of ex.responseAttachments) {
       await io.remove(resolveAttachment(this.ctx.folders.forum, name));
@@ -925,8 +925,8 @@ export class Receiver {
     return checked.value;
   }
 
-  /** I5: publish one response attachment item to `forum/<rid>.res/<name>` (atomic) and return its
-   * forum-relative name. It fails, writing nothing, when the name breaks the containment rule (I2),
+  /** Publish one response attachment item to `forum/<rid>.res/<name>` (atomic) and return its
+   * forum-relative name. It fails, writing nothing, when the name breaks the containment rule,
    * the name was already published in this exchange (no silent overwrite), or the generator fails.
    * The generator runs inside the handler's own time. */
   private async publishAttachment(ex: ExchangeState, item: AttachmentItem): Promise<string> {
@@ -939,7 +939,7 @@ export class Receiver {
     if (ex.responseAttachments.includes(rel) || ex.reservedAttachments.has(rel)) {
       throw new Error(`attachment "${rel}" was already published in this exchange`);
     }
-    ex.reservedAttachments.add(rel); // R4-5: reserved before the first await (no concurrent double publish)
+    ex.reservedAttachments.add(rel); // Reserved before the first await (no concurrent double publish)
     try {
       const data = await attachmentDataOf(item); // a failing generator writes nothing
       await io.writeBytesAtomic(resolveAttachment(this.ctx.folders.forum, rel), data, this.ctx.folders.agent);

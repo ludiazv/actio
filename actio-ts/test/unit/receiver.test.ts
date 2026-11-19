@@ -52,7 +52,7 @@ function makeSpec(over: Partial<Spec> = {}): Spec {
   };
 }
 
-/** A peer spec for the `peerSpec` hook (D-7 code 106): what the last scan DISCOVERED, I-11. */
+/** A peer spec for the `peerSpec` hook (D-7 code 106): what the last scan DISCOVERED. */
 function makePeerSpec(id: string, over: Partial<Spec> = {}): Spec {
   return makeSpec({ id, ...over });
 }
@@ -217,7 +217,7 @@ async function makeEnv(
     emit: (event) => events.push(event),
     appendDiarium: async (line) => {
       diariumLines.push(line);
-      await diarium.append(agent, line); // the real append: validates (I-2) and writes diarium.jsonl
+      await diarium.append(agent, line); // the real append: validates and writes diarium.jsonl
       if (opts.diariumGate) await opts.diariumGate(); // the archive stays in flight while the gate holds
     },
   };
@@ -492,7 +492,7 @@ test("105 invalid_parameters: parameters failing the capability schema reject", 
 
 test("106 namespace_mismatch: only when the requestor was discovered and shares no namespace", async (t) => {
   const env = await makeEnv(t, { entries: [makeEntry("echo", async () => ({ ok: true }))] });
-  // I-11: the hook hands over the DISCOVERED spec (before the callability rules), which is what makes 106
+  // The hook hands over the DISCOVERED spec (before the callability rules), which is what makes 106
   // reachable at all: a peer whose namespaces are disjoint never reaches the Agmen view.
   env.peers.set("beta", makePeerSpec("beta", { namespaces: ["other"] }));
   env.peers.set("gamma", makePeerSpec("gamma", { namespaces: ["ns1"] }));
@@ -660,7 +660,7 @@ test("response attachments: published to the forum, listed in the response, dele
   const rid = ulid();
   const req = makeRequest(rid, { attachments: ["in/a.bin"] });
   await io.makeDir(path.join(env.forum, "in"));
-  await fsp.writeFile(path.join(env.forum, "in", "a.bin"), "request attachment"); // H1: present at A0
+  await fsp.writeFile(path.join(env.forum, "in", "a.bin"), "request attachment"); // Present at A0
   await writeJson(env.inbox, `${rid}.json`, req);
   await waitFor(() => readRes(env.inbox, rid).then((r) => r !== undefined), 3_000);
   const res = await readRes(env.inbox, rid);

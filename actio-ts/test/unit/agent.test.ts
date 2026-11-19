@@ -689,7 +689,7 @@ test("enable(false) survives the heartbeat and ping; only a fresh start clears i
   await sleep(400); // four beats: they rewrite status.json, they do not touch the enabled state
   assert.ok((await mtimeOf(statusFile)) > beaten, "the heartbeat ran");
   assert.equal((await specOf(h.root, "beta")).disabled, true, "a beat does not re-enable the agent");
-  await a.agent.command("beta", "ping"); // the rebuild that used to drop `disabled`: probe P1
+  await a.agent.command("beta", "ping"); // a rebuild must keep `disabled`
   await waitFor(async () => (await announceOf(h.root, "beta")).nuntium === "agent beta is alive", 6_000);
   assert.equal((await specOf(h.root, "beta")).disabled, true, "ping must not change the enabled state");
   const rejected = await a.agent.request("beta", "echo", { text: "x" });

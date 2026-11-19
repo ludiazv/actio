@@ -82,7 +82,7 @@ export class ActioAgent {
   private currentSpec!: Spec; // the spec published by the current start (set by `buildSpecNow`)
   private current: StatusState = "inactive";
   private view = new Map<AgentId, AgentView>();
-  /** I-11: the specs of the last scan, unfiltered by the callability rules and keyed by id: D-7's
+  /** The specs of the last scan, unfiltered by the callability rules and keyed by id: D-7's
    * code 106 must see a requestor that rule 2 threw out of `view`, so it cannot come from `view`. */
   private discovered = new Map<AgentId, Spec>();
   /** D-10: the enabled state of the `enable` command (undefined = as the options say). Every spec built
@@ -152,7 +152,7 @@ export class ActioAgent {
       forum: path.join(config.root, "forum"),
       nuntium: path.join(config.root, "nuntium"),
     };
-    // I-10: one provider per process by documented choice; the last started agent installs it.
+    // One provider per process by documented choice; the last started agent installs it.
     this.sync = createSyncProvider(config.sync, (err) => this.emit({ event: "log", message: `sync: ${err.message}` }));
     io.setSyncProvider(this.sync);
 
@@ -235,9 +235,9 @@ export class ActioAgent {
   }
 
   /** Issues a request (lane B); rejects locally with ActioCallError if not callable.
-   * RV4: no `stopping` check here — D-9 step 2 keeps the requestor open during the grace so a
+   * No `stopping` check here — D-9 step 2 keeps the requestor open during the grace so a
    * handler may still issue a request and receive its answer. The refusal lives in the requestor
-   * (R4-14): its `stopped` flag is set at step 4 (`requestor.stop()`), so requests issued during
+   * its `stopped` flag is set at step 4 (`requestor.stop()`), so requests issued during
    * the grace go through, and every request from step 4 on is refused there. */
   async request(dst: AgentId, name: string, params: unknown, options?: RequestOptions): Promise<RequestOutcome> {
     const view = this.view.get(dst);
@@ -300,7 +300,7 @@ export class ActioAgent {
       }
     }
     // (4) last, the outbound side: what is still in B2 is abandoned (D-9); a running attachments
-    // callback gets its deadline signal and `stopGrace` (A6).
+    // callback gets its deadline signal and `stopGrace`.
     if (this.requestor !== undefined) {
       try {
         await this.requestor.stop();
@@ -323,7 +323,7 @@ export class ActioAgent {
     this.requestor = undefined;
     this.view = new Map();
     this.discovered = new Map();
-    await this.sync.close().catch((err: unknown) => stepFailed("sync.close()", err)); // only cancels a pending debounce (I-10)
+    await this.sync.close().catch((err: unknown) => stepFailed("sync.close()", err)); // only cancels a pending debounce
     this.running = false;
     this.stopping = false;
   }
@@ -449,7 +449,7 @@ export class ActioAgent {
     this.emit({ event: "status", state });
   }
 
-  /** spec.json from the options and the registered capabilities, with a fresh `datetime` (I-2 self-validated). */
+  /** spec.json from the options and the registered capabilities, with a fresh `datetime` (self-validated). */
   private buildSpecNow(): void {
     this.currentSpec = buildSpec(
       { ...this.options, namespaces: this.namespaces }, // our copy, not the caller's array
@@ -524,7 +524,7 @@ export class ActioAgent {
   /** `enable` (D2): `disabled` belongs to the built spec object, never to the options or the capabilities. */
   private async applyEnable(enabled: boolean): Promise<void> {
     this.enabledState = !enabled; // D-10: state of the run, not of the options: every later rebuild
-    // re-applies it (a `ping` used to clear `disabled`), and only a fresh start clears it (D-10).
+    // re-applies it (a `ping` keeps `disabled`), and only a fresh start clears it (D-10).
     this.buildSpecNow();
     await publishSpec(this.folders.agent, this.currentSpec);
     await this.reannounceAfterDelay(`agent ${this.options.id} is ${enabled ? "enabled" : "disabled"}`);

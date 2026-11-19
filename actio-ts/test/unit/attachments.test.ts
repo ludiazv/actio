@@ -1,4 +1,4 @@
-// D-25 (I1/I2/A8): the shared attachment helpers — the containment rule, item → name/bytes,
+// D-25: the shared attachment helpers — the containment rule, item → name/bytes,
 // and the `copyAttachmentsTo` callback.
 import assert from "node:assert/strict";
 import fsp from "node:fs/promises";
@@ -14,7 +14,7 @@ import {
   resolveAttachment,
 } from "../../src/attachments.js";
 
-// --- C1: the containment rule ---------------------------------------------------------------
+// --- The containment rule ---------------------------------------------------------------
 
 test("the containment rule: the accepted names", () => {
   for (const name of ["a.txt", "art/payload.bin", "deep/nested/dir/file.bin", "a-b_c.d"]) {
@@ -50,7 +50,7 @@ test("resolveAttachment joins inside the forum with the OS separator", () => {
   assert.equal(resolveAttachment("/f", "art/payload.bin"), path.join("/f", "art", "payload.bin"));
 });
 
-// --- I1: item → name and item → bytes ---------------------------------------------------------
+// --- Item → name and item → bytes ---------------------------------------------------------
 
 test("attachmentNameOf: a local file defaults to its basename", () => {
   assert.equal(attachmentNameOf("/some/dir/report.txt"), "report.txt");
@@ -90,7 +90,7 @@ test("attachmentDataOf: a missing file, a throwing generator, and a non-bytes re
   await assert.rejects(attachmentDataOf({ name: "s", data: "not bytes" as unknown as Uint8Array }), /did not return bytes/);
 });
 
-// --- A8: copyAttachmentsTo ---------------------------------------------------------------------
+// --- copyAttachmentsTo ---------------------------------------------------------------------
 
 test("copyAttachmentsTo: copies to <dir>/<rid>/<name>, creating nested folders", async () => {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "actio-cp-"));

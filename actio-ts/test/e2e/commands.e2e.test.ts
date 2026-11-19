@@ -373,7 +373,7 @@ test("E12: stop with a request in flight — error 300, inreq archived before C1
     () => announceOf(h.root, "beta").then((a) => a.nuntium === "agent beta is inactive"),
     8_000,
   );
-  // The final status.json content: `inactive` (E12). The syncBusy/C1 race that used to leave it
+  // The final status.json content: `inactive` (E12). A syncBusy/C1 race must not leave it
   // `idle` is gone (see the file header).
   assert.equal((await statusOf(h.root, "beta")).status, "inactive");
   // alpha's in-flight request resolves with the code-300 error outcome (B2 captured the 300 res).

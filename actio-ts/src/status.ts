@@ -18,7 +18,7 @@ const DEGRADED_MS = 600_000; // rule 6: 100–600 s; rule 7: zombie only after M
 /** One entry of the mandatory `capability_status` list of status.json. */
 export type CapabilityStatusEntry = Status["capability_status"][number];
 
-/** Self-validation before a write: we produced the object, so a rejection is our bug (I-2) → throw. */
+/** Self-validation before a write: we produced the object, so a rejection is our bug → throw. */
 function mustValidate<T>(what: string, validated: Validated<T>): T {
   if (!validated.ok) throw new Error(`status.ts: invalid ${what}: ${validated.errors.join("; ")}`);
   return validated.value;
@@ -42,7 +42,7 @@ export async function publishStatus(folder: string, status: Status): Promise<voi
 }
 
 /** Writes `<nuntiumDir>/<id>.n.json` (the shared signal folder at the `.actio` root) and appends the
- * diarium announce event to `<agentFolder>/diarium.jsonl` (I-5: two folders, one call). The caller
+ * diarium announce event to `<agentFolder>/diarium.jsonl` (two folders, one call). The caller
  * applies the announceDelay between its status write and this call (*Agent's status* rule 2).
  * The diarium line is appended BEFORE the announce file (workflow D2: "append `status`/`announce`
  * events to `diarium.jsonl`, then write the announce file"). */

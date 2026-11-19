@@ -114,7 +114,7 @@ export async function main(argv: string[], sinks: Sinks = terminal): Promise<num
       sinks.err(sub === undefined ? USAGE : `unknown subcommand "${sub}"\n${USAGE}`);
       return 1;
     }
-    const { config, sync } = resolved(sinks); // ACTIO_DIR and ACTIO_SYNC, I-10 process-wide
+    const { config, sync } = resolved(sinks); // ACTIO_DIR and ACTIO_SYNC, process-wide
     io.setSyncProvider(sync);
     const c: Call = { config, sync, json, pos: pos.slice(1), opt, out: sinks.out, err: sinks.err };
     return await handler(c);
@@ -275,7 +275,7 @@ async function broadcast(c: Call): Promise<number> {
   if (text === undefined) throw new Usage('broadcast needs "<text>"');
   const now = c.config.clock();
   const file = { id: "broadcast", datetime: toIso(now), ts: Math.floor(now / 1000), nuntium: text };
-  const checked = v.validateAnnounce(file); // I-2: what we are about to write must conform
+  const checked = v.validateAnnounce(file); // What we are about to write must conform
   if (!checked.ok) {
     c.err(`broadcast: ${checked.errors.join("; ")}`);
     return 1;

@@ -17,7 +17,7 @@ export async function append(folder: string, event: DiariumLine): Promise<void> 
 
 /** One line: id, `datetime` from `nowMs`, the event name and its `event_data`. The generated
  * `DiariumLine.event_data` is an index-signature object, but the protocol allows any JSON value
- * (string, null, exchange) → cast at the boundary, and `append` validates before writing (I-2). */
+ * (string, null, exchange) → cast at the boundary, and `append` validates before writing. */
 function line(id: AgentId, nowMs: number, event: string, eventData: unknown): DiariumLine {
   return { id, datetime: toIso(nowMs), event, event_data: eventData } as DiariumLine;
 }

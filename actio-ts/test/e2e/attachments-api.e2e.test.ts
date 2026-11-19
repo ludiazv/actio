@@ -1,4 +1,4 @@
-// D-25 outside consumer: T1, T7 and T16 run with **only the public API** of the package
+// D-25 outside consumer: the main attachment scenarios run with **only the public API** of the package
 // (everything from `../../src/index.js`; node builtins for the file system). If this test
 // needs anything internal, the API is incomplete.
 import assert from "node:assert/strict";
@@ -72,7 +72,7 @@ async function waitFor(cond: () => boolean | Promise<boolean>, ms: number, what:
 const enc = new TextEncoder();
 const b64 = (u: Uint8Array): string => Buffer.from(u).toString("base64");
 
-// --- T1: three item kinds in one exchange; the handler reads them through its paths (G1, I1, I3, H2, C2)
+// --- Three item kinds in one exchange; the handler reads them through its paths
 
 const T1_CAP: Capability = {
   name: "read-req",
@@ -131,12 +131,12 @@ test("T1: a bare path, a data item and an async generator item reach the handler
   // the envelope (as the handler saw it) lists <rid>.req/<name> for each item, in order
   const rid = r.saw[0].slice(0, r.saw[0].indexOf(".req"));
   assert.deepEqual(r.saw, [`${rid}.req/plain.txt`, `${rid}.req/two.bin`, `${rid}.req/three.log`]);
-  // after the call resolves: neither the files nor the <rid>.req/ folder exist (C2)
+  // after the call resolves: neither the files nor the <rid>.req/ folder exist
   assert.equal(await fsp.stat(path.join(h.root, "forum", `${rid}.req`)).then(() => true, () => false), false, "the <rid>.req/ folder is gone");
   assert.deepEqual(await fsp.readdir(path.join(h.root, "forum")).catch(() => []), [], "the forum is empty");
 });
 
-// --- T7: the callback runs with the files present and the confirmation NOT written yet (G2, A1, A2, I5, C3)
+// --- The callback runs with the files present and the confirmation NOT written yet
 
 const T7_CAP: Capability = {
   name: "give",
@@ -176,7 +176,7 @@ test("T7: the callback sees the published file while no confirmation exists; the
   assert.equal(Buffer.from(saved!).toString("utf8"), "the report body", "the saved bytes are exact");
   assert.deepEqual(out.attachments, [`${out.attachments[0].slice(0, out.attachments[0].indexOf(".res"))}.res/out/report.txt`], "A7: the outcome lists the published name");
   assert.match(out.attachments[0], /\.res\/out\/report\.txt$/, "the name carries the <rid>.res/ prefix");
-  // within 10 s the <rid>.res/ folder is gone (C3)
+  // within 10 s the <rid>.res/ folder is gone
   const rid = out.attachments[0].slice(0, out.attachments[0].indexOf(".res"));
   await waitFor(
     () => fsp.stat(path.join(h.root, "forum", `${rid}.res`)).then(() => false, () => true),
@@ -185,7 +185,7 @@ test("T7: the callback sees the published file while no confirmation exists; the
   );
 });
 
-// --- T16: copyAttachmentsTo — exact copies that outlive the forum, and one error naming the failures (A8)
+// --- copyAttachmentsTo — exact copies that outlive the forum, and one error naming the failures
 
 const T16_CAP: Capability = {
   name: "give-two",

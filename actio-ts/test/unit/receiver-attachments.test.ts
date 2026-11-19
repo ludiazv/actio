@@ -1,5 +1,5 @@
-// D-25 (receiver side): H1 — the availability check (109) before any work; H2 — the resolved
-// `attachmentPaths`; I5 — the new `publishAttachment` contract; C3 — the `<rid>.res/` cleanup.
+// D-25 (receiver side): the availability check (109) before any work; the resolved
+// `attachmentPaths`; the `publishAttachment` contract; the `<rid>.res/` cleanup.
 import assert from "node:assert/strict";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -149,7 +149,7 @@ async function makeEnv(t: TestContext, entries: CapabilityEntry[]): Promise<Env>
   return { root, agent, inbox, forum, receiver };
 }
 
-// --- H1: the availability check (109) before any work ---------------------------------------------
+// --- The availability check (109) before any work ---------------------------------------------
 
 test("H1: a listed attachment that is missing is answered 109, no work starts", async (t) => {
   let ran = 0;
@@ -244,7 +244,7 @@ test("H1: a request whose attachments ARE available proceeds to the work", async
   assert.deepEqual((res.response.result as { saw: string[] }).saw, ["in/a.bin"]);
 });
 
-// --- H2: the resolved attachmentPaths --------------------------------------------------------------
+// --- The resolved attachmentPaths --------------------------------------------------------------
 
 test("H2: attachmentPaths are forum-resolved absolute paths, in list order", async (t) => {
   const seen: string[] = [];
@@ -264,7 +264,7 @@ test("H2: attachmentPaths are forum-resolved absolute paths, in list order", asy
   assert.deepEqual(seen, [path.join(env.forum, "a", "x.bin"), path.join(env.forum, "b", "y.bin")]);
 });
 
-// --- I5: the publishAttachment contract -------------------------------------------------------------
+// --- The publishAttachment contract -------------------------------------------------------------
 
 test("I5: publishAttachment writes to <rid>.res/<name> and returns the forum-relative name", async (t) => {
   const published: string[] = [];
@@ -388,7 +388,7 @@ test("I5: a failing generator writes nothing and the exchange answers an error",
   assert.deepEqual(await io.listDir(env.forum), []);
 });
 
-// --- C3: the <rid>.res/ folder is removed with its files at the archive ------------------------------
+// --- The <rid>.res/ folder is removed with its files at the archive ------------------------------
 
 test("C3: the <rid>.res/ folder is removed at the archive, files first", async (t) => {
   const env = await makeEnv(t, [
