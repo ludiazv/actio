@@ -1,449 +1,336 @@
-# actio-ts — how it works inside
+# actio-ts internals
 
-For anyone reading or changing this package's code: the module map, the lifecycle, the protocol machinery,
-the decisions behind it, and how to run the tests and the release. If you are **using** the package, read
-[`README.md`](README.md) instead; if you are checking it against the protocol, read
-[`CONFORMANCE.md`](CONFORMANCE.md), which maps every MUST row to its code and its test.
+actio-ts is the TypeScript reference implementation of the Actio protocol v0.1 (`../doc/actio_protocol.md`,
+schemas in `../doc/schemas/`) at the **core conformance profile**: agents that trust the shared `.actio` tree,
+a single Node process per agent, file-based exchanges, and one runtime dependency (`ajv`). It does not
+implement the security features (signing, encryption, issuer keys, codes 200-299), the optional code 104,
+queueing at `max_parallel`, or any housekeeping beyond the protocol (see Known gaps). The code, its comments
+and its tests are the source of truth; this file says how the code is organized and which rules to keep when
+changing it. Users read `README.md`; `D-<n>` ids below are cited by comments in `src/` and by the sibling ports.
 
-## 1. The shape of the code
+## Code map
 
-Seventeen source modules and two generated ones, about 4 000 lines outside `src/generated/`, and 26 test files.
-Every statement below names the file it comes from: the code and its tests are the specification, and this
-document is the map to them.
-
-```
-src/index.ts          the package entry: every public type and function, no deep imports needed
-src/agent.ts          ActioAgent: lifecycle steps 1–6, lane C wiring, commands, the public API
-src/receiver.ts       lanes A (requests) and D (commands): inbox dispatch, per-rid tracker, acceptance
-src/requestor.ts      lane B: write, watch the destination inbox, cancellation, confirmation, abandon
-src/status.ts         self-publication: spec.json, status.json, the announce file, the heartbeat, health
-src/discovery.ts      the folder scan, the callability rules 1–8, the Agmen view
-src/watch.ts          one event-driven folder watcher: fs.watch events trigger a folder scan
-src/io.ts             atomic JSON writes, JSONL appends, small fs helpers, the sync write hooks
-src/attachments.ts    the D-25 attachment helpers: the containment rule, name/data resolution, the copy helper
-src/sync.ts           the sync providers: none, delay, fsync+delay, mutagen
-src/diarium.ts        append + typed event builders + the read-only view of a diarium file
-src/validate.ts       Ajv validators over the embedded schemas, the rules schemas cannot express
-src/spec-builder.ts   options + registrations → a valid spec.json
-src/config.ts         defaults, env reading, the injectable clock
-src/types.ts          the API's own types: options, views, events, the three error classes
-src/util.ts           rid/nonce/datetime helpers
-src/cli.ts            the diagnostic CLI (not published as a `bin` — see §15)
-src/generated/        the embedded schemas and the generated interfaces (§2)
-```
-
-Dependencies: **`ajv`** at runtime, and nothing else. `typescript`, `tsx`, `json-schema-to-typescript` and
-`@types/node` are development only.
-
-## 2. The schemas drive the code
-
-`scripts/gen-schemas.ts` reads the protocol schemas from **`../doc/schemas/`** (outside this package) and
-writes two files into `src/generated/`:
-
-- **`schemas.ts`** — every schema embedded **verbatim**, keyed by `$id`, under a header carrying the
-  SHA-256 of each source file. That file is the runtime validator input: nothing re-implements a schema by
-  hand, so a bug in this package cannot make it "conform" to a private reading of the protocol.
-- **`types.ts`** — the TypeScript interfaces, via json-schema-to-typescript with fixed names.
-
-Before writing anything, the generator compiles every schema with **Ajv `strict: true`** — 33 schemas and
-`$defs` — so a schema that Ajv's strict mode rejects breaks the build instead of breaking an agent at
-runtime. The output is deterministic (byte-identical across runs).
-
-`src/generated/` is **committed**, and `npm run gen:check` byte-compares it against a fresh generation
-without writing (`npm run gen` is the explicit "I intend to regenerate"). It used to be git-ignored and
-rebuilt by every build (decision **D-20**, now superseded): a published package cannot do that, because the
-generator reads a directory outside the package and needs devDependencies that installs skip. `gen:check`
-runs from `check`, `test`, `typecheck`, `build`'s gate and the tarball smoke — so the published schemas are
-provably the current ones, and drift fails a build rather than shipping.
-
-## 3. Start-up, in protocol order
-
-`start()` resolves the config first — a bad `ACTIO_SYNC` or env value throws there, before the agent exists
-in the tree (D-21) — and installs the process-wide sync provider (I-10: one per process, the last started
-agent wins). Then the start sequence, in protocol order (the code comments carry the protocol's step
-numbers):
-
-1. `makeDir` for root, `nuntium/`, `forum/`, the agent folder, `inbox/`;
-2. `spec.json` — built from the registrations and self-validated (`publishSpec`). A bad capability
-   registration fails **here**, before anything lands in the tree, and `abortStart()` unwinds so a failed
-   `start()` leaves nothing armed;
-3. `status.json` → `idle`, plus its diarium `status` event;
-4. the announce, `announceDelay` after the status write;
-5. the **nuntium watcher** (every create/update schedules one debounced full scan, D-17), followed
-   immediately by the first `rescan()` — the workflow's first discovery runs now, not after the debounce;
-6. the heartbeat, and **last** the inbox watcher, whose initial scan delivers the pending envelopes of a
-   previous run (D-4: requests → A0 including 108, commands → D0, bare responses re-tracked with the
-   confirmation wait restarted). It is last on purpose: a pending `stop`/`restart` command then runs while
-   everything is armed, so the teardown it triggers is complete.
-
-Self-calls work because the receiver's inbox fan-out feeds the requestor: an agent calling itself watches
-its own inbox too (B2).
-
-## 4. Stop, restart, fail
-
-`stop()` (D-9) is idempotent and ordered:
-
-1. heartbeat and any pending scan off;
-2. the grace wait — only for in-flight **work** (`stopGrace`, polled), and the requestor is deliberately
-   **not** stopped yet, so a handler may still issue a request and receive its answer; the requestor's
-   refusal (R4-14) starts at step 4, where `requestor.stop()` sets its `stopped` flag;
-3. `receiver.stop()`: every accepted, unanswered request is answered with code **300**; the stop then
-   waits at most one second for the confirmation (or cancellation) of every answered exchange — read from
-   the own inbox, schema-validated and header-checked by body key, since the watcher is already closed —
-   and archives them with the normal rule (a 300 confirmed in that window ends `confirmed`, not
-   `completed`);
-4. `requestor.stop()`: whatever is still in B2 is abandoned (`outreq` `abandoned`); a running
-   attachments callback gets its deadline signal fired, and the in-flight completions get at most
-   `stopGrace`. The requestor then refuses every new `request()`: before a byte is written if the stop
-   has begun, and a request whose attachment items are still being written when the stop starts ends
-   `abandoned` through the abandon path — not registered in `exchanges`, no watcher, so the stop's
-   loops never see it (R4-14). **One owner per exchange, decided once:** a `complete()` whose callback has returned
-   checks `ex.done || ex.stoppedOut` (not `this.stopped`) and, if neither is set, sets
-   `ex.committed` synchronously and owns the exchange to the end — it confirms, cleans up, and
-   `finish()`es with its own status, so a callback that returns within the bound confirms as usual;
-   the stop's bound-end loop abandons only what nobody owns (neither `done` nor `committed`), the way
-   an outstanding request ends at stop (`outreq` `abandoned`, the `<rid>.req/` cleanup, NO confirmation,
-   the call resolves `abandoned` keeping the captured response and attachments), and a callback that
-   ignores its signal cannot make the stop wait past the bound — its late return is ignored (the stop
-   paths set `ex.stoppedOut` **before their first await**, so a callback that returns while the
-   abandon is in flight sees the flag and writes nothing). `stop()` then runs the **committed-I/O
-   wait**: every committed completion that has not finished yet is awaited — its bound is the file
-   I/O itself, no user code runs in between — so after `stop()` returns the stopped agent writes
-   nothing more. A response captured while an abandon is in flight (the stop's first phase, a
-   give-up, a D-22 watch error) does not run the callback at all: `complete()` checks
-   `ex.done || ex.stoppedOut` BEFORE the callback too, so no user code runs for an exchange that is
-   already claimed and ends `abandoned` (R4-12); the `stopped` flag read at controller creation
-   remains as defense in depth (it is set before the firing loop, and the requestor is rebuilt at
-   every `start()`, so the flag never leaks across a restart);
-
-The stop's phase bounds, in order: the agent's grace wait is at most `stopGrace` (step 2); the
-receiver's confirmation wait is `STOP_CONFIRM_WAIT_MS` (1 s, step 3); the requestor's callback phase is
-at most `stopGrace`, plus the committed-I/O wait of step 4; then C1.
-5. **C1**: `status.json` → `inactive`, then the announce (delayed as always), and `sync.flush()` before C1
-   completes, so the last writes reach the shared tree. **C2** closes the watchers and drops the in-memory
-   view and bookkeeping.
-
-Every step after the grace wait is guarded: a failing step is logged and the steps after it still run, so
-C1 is written whatever failed before. `force: true` skips the grace wait and nothing else. `restart` (D-10)
-archives the command, stops honouring `force`, waits `delay` seconds — **clamped to 0…60**
-(`RESTART_DELAY_MAX_SECONDS`) — then starts fresh **in process**: the registrations survive, a `disabled`
-set by `enable` does not. `fail(message)` is terminal: `error` + announce, no recovery path.
-
-## 5. The lanes
-
-**Lane A — inbound requests** (`receiver.ts`). The inbox scan classifies each `*.json` by **`rid` + body
-key, never by file name** (D-2), tracks the exchange *before* A0 starts (so a concurrent cancellation
-matches it), and runs A0 asynchronously so acceptance never blocks the dispatcher. `A0` is the protocol's
-check table **in order**, answering with the first failure found: 100 (unknown capability), 101
-(`disabled`), 102/103 (callability), 105 (parameters), 106 (namespaces — against the requestor's spec **as
-discovered**, before the callability filter; an unknown requestor skips 106), 107 (at `max_parallel`:
-reject, no queue), 108 (expired), and **109** (a listed request attachment that is not an existing
-regular file in `forum` — bad name, missing, or a directory; checked before any work starts, which also
-covers a request picked up after its requestor gave up and deleted the files). **104 is not
-implemented.** Then A1 runs the handler with an `AbortSignal`; the handler context carries the listed
-names, the same files as forum-resolved `attachmentPaths`, and `publishAttachment(item)` (the D-25 item
-shapes: `{ name, data }` with bytes or a sync/async generator; it writes to `forum/<rid>.res/<name>`,
-refuses a containment-breaking or already-published name, and a failing generator writes nothing). A2
-writes the response and waits for the confirmation under `confirmTimeout`, A3 handles a cancellation
-(abort the work, answer the cancellation), A4 archives: the `inreq` line first, then the envelope
-removals, then the published response attachments and the `<rid>.res/` folder (a cancellation or an
-error response does not keep them).
-
-**Lane B — outbound** (`requestor.ts`). B1 writes the attachment **items** to `forum/<rid>.req/<name>`
-first (each atomically, in list order), then writes the request (self-validated, I-2) listing those
-`<rid>.req/<name>` paths. A refused item — bad or duplicate name, missing file, failing generator —
-removes everything the call wrote (the files and the `<rid>.req/` folder) and rejects before the
-envelope exists. B2 watches the destination inbox (D-18: one watcher per destination, reference
-counted by outstanding rids, released exactly once per exchange) and reacts to a `<rid>.res.json` event;
-the header of anything captured is compared to the request (D-11) and a mismatch is ignored and logged.
-On a captured response, B3 runs the `onAttachments` callback **first** (A2 — strictly before the
-`outreq` line and the confirmation; the library awaits it without a cutoff, but fires `info.signal` at
-`response.ts + confirmTimeout − 15 s` and a `stop()` fires it immediately; a failing callback is logged
-and recorded in `outcome.attachmentsError`, never stopping the protocol; when the callback returns,
-`complete()` commits the exchange (one owner, decided once) and owns it to the end — a `stop()` takes
-only what nobody owns: when the `stopGrace` bound runs out with the callback still running, the
-exchange is abandoned — `outreq` `abandoned`, the C2 cleanup, no confirmation, the call resolves
-`abandoned` keeping the captured response and attachments — and the callback's late return is ignored
-(A6, R4-1, rework 2)), then the confirmation —
-but only after checking that the request file still exists (D-13 — if the peer archived us, the `outreq`
-line records the final status and no confirmation is written). B4 writes the
-cancellation and waits `cancelWaitTimeout` for the cancellation response before abandoning (D-6;
-`timeout: 0` waits forever, or until `signal`). B5 deletes the request items and the `<rid>.req/`
-folder (the cancellation path deletes nothing — only the completion and the give-up do).
-
-**Lane D — commands.** `D0` decides synchronously whether this `src` may command us and whether the name is
-known; a command name is never advertised. Accepted commands go to a queue drained **one at a time in rid
-order**, so a slow custom handler only delays the commands behind it — lanes A and B keep running, but a
-handler that never returns stalls lane D forever, because commands cannot be cancelled. The four built-ins (`stop`, `enable`,
-`restart`, `ping`) archive **first** (D3) and then hand over to the agent lifecycle — which is what lets
-`stop` tear down the agent that is executing it. `D4` is the drop path: only the envelope and a `log` line,
-because a rejected command is the receiver's decision and is never answered. Commands are never cancelled
-and never answered.
-
-`busy` (D-8) is ≥ 1 inbound exchange in A1/A2/A3 or ≥ 1 outbound in B2, written immediately on change; the
-heartbeat republishes it with a fresh `datetime`, the diarium `status` event fires only on change, and the
-announce file only on active↔non-active changes plus `enable`, `ping` and the start/stop steps.
-
-## 6. Files: how the package writes and reads
-
-- **Writes are atomic and cross-folder.** `writeJsonAtomic` writes `.<name>.<nonce>.tmp` in the **writer's
-  own agent folder**, fsyncs if the sync provider says so, then `rename`s the file into the peer's `inbox`.
-  Two consequences, both protocol facts: the root must be **one file system**, and an agent needs write
-  access to the whole root, not only its own folder.
-- **Every protocol file is self-validated before it is written** (I-2): a file this package writes cannot be
-  the reason a peer ignores it.
-- **Appends** go through `appendJsonl`; the diarium validates its own line before appending (a bad line is
-  a bug in this package, so it throws rather than corrupting the log).
-- **Malformed input is survivable**: a file that fails validation — including one that is not even valid
-  UTF-8 (I-12, strict per RFC 8259 §8.1) — is ignored, and the receiver logs `ignored <path>: <first ajv
-  error>` once per `(path, mtime)` (D-15). Duplicate agent ids: the first folder in lexical order wins, the
-  rest are logged and ignored (D-3). Duplicate rids are ignored (D-5).
-- **Sync hooks** run after every write (delay, optional fsync of the file and the folder, mutagen flush).
-
-## 7. Discovery and callability
-
-`scan(root)` walks the root: the reserved names (`tools`, `forum`, `nuntium`) are never agent folders; a
-folder must contain both `spec.json` and `status.json`, else it is skipped silently (discovery rule 2), so
-it appears in neither `agents` nor `ignored`; both files are schema-validated, capability names must be
-unique, and anything invalid is reported with a reason. `agent.agmen()` is that picture after the callability
-rules 1–8 (namespaces, posture, `disabled`, `accepts_from`, per-capability `accepts_from`, status, health);
-`request()` refuses anything outside it with `ActioCallError`, so a call never half-writes an envelope.
-`agent.refresh()` runs the same scan `rescan()` does; a stopped agent returns its current view without
-scanning. The agent's private `discovered` map holds specs only — it exists so the 106 check can see a peer
-that the filter excluded.
-
-Health is derived from the age of a peer's `datetime` (`status.ts`): exactly 100 s → `degraded` (I-6), then
-`zombie`; `inactive` and `error` have no health.
-
-## 8. Watches
-
-`watch.ts` is deliberately minimal: an `fs.watch` event triggers a folder scan; there are no timers, no
-polling and no re-arming — the watcher never decides for itself what to look at. That is why the storage
-must deliver local change notifications, and why no network file system without them is supported. Failure
-is asymmetric (D-22): losing the watch on the **own** inbox or on `nuntium` is fatal (`log` + `fail()`),
-because a half-listening agent is worse than a dead one; losing a **destination** inbox abandons the
-outbound exchanges there and the agent stays up.
-
-## 9. Validation and the capability schemas
-
-Two Ajv instances, both `{ strict: true, allErrors: false }`: the protocol one (the embedded schemas, lazy
-singleton) and a second for **capability** schemas, so a peer's `$id`s can never collide with the protocol's.
-Own registrations are compiled eagerly at `capability()` — a non-strict schema throws there, as does a
-duplicate name — and the registration is `structuredClone`d, so mutating the caller's object afterwards
-changes nothing: the published `spec.json` is a snapshot. A peer's
-capability schemas are compiled lazily and cached per `(agent id, spec datetime, capability)`; a schema that
-will not compile is logged once and its checks are **skipped** (D-19: the peer's published schema is data,
-and a broken one is the peer's problem, not a reason to refuse the call). `checkParams(capability, params)`
-is the same check exposed to callers, formatted as `"<instancePath or (root)> <message>"`.
-
-The rules the schemas cannot express live in `validate.ts`: capability names unique per agent, announce
-agent-id equals its writer, `rid` plus body key identify an envelope rather than its file name, and
-`sameHeader` (D-11) compares an inbound envelope to the request it belongs to (`datetime` excepted).
-
-## 10. Configuration
-
-`config.ts` merges defaults, the `ACTIO_*` env overrides (**seconds**, per the protocol) and the explicit
-`config` object (**milliseconds**), and validates the result; `clock` is injectable, which is how the tests
-control time. Env names: `ACTIO_DIR`, `ACTIO_SYNC`, `ACTIO_HEARTBEAT`, `ACTIO_CONFIRM_TIMEOUT`,
-`ACTIO_CANCEL_WAIT`, and `ACTIO_MUTAGEN_BIN` for the mutagen provider. Parsing of `ACTIO_SYNC` happens at
-`start()` (D-21).
-
-## 11. Sync providers
-
-`sync.ts` implements exactly four: `none`, `delay[:ms]`, `fsync+delay[:ms]`, `mutagen:<session>` (a debounced
-200 ms `mutagen sync flush`, 200 ms coalescing, `onError` surfaced as a `log` event — I-1). The provider is
-process-wide (`io.setSyncProvider`), because one process shares one `.actio` root and therefore one storage
-behavior (I-10).
-
-## 12. Decisions and implementation rules
-
-Where the protocol leaves room, this implementation decided; each choice is observable in behavior.
-[`CONFORMANCE.md`](CONFORMANCE.md) maps them to the protocol rows.
-
-| Id | Choice |
+| Module | Responsibility |
 | --- | --- |
-| D-1 | the agent folder name is always the agent ID |
-| D-2 | file names: the recommended names; **reads match by `rid` + body key, never by file name**; only `*.json` in an inbox |
-| D-3 | duplicate agent IDs: the first folder in lexical order wins; the rest are logged and ignored |
-| D-4 | pending envelopes at startup are processed as if they had just arrived (requests → A0 incl. 108; commands → D0; bare responses re-tracked with the confirmation timer restarted) |
-| D-5 | duplicate rids are ignored (an in-memory archived set per run) |
-| D-6 | requestor timeout: `> 0` → cancel at expiry, wait up to `cancelWaitTimeout` for the response, then abandon; `0` → wait forever (or until `signal`) |
-| D-7 | optional A0 checks implemented: 105 (parameters), 106 (namespaces — against the requestor's spec as **discovered** by the last scan, before the callability filter; an unknown requestor skips 106), 107 (reject, no queue), 108 (expired); **104 not implemented** |
-| D-8 | busy iff ≥ 1 inbound exchange (A1/A2/A3) or ≥ 1 outbound in B2; written immediately on change; the heartbeat republishes with a fresh `datetime`; the diarium `status` event only on change; the announce file only on active↔non-active changes, `enable`, `ping`, steps 3/C1 |
-| D-9 | stop order: heartbeat/scan off → grace (handlers may still issue requests) → `receiver.stop()` (abort + 300 + archive) → `requestor.stop()` (abandon; from step 4 the requestor refuses new requests AND commands, R4-14/R4-16) → C1 → C2; a stop during `start()` leaves nothing armed |
-| D-10 | restart: archive → stop (honouring `force`) → wait `delay` → start fresh in-process; a `disabled` set by `enable` does not survive |
-| D-11 | a `.can`/`.res`/`.con` envelope whose header differs from the tracked request (except `datetime`) is ignored and logged; the same check applies to the responses the requestor captures |
-| D-12 | a non-error result that breaks the peer's `result` schema ends the exchange as `ActioResultError` (the exchange itself is already confirmed on both sides); cancellation responses (`result: null`) are exempt |
-| D-13 | before writing the confirmation, the requestor checks its request file still exists; if not: `outreq` with the final status, no confirmation |
-| D-14 | encrypted (base64) bodies received by a core agent: ignored + logged, never answered (the requestor treats a captured base64 response as received-and-confirmed with `response: undefined`) |
-| D-15 | malformed files: ignored, `log` diarium event `ignored <path>: <first ajv error>` once per (path, mtime) |
-| D-16 | no housekeeping beyond the protocol (no stale-file cleanup, no diarium rotation) |
-| D-17 | any create/update in `nuntium/` schedules one debounced full scan |
-| D-18 | one watcher per destination inbox, reference-counted by outstanding rids; released exactly once per exchange |
-| D-19 | capability schemas are data: compiled at runtime (own registrations eagerly — a non-strict schema throws; peers lazily, cached per (id, spec datetime, capability), a failure logged once and the checks skipped) |
-| D-20 | *(superseded 2026-11-14)* `src/generated/` was git-ignored and rebuilt by `npm run gen` before every build/test. It is now **committed** and gated by `gen:check`: a published package cannot regenerate it (§2) |
-| D-21 | a bad `ACTIO_SYNC`/env value is a configuration error at `start()` — never at construction |
-| D-22 | a watch error on the own inbox or `nuntium` is fatal: `log` (`watch lost <dir>: <code>`) + `fail()`; a destination watch error abandons the requestor's exchanges there (the agent stays up) |
-| D-25 | **Attachments: items in, paths out; unique forum names; availability checked at acceptance; the requestor's attachments callback runs strictly before the confirmation.** The API has four parts, one per direction. **Outbound items (request and response):** `attachments` takes *items* — a bare local path, `{ path, name? }`, or `{ name, data }` with `data` as bytes or a sync/async generator (I1); request items are written to `forum/<rid>.req/<name>` *before* the request envelope, which lists those paths (I3) — the rid prefix makes the names unique across the team, so two agents attaching `data.bin` can no longer overwrite each other; a refused item (bad/duplicate name, missing file, failing generator, caller cancellation) removes everything the call wrote and rejects locally, before the envelope exists (I4). **Availability at acceptance:** the receiver answers a request whose listed attachments are not regular files in `forum` with the *required* code 109 `attachment_unavailable` before any work starts (H1) — a request picked up after its requestor gave up is an error answer, not a handler running on missing files; 109 is a normal error response and the exchange still confirms. **Inbound to the handler:** the context carries `attachments` (forum-relative, as before) and `attachmentPaths` (resolved inside `forum`, in list order, H2); `publishAttachment(item)` (I5) writes to `forum/<rid>.res/<name>`, refuses containment-breaking and duplicate names, and a failing generator writes nothing; the archive deletes the `<rid>.res/` folder with its files, also for cancelled and errored exchanges (C3); completion and give-up delete the `<rid>.req/` folder with its files (B5/C2); a cancellation deletes nothing. **The requestor's callback:** `request()` takes `onAttachments(paths, { rid, names, signal })`, awaited **strictly before** the `outreq` line and the confirmation (A1/A2), so the files are still in `forum` when it runs; it is not called for cancelled requests or a response with no attachments; there is no cutoff — the library awaits it however long it takes (A5) — but `signal` fires at `response.ts + confirmTimeout − 15 s` (`ATTACHMENTS_DEADLINE_MARGIN_MS`, a module constant, not a config key; A3) and a `stop()` fires it immediately and waits at most `stopGrace` for in-flight completions. One owner per exchange, decided once: a `complete()` whose callback returned sets `ex.committed` and owns the exchange to the end, so a callback that returns within the bound confirms as usual; the stop takes only what nobody owns (neither `done` nor `committed`) and abandons it the way an outstanding request ends at stop — `outreq` `abandoned`, the C2 cleanup, NO confirmation, the call resolves `abandoned` keeping the captured response and attachments — and `stop()` then awaits the committed completions (the committed-I/O wait, bounded by the file I/O itself), so a stopped agent writes nothing after it returns; a callback that ignores its signal cannot make the stop wait past the bound (its late return is ignored) (A6, R4-1, rework 2); a handler's request started during the grace is confirmed as usual (D-9 step 2), but from step 4 on the requestor refuses new `request()` calls with "the agent is stopping" — before a byte is written — and a request whose items are still being written when the stop starts ends `abandoned` with no tracked exchange and no watcher (R4-13 closes the p6 shape, making the old Y1 mutant unreachable; R4-14); commands are refused the same way from step 4 on (R4-16) — a command whose envelope write was already running keeps its envelope and its `outreq` sent line, because the peer may already be processing it; a failing callback is logged, recorded in `outcome.attachmentsError`, and the confirmation goes on (A4); `outcome.attachments` lists what the captured response listed, `[]` when none (A7); `copyAttachmentsTo(dir)` is the ready callback (A8). The one containment rule (no `..`/`.`/empty segments, no absolute, no `\`, no NUL) is a single shared function for the requestor, the receiver, and the callback (I2/C1). The `restart` delay is clamped to 0…60 s (B1); protocol files are read as strict UTF-8 — an invalid byte makes the file ignored, not repaired (B4); the diarium announce line is appended before the announce file (B2, workflow D2); `stop()` is guarded step by step and writes `inactive` whatever failed (A2); after the code-300 responses it waits at most one second for the confirmation of every answered exchange, so a 300 is read, not archived away (A1, lane C) |
+| `src/index.ts` | The only public entry (`package.json` `exports`). Re-exports `ActioAgent` (`agent.ts`), the error classes and public types (`types.ts`), `loadConfig` (`config.ts`), `checkParams` (`validate.ts`), `scan` (`discovery.ts`), `health` (`status.ts`), `readDiarium` (`diarium.ts`), `copyAttachmentsTo` (`attachments.ts`), `ATTACHMENTS_DEADLINE_MARGIN_MS` (`requestor.ts`), `clampRestartDelay` / `RESTART_DELAY_MAX_SECONDS` (`agent.ts`), and the generated types. |
+| `src/agent.ts` | `ActioAgent`: registrations, lifecycle (start, stop, restart, fail), built-in command effects (`enable`, `ping`), discovery view, busy/idle, event fan-out, `request()` / `command()` front doors. Wires receiver and requestor through one `AgentContext`. |
+| `src/receiver.ts` | `Receiver`: inbox dispatch, lane A (acceptance A0, A1-A4, per-rid tracker, archive) and lane D (commands). |
+| `src/requestor.ts` | `Requestor`: lane B (B1-B5), destination-inbox watchers, cancellation, abandon, the response-attachments callback. |
+| `src/status.ts` | Self-publication: `spec.json`, `status.json`, the announce file, the heartbeat timer, `health()`. |
+| `src/discovery.ts` | `scan()` of the root and `callable()` (callability rules 1-8) producing the `AgentView`. |
+| `src/watch.ts` | `watchDir()`: one event-driven folder watcher over `fs.watch`. |
+| `src/io.ts` | Every file write (atomic JSON and bytes, JSONL append, copy, remove), strict-UTF-8 reads, the process-wide sync hooks. |
+| `src/attachments.ts` | The one containment rule for attachment names, name/bytes resolution of an `AttachmentItem`, `copyAttachmentsTo()`. |
+| `src/sync.ts` | Sync providers: `none`, `delay[:ms]`, `fsync+delay[:ms]`, `mutagen:<session>`. |
+| `src/diarium.ts` | Validated append, typed event builders, `read()` (the read-only view of a diarium file). |
+| `src/validate.ts` | Ajv validators over the embedded schemas; the rules schemas cannot express; capability-schema compilation. |
+| `src/spec-builder.ts` | `AgentOptions` + registrations -> a valid `spec.json` object. |
+| `src/config.ts` | Defaults, `ACTIO_*` env reading, the injectable `clock`. |
+| `src/types.ts` | The package's own types: options, views, events, `AgentContext`, the three error classes. |
+| `src/util.ts` | `toIso` / `fromIso`, `ulid`, `nonce`, abortable `sleep`. |
+| `src/cli.ts` | The diagnostic CLI (`ls`, `diarium`, `call`, `cmd`, `broadcast`, `validate`); builds a one-shot `Requestor` for `call` / `cmd`. Not exported from `index.ts`. |
+| `src/generated/` | `schemas.ts` (every protocol schema embedded verbatim, keyed by `$id`, with the SHA-256 of each source) and `types.ts` (interfaces). Both are written by `scripts/gen-schemas.ts` from `../doc/schemas/`, are committed, and are never hand-edited. |
 
-Implementation rules the code adds: **I-1** the mutagen `onError` hook; **I-2** every written file is
-self-validated before writing; **I-3** `CapabilityEntry.compiled` (D-19 registration) and
-`ReceiverHooks.peerSpec` (I-11); **I-4** D-12 validated in `agent.request()`; **I-5** `announce()` takes two
-folders, and its diarium line is appended **before** the announce file (workflow D2); **I-6** exactly 100 s →
-`degraded`; **I-7** a captured base64 (encrypted) response body is treated as received: the exchange is
-confirmed and `request()` resolves `confirmed` with `response: undefined`; **I-8** no `dst` check at A0/D0
-(the inbox is the address); **I-9** `namespaces` admits `null` items; **I-10** one sync provider per
-process; **I-11** the `peerSpec` hook; **I-12** protocol files are read as **strict UTF-8** (RFC 8259
-§8.1: a file with an invalid byte is ignored like any non-conforming file, never silently repaired);
-**I-13** the attachments deadline margin is a named constant (`ATTACHMENTS_DEADLINE_MARGIN_MS`, 15 s),
-not a config key; **I-14** `stop()` waits at most one second (`STOP_CONFIRM_WAIT_MS`) for the confirmation
-of the exchanges it just answered. Deferred: a shared protocol-version
-constant (the version string is written where it is needed).
+The generator compiles every schema with Ajv `strict: true` before writing, so a schema strict mode rejects
+breaks `npm run gen`, not an agent. `npm run gen:check` byte-compares `src/generated/` with a fresh generation
+and runs inside `check`, `test`, `typecheck` and the publish gate: schema drift fails the build.
 
-Mechanical limits that follow from the above: no housekeeping of any kind (D-16); no polling fallback for
-change notifications; one sync provider per process; during lane C an inbound exchange is archived after
-the bounded confirmation wait of `receiver.stop()` (I-14), so its final status is `confirmed` when the
-client confirmed in that window and `completed` otherwise; hand-written envelopes (test/debug tooling)
-only need to match the schema shapes — nothing decodes a `rid` as a ULID.
+## Runtime model
 
-## 13. Tests
+- **One thread, one event loop.** No workers, no locks. Exchange state is mutated only between awaits, so
+  "claim before the first await" is the concurrency primitive (`archived.add` in `receiver.ts` `archive()`,
+  `reservedAttachments`, `setStatus` setting `current` first, `ex.stoppedOut` / `ex.committed`).
+- **Watching.** `watch.ts` `watchDir()` arms a non-recursive, non-persistent `fs.watch` *first*, then runs an
+  initial scan, so nothing written in between is lost. Every event, whatever its type or name, requests a
+  scan; at most one scan runs and a burst costs at most one more. A scan stats the regular non-dot files and
+  reports a name when its `mtimeMs:size:ino` marker is new or changed, in lexical order (temp files are dot
+  files and never reported). There are no timers, no polling and no re-arming; storage must deliver local change
+  notifications. A failed scan or watcher error closes the watcher and calls `onError` once.
+- **Three watchers per agent at most:** `nuntium/` (owned by `agent.ts`), the own `inbox/` (the receiver's;
+  its events are also fed to the requestor so self-calls see their response), and one per destination inbox
+  with outstanding requests (the requestor's, reference-counted; D-18).
+- **Timers**, all `setTimeout`: the heartbeat (next tick scheduled after the previous one finishes), the
+  debounced nuntium scan (unref'd), one `confirmTimeout` per answered inbound exchange (tracked, so `stop()`
+  awaits it), per outbound exchange a request timeout and a `cancelWaitTimeout`, the attachments-callback
+  deadline, and the mutagen debounce. Time written into files comes from `config.clock`; the tests inject a fake.
+- **State ownership.** `ActioAgent` owns config, folders, the published spec, the status state, the Agmen
+  `view`, the unfiltered `discovered` specs, `enabledState`, the registries, the sync provider, the nuntium
+  watcher and the heartbeat. `Receiver` owns inbound exchanges, the archived-rid sets, deferred envelopes, the
+  command queue and the inbox watcher. `Requestor` owns outbound exchanges, destination watchers and in-flight
+  completions. Receiver and requestor are rebuilt on every `start()`; nothing leaks across a restart.
+- **Events.** `AgentContext.emit` fans out `ActioEvent` (`status`, `announce`, `inreq`, `outreq`, `log`,
+  `ignored`) to `agent.on("event", ...)`. For `status`, `announce`, `inreq` and `outreq` the diarium line is
+  appended first and the live event emitted after. Receiver and requestor reach the agent only through
+  `AgentContext` and `ReceiverHooks` / `RequestorHooks`.
 
-```
-test/unit/      348 tests: every module, with a fake clock and a temp root; the CLI included
-                (the D-25 attachment suites: attachments, requestor-attachments, receiver-attachments)
-test/vectors/   111 protocol samples under <schema>/{valid,invalid}, one test() per schema folder —
-                an unknown or missing folder fails the suite, so a new schema cannot slip in untested
-test/e2e/       41 tests: multi-agent scenarios E1–E21 in one process, the D-25 attachment scenarios
-                (incl. the outside-consumer run that uses only the public API),
-                plus a child-process run
-test/blackbox/  an independent run: 19 scenarios
-```
+## Lifecycle
+
+**start** (`agent.ts` `start()` -> `startUp()`). A second `start()` while running throws. In order:
+1. `loadConfig` (a bad env or `ACTIO_SYNC` throws here, D-21), then install the process-wide sync provider.
+2. Create root, `nuntium/`, `forum/`, the agent folder, `inbox/`; reset capability counters and `enabledState`.
+3. Build `spec.json` (`buildSpecNow`: a bad registration throws before anything is written), publish it.
+4. `status.json` -> `idle` plus its diarium `status` event; after `announceDelay`, the announce.
+5. Build receiver and requestor; arm the nuntium watcher (D-17) and run the first `rescan()` immediately.
+6. Start the heartbeat; **last**, `receiver.start()` arms the inbox watcher, whose initial scan delivers
+   pending envelopes (D-4). Last on purpose: a pending `stop` / `restart` command then finds everything armed.
+
+Any throw runs `abortStart()`: heartbeat, watcher, scan timer and receiver/requestor are dropped and the agent
+is not running, so a failed `start()` leaves nothing armed.
+
+**stop** (`stop()`, idempotent, D-9). Every step after step 2 is guarded: a failure is logged as
+`stop: <step> failed: ...` and the next step still runs.
+1. Heartbeat and pending scan off.
+2. Grace wait: poll (10 ms steps, at most `stopGrace`) until no handler is `working`. `force: true` skips only
+   this wait. The requestor is still open here: a handler may issue a request and get its answer.
+3. `receiver.stop()`: close the inbox watcher; every accepted, unanswered request gets one error response with
+   code 300; then wait at most `STOP_CONFIRM_WAIT_MS` (1 s) for the confirmation or cancellation of every
+   answered exchange (read from the inbox, validated, header-checked, since the watcher is closed); archive them
+   with the normal rule (a 300 confirmed in that window ends `confirmed`); await every archive in flight.
+   Exchanges still in `accepting` stay in the inbox for the next start.
+4. `requestor.stop()`: from here `request()` / `command()` throw `ActioCallError("the agent is stopping")`
+   before writing a byte. Destination watchers close; outstanding requests are abandoned; a running
+   attachments callback gets its deadline signal fired; in-flight completions get at most `stopGrace`; what is
+   still unowned afterwards is abandoned; committed completions are awaited to the end (file I/O only). After
+   `stop()` returns the agent writes nothing more.
+5. C1: `status.json` -> `inactive` and its diarium event, then the delayed announce, then `sync.flush()`.
+   C2: close the nuntium watcher, drop view and bookkeeping, `sync.close()`.
+
+**restart** (D-10). The receiver archives the command, then `stop({ force })`, then waits `delay` seconds
+(clamped 0..60), then `start()` in process. Registrations survive; `enabledState` does not.
+**enable** rewrites `spec.json` with `disabled`, then announces; **ping** rewrites spec and status with a fresh
+`datetime`, then announces. Both are archived first. **fail(message)** sets `error` and announces; it is
+terminal (no recovery, no teardown) and a second call is a no-op. `syncBusy()` never overrides `inactive` or `error`.
+
+## Exchanges
+
+All files of an exchange live in the **receiver's** inbox: the request, the cancellation and the confirmation
+are written there by the requestor; the response is written there by the receiver.
+
+### Inbound lane (`receiver.ts`)
+
+| Step | Function | What it does |
+| --- | --- | --- |
+| dispatch | `processFile()` | Reads the file, strict UTF-8, JSON, kind by body key (`envelopeKind`), a base64 body is ignored (D-14), schema validation, then `dispatchRequest` / `dispatchCancellation` / `dispatchResponse` / `dispatchConfirmation`. Only `*.json`. |
+| track | `dispatchRequest()` | `cmd` goes to lane D. A duplicate rid is ignored (D-5). The exchange is tracked **before** A0 starts, parked cancellation/response/confirmation envelopes are applied (`drainDeferred`), then A0 runs asynchronously (`guarded`), so acceptance never blocks the dispatcher. |
+| A0 | `acceptAndRun()`, `accept()` | A pending valid cancellation answers with a cancellation response and no work. Otherwise checks in order, first failure answered: 100 agent disabled, 101 unknown capability, 102 capability disabled, 103 requestor not allowed, 105 parameters (`null` checked as `{}`), 106 namespaces, 107 at `max_parallel`, 108 expired (`timeout !== 0 && ts + timeout < now`); then 109 (`firstUnavailableAttachment`: every listed name passes the containment rule and is a regular file in `forum`). |
+| A1 | `run()` | Phase `working`, `AbortController`, `entry.running++`, the handler with `{ rid, src, signal, attachments, attachmentPaths, publishAttachment }`. |
+| A2 | `respond()`, `writeResponse()` | One response, self-validated, written atomically to the own inbox; cancelled work answers with a cancellation response; a handler error becomes an error result (`ActioError` keeps its code, anything else carries `msg` only); a result that cannot be written is answered with an error result instead. Then `confirmTimeout` is armed. |
+| A3 | `applyCancellation()` | Header and capability name must match; during `working` it aborts the signal; after the response it only changes the final status to `cancelled`. |
+| A4 | `archive()` | Final status `cancelled` if a cancellation was seen, else `confirmed` if a confirmation arrived, else `completed`. Order: `inreq` diarium line, the four envelope files, the published response attachments, the `<rid>.res/` folder. |
+
+Rules the code keeps: an envelope that arrives before its request (the watcher delivers in lexical order, so
+`<rid>.can.json` precedes `<rid>.json`) is parked while the request file is still in the inbox, otherwise an
+unmatched cancellation/confirmation is ignored and a bare response is re-tracked (D-4). An ignored request drops
+its parked envelopes with one log line each. `archived` is marked before the first await so a late envelope
+cannot append a second `inreq`.
+
+**Lane D** (commands). `acceptCommand()` (D0) checks `accepts_commands_from` (read fresh) and that the name is a
+built-in or custom command; `disabled` is not checked, so a disabled agent still answers `enable`, `ping`, `stop`.
+Accepted commands are queued and drained one at a time in rid order. The built-ins archive first (D3), then call
+the agent hook; custom handlers run, then archive. A rejected command is archived `dropped` (D4) with a log line.
+Commands are never answered and never cancelled; a handler that never returns stalls lane D (lanes A and B continue).
+
+### Outbound lane (`requestor.ts`)
+
+| Step | Function | What it does |
+| --- | --- | --- |
+| B1 | `request()` -> `beginOutbound()` | Fresh ULID rid. Attachment items are written first to `forum/<rid>.req/<name>` (`writeRequestAttachments`, list order, each atomic); then the self-validated request (listing those names) is written to the destination inbox. A refused item removes everything the call wrote and rejects before the envelope exists. `command()` writes the envelope and the `outreq` `sent` line. |
+| B2 | `acquireWatcher()`, `onResponseFile()` | Registers the exchange, acquires the destination watcher, arms the request timeout and the abort signal. A response is read, validated and header-checked (a mismatch is ignored and logged once per path+mtime, D-11); the exchange stays in B2. |
+| B3 | `complete()` | See ordering below. Resolves with `finalStatus`, `response`, `attachments`, `attachmentsError`. |
+| B4 | `giveUp()`, `writeCancellation()` | On timeout or `signal`: write the cancellation, wait `cancelWaitTimeout` for the cancellation response, else `abandon()` (D-6). |
+| B5 | `deleteAttachments()` | Deletes the `<rid>.req/` files and folder after completion or abandon. A cancellation deletes nothing. |
+
+`complete()` order: (1) if an abandon already claimed the exchange, do nothing, not even the callback;
+(2) run the `onAttachments` callback (only when it is set, the response lists attachments and the request was not
+cancelled; unsafe names are dropped and logged; a throw is logged and recorded in `attachmentsError`);
+(3) re-check the claim, then set `ex.committed`: from this tick `complete()` owns the exchange and `stop()` never
+takes it; (4) D-13 guard: if the request file is gone, record the final status without a confirmation;
+otherwise append the `outreq` line, then write `<rid>.con.json`; (5) B5; (6) `finish()` resolves exactly once,
+releases the watcher and updates busy. `stop()` abandons only exchanges that are neither `done` nor `committed`
+(`stoppedOut`, set before the first await).
+
+**Attachments, in short.** Names are `<rid>.req/<name>` and `<rid>.res/<name>` inside `forum`, unique by rid.
+`attachments.ts` `attachmentNameError()` is the single containment rule (no empty, `.` or `..` segment, no `\`,
+no NUL, no absolute path) used by requestor, receiver and callback. `publishAttachment()` (receiver) writes
+atomically to `forum/<rid>.res/<name>`, reserves the name before its first await, refuses duplicates, and a failing
+generator writes nothing. The archive deletes response attachments for every final status. `copyAttachmentsTo(dir)`
+is a ready `onAttachments` callback copying to `<dir>/<rid>/<name>`.
+
+## Key decisions
+
+**D-1 Folder = agent id.** The agent folder is always `<root>/<id>/`; peers are addressed as `<root>/<dst>/inbox`.
+
+**D-2 Match by content, not file name.** The recommended names are written. Dispatch classifies by body key and
+matches the exchange by the `rid` inside the file; a file name only locates a known file. Only `*.json` in an
+inbox is considered.
+
+**D-3 Duplicate agent ids.** `scan()` walks folders in lexical order; the first folder with an id wins, the others
+are reported (`duplicate agent id: folder ... was skipped`) and ignored, so every agent reading the same tree
+resolves the tie the same way.
+
+**D-4 Pending envelopes at start behave like fresh arrivals.** The inbox watcher's initial scan is the single
+delivery path: requests go to A0 (including 108 for stale ones), commands to D0, a bare `.res.json` is re-tracked
+as `responded` with the confirmation wait restarted from now.
+
+**D-5 Each rid runs once per start.** Receiver-side sets (`archived`, `commandRids`) ignore a repeated request or
+command rid. A command archived earlier left no file; a leftover envelope means a crash before the archive and
+runs again after a restart.
+
+**D-6 Requestor timeout.** `timeout > 0`: at expiry write the cancellation, wait up to `cancelWaitTimeout`, then
+abandon (`outreq` `abandoned`). `timeout: 0` waits forever (or until `signal`). The CLI never sends 0 because it
+has no heartbeat.
+
+**D-7 Optional acceptance checks.** 105, 106, 107 and 108 are implemented; **104 is not** (the version is
+informative). 106 uses the requestor's spec as *discovered* by the last scan, before the callability filter (a
+peer with no shared namespace is never in the Agmen view); an unknown requestor skips 106. At `max_parallel` the
+request is rejected with 107; there is no queue.
+
+**D-8 Busy.** `busy` iff any inbound exchange is not yet archived or any outbound exchange is in B2. `status.json`
+is rewritten immediately on change; the heartbeat republishes the same state with a fresh `datetime` and live
+`capability_status`; the diarium `status` event fires only on change; announces happen only at start, stop,
+fail, `enable` and `ping`.
+
+**D-9 Stop order and bounds.** Heartbeat/scan off, grace (work only), receiver (300 plus bounded confirmation
+wait, then archive), requestor (abandon, refuse new calls and commands), C1, C2; details under Lifecycle. The
+requestor stays open during the grace so a handler can finish a nested call. A stop during `start()` leaves
+nothing armed. A command whose envelope write was already running when the requestor stops keeps its envelope and
+its `outreq` `sent` line, because the peer may already be processing it.
+
+**D-10 Restart and enable.** Restart archives the command first, stops (honouring `force`), waits `delay`
+seconds clamped to 0..60 (`RESTART_DELAY_MAX_SECONDS`, so a commander cannot hold the agent down), and starts
+again in process. `disabled` is agent state set only by `enable`, re-applied by every spec rebuild (`ping`
+included) and cleared by a fresh `start()`; the options never carry it.
+
+**D-11 Header consistency.** Every cancellation, response and confirmation must equal the tracked request's header
+except `datetime` (`sameHeader`); a mismatch is ignored and logged. Applies on both sides.
+
+**D-12 Result schema is checked by the caller.** A non-error, non-cancellation response whose `result` breaks the
+peer's `result` schema makes `agent.request()` throw `ActioResultError` carrying the response; the exchange itself
+is already confirmed on both sides.
+
+**D-13 Confirmation guard.** Before writing a confirmation the requestor checks the request file still exists; if
+the peer already archived, the `outreq` line records the final status and no confirmation is written.
+
+**D-14 Encrypted bodies.** A base64 body received by a core agent is ignored and logged, never answered (a base64
+cancellation is not answered either). On the requestor side a captured base64 response is treated as received:
+the exchange is confirmed and `request()` resolves `confirmed` with `response: undefined`.
+
+**D-15 Malformed input.** A file that fails reading, strict UTF-8 (RFC 8259 section 8.1), JSON or schema
+validation is ignored: one `ignored` event and one diarium `log` line `ignored <name>: <first ajv error>` per
+(path, mtime). It is never answered and never repaired.
+
+**D-16 No housekeeping.** The package deletes only what the protocol's own steps delete (archives, B5, A4). Stale or orphaned
+files, `forum` leftovers and the diarium's growth are left alone.
+
+**D-17 Debounced rescans.** Any create/update in `nuntium/` schedules one full discovery scan after
+`nuntiumDebounce`; the first scan at start runs immediately.
+
+**D-18 One watcher per destination.** Destination-inbox watchers are reference-counted by outstanding rids and
+released exactly once per exchange (in `finish()`); capturing a response does not release it because other rids
+may share it. Self-calls use the receiver's own-inbox watcher instead.
+
+**D-19 Capability schemas are data.** Compiled at runtime on a second Ajv instance (peer `$id`s never collide
+with the protocol's). Own registrations compile eagerly in `capability()`; a non-strict schema throws there.
+Peer schemas compile lazily, cached per (id, spec `datetime`, capability); one that does not compile is logged
+once and its checks are skipped, because a broken peer schema is the peer's problem.
+
+**D-21 Config at start, not construction.** Nothing from the environment is read in the constructor; `start()`
+loads the config and parses `ACTIO_SYNC`, so a bad value is a configuration error before the agent touches the
+tree.
+
+**D-22 Watch loss.** Losing the own inbox or `nuntium` is fatal: `log` `watch lost <dir>: <code>` then `fail()`,
+because a half-listening agent is worse than a dead one. Losing a destination inbox abandons the outbound
+exchanges there and the agent stays up.
+
+**D-25 Attachments.** Items in, paths out. *Outbound items* (`string`, `{ path, name? }`, `{ name, data }` with
+bytes or a sync/async generator) are written to `forum/<rid>.req/<name>` before the request, which lists those
+names; the rid prefix makes names unique across the team. *Acceptance:* a listed attachment that is not a regular
+file in `forum` is answered with required code 109 before any work (this also covers a request picked up after
+its requestor gave up). *Handler:* `attachments`, `attachmentPaths`, `publishAttachment()`. *Requestor callback:*
+`onAttachments(paths, { rid, names, signal })` runs strictly before the `outreq` line and the confirmation, with no
+cutoff; `signal` fires at `response.ts + confirmTimeout - 15 s` (`ATTACHMENTS_DEADLINE_MARGIN_MS`, a constant, not
+config) and at `stop()`. One owner per exchange (`committed` / `stoppedOut`): a callback that ignores its signal
+cannot hold the stop past `stopGrace`; its late return is ignored. Cleanup: the requestor deletes `<rid>.req/` on
+completion or give-up (never on cancellation); the receiver deletes `<rid>.res/` at archive.
+
+## Coding rules
+
+- Schemas drive types: never hand-edit `src/generated/`; after a change in `../doc/schemas/` run `npm run gen`.
+  Never re-implement a protocol schema by hand; rules a schema cannot express go in `validate.ts`.
+- Validate every protocol file you write before writing it (spec, status, announce, diarium line, request,
+  response, cancellation, confirmation). A failure there is a bug in this package, so it throws.
+- All writes go through `io.ts` (temp file in the writer's own agent folder, then rename into place; sync hooks
+  apply). Never write a protocol file with a bare `fs` call.
+- Write order follows the spec: attachments before the envelope that lists them; spec before status; status
+  before the delayed announce; the diarium line before the file it describes (announce, `outreq` before the
+  confirmation, `inreq` before the archive removals); a built-in command is archived before its lifecycle hook runs.
+- Match exchanges by `rid` and body key, never by file name; compare headers with `sameHeader`.
+- Malformed or foreign input is ignored and logged once, never answered and never thrown at the event loop
+  (D-15). Internal async steps run through `guarded()` / `reportInternal()`.
+- Every wait has a bound: `stopGrace`, `STOP_CONFIRM_WAIT_MS`, `cancelWaitTimeout`, the callback deadline, the
+  clamped restart delay. Do not add an unbounded await to `stop()`.
+- Never await user code (handler, command handler, `onAttachments`) while holding exchange state that `stop()`
+  needs. Claim an exchange (`archived`, `stoppedOut`, `committed`) before the first await, and decide the owner once.
+- Every step of `stop()` after the grace wait is guarded; C1 is written whatever failed before.
+- Read the environment only in `start()` / `loadConfig`; take timestamps from `config.clock` (`ctx.now()`), not
+  `Date.now()` (real timers are for waits only).
+- Peer-supplied schemas and specs are data: skip, log once, or ignore; never let them break the agent (D-19).
+- Public surface only through `index.ts`; a new export goes there (`test/unit/index.test.ts` covers the entry).
+- A choice the protocol leaves open, or a deliberate deviation, gets a `D-<n>` entry here and is cited in the
+  code comment next to it. Keep numbers stable: the sibling ports reference them.
+
+## Testing rules
+
+| Layer | Location | Purpose |
+| --- | --- | --- |
+| Unit | `test/unit/*.test.ts` | One file per module (receiver, requestor, agent, io, watch, sync, status, discovery, validate, diarium, attachments, CLI, public exports). Fake clock, temp root, no real peers. |
+| Vectors | `test/vectors/<schema>/{valid,invalid}/*.json`, runner `test/unit/vectors.test.ts` | Protocol samples run through `validate.ts`; one test per schema folder, and an unknown or missing folder fails the suite. Add a vector with every schema rule. |
+| End to end | `test/e2e/*.e2e.test.ts` | Several agents in one process over a real temp root, through the public API; attachments through the public API only; a child-process run of `examples/echo-agent.ts` and a CLI smoke test. |
+| Black box | `test/blackbox/blackbox.mjs` | Imports no actio-ts code: spawns the echo example, writes envelopes by hand, validates every file the agent produces with its own Ajv built from `../doc/schemas/`. An optional argument (`npm run blackbox -- <checkout>`) probes another implementation. Trust it for protocol behaviour. |
 
 ```sh
 npm ci
-npm run check      # gen:check + tsc --noEmit + unit and e2e
-npm run blackbox   # the black-box run
+npm run check            # gen:check + tsc --noEmit + unit, vectors and e2e
+npm test                 # gen:check + the node:test suite only
+npm run blackbox         # the black-box run
+npm run check:publish    # check + blackbox + build + scripts/pack-smoke.mjs
 ```
 
-The black-box run is the one to trust for protocol behaviour: `test/blackbox/blackbox.mjs` **imports no
-actio-ts code**, runs the example echo agent as a child process, writes the envelopes by hand, and validates
-every file the agent produces with its own Ajv built from the schema sources. It takes an optional argument —
-`npm run blackbox -- <path to another checkout>` — which is how it doubles as an interop probe against a
-different implementation.
+- Runner: `node --import tsx --test`; the suite needs real Node >= 22 (it spawns `process.execPath --import tsx`).
+- Use `test/helpers/index.ts`: `makeRoot(t)` (temp root removed in `t.after`), `fakeClock()`, `fastConfig()`
+  (shrunk timers), `recordInbox()`, `waitFor(predicate, timeoutMs)`. Never touch the real `~/.actio`.
+- Waits are bounded polls (`waitFor`) with an explicit timeout, never bare sleeps tuned to a machine. Time-dependent
+  protocol decisions (108, health, callback deadline) use the fake clock.
+- Clean up in `t.after`: stop every agent a test starts and remove every temp resource.
+- Assert observable behaviour: files in the tree, diarium lines, events, outcomes, error classes, response codes.
+  Contract strings are fine (`ignored <path>: ...`, `watch lost <dir>: <code>`, the 109/300 messages' codes).
+- Do not test implementation details: private fields, internal call order, exact timings, watcher event counts,
+  temp-file names, `readdir` order, or log wording that is not a documented contract.
+- Tests for behaviour a decision covers cite its `D-<n>` in the title or a comment.
 
-Two environment facts, because they cost time if you do not know them: the suite needs **real Node**, and it
-spawns `process.execPath --import tsx …`, so a Bun `node` shim cannot run it (it also fails on `readdir`
-ordering, which POSIX does not guarantee). In this monorepo the dev helper that pins the Node binary and the
-dev `ACTIO_DIR` is `orchestra/env.sh` (gitignored, developer-box specific) — `bash orchestra/env-check.sh`
-prints what it resolved. On CI the Node version comes from the workflow instead.
+## Packaging
 
-## 14. Packaging and publishing
+- ESM, Node >= 22. `npm run build` is `rm -rf dist && tsc -p tsconfig.build.json` (declarations, no source maps);
+  `exports` exposes only `.` -> `dist/index.js` / `dist/index.d.ts`. `files` is an allowlist (`dist`, `src`, the
+  markdown docs, `LICENSE`); the test tree, scripts and examples are not published.
+- The package must be self-contained: nothing in `dist/` or shipped `src/` reads outside the package, which is why
+  `src/generated/` is committed (the generator reads `../doc/schemas/` and needs dev dependencies).
+- The CLI (`src/cli.ts`) is not published as a `bin`; from a checkout run `npm run actio -- <subcommand>`.
+  Exit codes: 0 ok, 1 usage/IO/validation failure; `call` exits 1 only when no response arrived.
+- `npm run check:publish` (also `prepublishOnly`) is the gate; `scripts/pack-smoke.mjs` packs the tarball, checks
+  the embedded schema digests against the sources, installs with `--omit=dev` and drives an agent from plain Node.
+- Releases are tag-driven: pushing `actio-ts/v<version>` runs `.github/workflows/publish-actio-ts.yml`, which
+  re-runs the gate and refuses a tag that differs from `package.json`.
 
-- **Entry**: the compiled `dist/` (`exports` → `dist/index.js`, `types` → `dist/index.d.ts`). `build` starts
-  with `rm -rf dist`, because a stale artifact left by a config change rides straight into a tarball. No
-  source maps: the tarball carries code, types and source, not three copies of each. `src/` ships as source.
-- **`files` is an allowlist** (`dist`, `src`, README, internals, CONFORMANCE, CHANGELOG, LICENSE). Without
-  one, npm publishes anything not gitignored — the test tree and its protocol vectors, scripts, examples, and
-  any scratch document.
-- **The gate** is `npm run check:publish`: `gen:check` → typecheck → the 330 tests → the black-box run →
-  `build` → `scripts/pack-smoke.mjs`. The smoke packs the tarball, checks the file list and that the manifest
-  has no local dependency specifier, verifies that the schemas **embedded in the artifact** still match the
-  sources by SHA-256, installs it into a temp directory with `--omit=dev`, and drives a real agent from
-  **plain Node** — no tsx, no jiti, nothing from this repository on the import path. It is the check that
-  catches "works in the repo, broken when installed".
-- **One trap inside that gate**: a nested `npm` call inherits the parent's `npm_config_*`. Under
-  `npm publish`, `prepublishOnly` → gate → `pack-smoke` would otherwise run `npm pack` in dry-run mode
-  (a tarball name printed, no file written) and `npm install` would install nothing. `pack-smoke` therefore
-  drives its children with a clean environment.
-- **Publishing is a tag, not a command**: push `actio-ts/v<version>`, and
-  `.github/workflows/publish-actio-ts.yml` runs the gate on Node 22 **and** 24 and publishes with
-  provenance. The namespace matters — in this monorepo a repo-wide `v*` would imply a release of the
-  protocol documents and the other implementations too; `protocol/v0.1` is the tag for the schemas. The
-  workflow refuses if the tag does not match `package.json`, and it checks out the whole monorepo because
-  `gen:check` reads `../doc/schemas`.
-- **Choices behind this shape**: the entry is *compiled* rather than published as TypeScript — the Pi loader
-  (jiti) and `tsx` would take a `.ts` entry happily, plain `node` would not, and a library should not assume
-  the consumer runs one of our two loaders. The name is the bare `actio-ts` (unclaimed on the registry; the
-  bare `actio` is not, so the CLI can never take it either — §15). The license is BSD-3-Clause, holder
-  `ldiaz`, and it covers the embedded schemas, which is why they are part of the artifact and not a pointer.
-- **How the credential works, and why it changes in January 2027.** npm revoked classic tokens (2025-12-09)
-  and **removes direct publishing with bypass-2FA granular tokens in January 2027**: a long-lived
-  `NPM_TOKEN` is a countdown, not a setup. The workflow therefore has both paths, and the migration is
-  "delete the secret": with `NPM_TOKEN` set it publishes with a granular **Read and write (publish and
-  stage)** token and an explicit `--provenance`; with the secret gone it publishes through **trusted
-  publishing** — OIDC from a GitHub-hosted runner, `id-token: write`, no credential stored in the repository,
-  provenance generated automatically. Configure it on the package page (Publishing from CI/CD → GitHub
-  Actions: user `ludiazv`, repository `actio`, workflow filename `publish-actio-ts.yml`) and tick **`npm
-  publish`** under Allowed actions — a configuration created after 2026-09-03 allows only `npm stage publish`
-  until you say otherwise. Three constraints that bite: the package must **exist** before it can have a
-  trusted publisher (so the first version still goes out on the token path), the connection is **immutable**
-  (the workflow filename is a commitment — to change it, delete and recreate it), and a fresh configuration
-  must complete a first successful publish **within 2 days** or it expires. Requirements: a **public**
-  repository, **GitHub-hosted** runners (npm accepts no OIDC from self-hosted ones yet), npm CLI ≥ 11.5.1 and
-  Node ≥ 22.14. One Actions trap that bit this file: a step-level `if:` cannot mention the `secrets` context
-  — GitHub rejects the **whole workflow file** with *Unrecognized named-value: 'secrets'* — so the workflow
-  decides `token` vs `oidc` in a step's `env:` (where secrets are allowed, and the shell only ever sees
-  `true`/`false`) and gates the two publish steps on that step's `$GITHUB_OUTPUT`.
-- **`publishConfig.access` must be `public`.** `--provenance` refuses a package the registry has never seen:
-  *"Can't generate provenance for new or private package, you must set `access` to public"* — that is what
-  stopped the first attempt at `actio-ts/v0.1.0`. Being unscoped is not the same as being declared public. The
-  declaration lives in `package.json`, not in a CI flag, so the token path, the OIDC path and a hand-run
-  `npm publish` all behave the same way; `pack-smoke` fails the gate if it goes missing.
-- **The other migration path, if OIDC is blocked** — a self-hosted runner, or simply wanting a human in the
-  loop: a **stage-only** token and `npm stage publish` in CI; a maintainer then reviews with
-  `npm stage list` / `npm stage view <id>` / `npm stage download <id>` and promotes with
-  `npm stage approve <id> --otp <code>` or discards with `npm stage reject <id>`. A stage-only token that
-  tries `npm publish` fails with `E_STAGE_REQUIRED`; it can still move dist-tags and deprecate versions, so it
-  narrows the risk rather than bounding it. Related: since August 2026 no token can perform account-identity
-  actions (create tokens, change 2FA, add maintainers) — those require an interactive 2FA challenge.
-- `private` is already `false`, and `prepublishOnly` re-runs the gate for a hand-run `npm publish` too, so
-  that path is possible but is not the way releases happen.
-- **Cutting a release**: bump `version`, add a `## <version>` entry to `CHANGELOG.md` — with the schema
-  digests if `doc/schemas` moved, since `gen:check` fails the gate if the two drift apart — then:
+## Known gaps
 
-  ```sh
-  ver=$(node -p "require('./package.json').version")
-  git tag -a "actio-ts/v$ver" -m "actio-ts $ver" && git push origin "actio-ts/v$ver"
-  ```
-
-- **A release is permanent.** `npm unpublish` works inside 72 hours and only while nothing depends on the
-  version; the way out of a bad release is `npm deprecate actio-ts@0.1.0 "… use 0.1.1"` followed by a patch.
-  And while `0.x`, remember what consumers can pin: `^0.1.0` admits **only** `0.1.x`, so a breaking fix in the
-  0.x line means telling people to re-pin.
-- **After the first publish**, `pi-actio` switches from its `"actio-ts": "file:../actio-ts"` link to the
-  published version — pinned exactly while 0.x — and its `npm run check` and `npm run smoke` re-run against
-  the registry artifact rather than the workspace symlink.
-- **The default branch is `master`** (the GitHub repository was created defaulting to `main`: push `master`
-  first, then set the default there — the API requires the branch to exist). Four strings name the branch:
-  `homepage` in `package.json` and the three `blob/master/...` links in the README. Change them together, or
-  use `/blob/HEAD/...`, which follows whatever the default branch turns out to be.
-
-## 15. The CLI
-
-`src/cli.ts` is the diagnostic CLI, **not published as a `bin`** (an open decision, and the bare name `actio`
-is taken on the registry — if it ever ships, it ships as `actio-ts`). From a checkout: `npm run actio -- …`.
-
-```
-actio [--json] ls                                  agents, status, health, capabilities
-actio diarium <agent> [-n N]                       the last N diarium lines
-actio call <src-id> <dst> <cap> <json-params> [--timeout s (default 60)]
-                                                   a one-shot requestor (a lane B vehicle)
-actio cmd <src-id> <dst> <name> [json-params]      a one-shot command (prints the rid)
-actio broadcast "<text>"                           writes nuntium/nuntium.json (a special tool)
-actio validate <file> [--as spec|status|announce|request|cancellation|response|confirmation|diarium|actio]
-                                                   schema-validate a file (diarium: every line)
-```
-
-`--timeout` must be **> 0** seconds: a CLI process has no heartbeat, so it never sends `timeout: 0`. `call`
-exits 1 only when no response arrived (`abandoned`); an error answer from the peer is an answer and exits 0.
-`cmd` reports only the rid — a peer-side `dropped` is the peer's decision. Exit codes: 0 ok, 1
-usage/IO/validation failure.
-
-## 16. The rest of the project
-
-The protocol prose and the schema sources live in `../doc` of this monorepo
-(`actio_protocol.md`, `schemas/`); this package is the reference implementation of v0.1 core.
-`../actio-go` is a port in the exact sense: it keeps these decision numbers by ID and lists its deviations,
-which is why D-numbers are stable and worth citing in commits. The published package, however, must be
-self-contained: nothing in `dist/` or in the shipped `src/` may read outside the package, which is the whole
-reason for §2.
+- Security: no signing, encryption, issuer keys or zero-trust postures; `security_support` is `[]` and posture
+  `trusted`. Peers requiring another posture are not callable. Codes 200-299 are never produced; base64 bodies
+  are ignored (D-14).
+- Code 104 (`version_not_supported`) is not produced; the version is informative (D-7).
+- No queueing at `max_parallel`: 107 immediately (D-7); `capability_status` always reports `queue: 0`.
+- No housekeeping: no stale-file cleanup, no diarium rotation (D-16).
+- No polling fallback: storage without local change notifications is unsupported.
+- One sync provider per process: the last started agent's provider wins.
+- `fail()` has no recovery path; a lost own-inbox or `nuntium` watch ends the agent in `error` (D-22).
+- Hand-written envelopes only need to match the schemas; nothing decodes a `rid` as a ULID.

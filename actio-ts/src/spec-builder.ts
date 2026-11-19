@@ -29,7 +29,7 @@ export function buildSpec(options: AgentOptions, capabilities: Capability[], now
     accepts_commands_from: [...options.acceptsCommandsFrom],
     capabilities: [...capabilities], // registration order, the objects as given (discovery reads their `actio`)
     security_support: [], // core profile: no signatures, no encryption
-    security_posture: "trusted", // core profile: trust the shared tree (D-15, no issuer path)
+    security_posture: "trusted", // core profile: trust the shared tree (no issuer path)
   };
 
   // Optional fields appear only when given: absent, null and [] are three legal ways to say "the null
@@ -45,7 +45,7 @@ export function buildSpec(options: AgentOptions, capabilities: Capability[], now
   // `disabled` is never written here: it lives in spec.json, the `enable` command (D2) is what rewrites
   // it during a run, and a fresh start clears it again (D-10). `security` stays absent too: core has no keys.
 
-  const checked = validateSpec(spec); // I-2: a failing build is our bug, and it must not reach the tree
+  const checked = validateSpec(spec); // A failing build is our bug, and it must not reach the tree
   if (!checked.ok) {
     throw new Error(`spec-builder: invalid spec for agent "${options.id}": ${checked.errors.join("; ")}`);
   }
