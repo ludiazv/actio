@@ -21,6 +21,7 @@ import json
 import os
 import secrets
 import shutil
+import threading
 import time
 from pathlib import Path
 from typing import Any, cast
@@ -50,6 +51,7 @@ GAMMA = "gamma"
 # The bounds, named. The gate runs this suite eight copies at once, so a bound is a promise the
 # row fails inside, not a timing expectation: real latency here is milliseconds to seconds.
 CALL_BOUND = 15.0  # a caller's outcome; the 107 row adds 1 s of sleep, E8 adds 1 s of timeout
+ATTACH_BOUND = 10.0  # D-25's own waits: a named bound that fits the rule's 10 s
 STOP_BOUND = (
     10.0  # an `agent.stop()`: stop_grace 1.0 + the receiver's phase bound + the watcher join
 )
@@ -64,10 +66,8 @@ SCAN_SETTLE = 3.0  # E11: the window a malformed file is left to the watcher bef
 # last scan saw while the tree has moved (E2's phantom, E3's 100, E5's and E9's stopped peer).
 STALE_VIEW_DEBOUNCE = 30.0
 
-STOP_MARGIN = 5.0  # T15: the named margin over `stop_grace` for the stop's own return
-STOP_LEAD = (
-    0.2  # T15: the sequencing gap between starting `stop()` and releasing the parked handler
-)
+STOP_MARGIN = 5.0  # the named margin over `stop_grace` for the stop's own return
+STOP_LEAD = 0.2  # the sequencing gap between starting `stop()` and releasing the parked handler
 
 
 def iso_now() -> str:
@@ -1990,7 +1990,7 @@ class E2ETest(ActioTestCase):
         call = asyncio.ensure_future(
             alpha.request(BETA, "sleep", {"seconds": 1.0}, attachments=[str(att)])
         )
-        rid = await self._rid_of(root, BETA, CALL_BOUND)
+        rid = await self._rid_of(root, BETA, ATTACH_BOUND)
         req_dir = root / "forum" / f"{rid}.req"
         forum_att = req_dir / "att.txt"
         # B1 copies the attachment into the forum's `<rid>.req/` folder before the request file
@@ -1998,9 +1998,9 @@ class E2ETest(ActioTestCase):
         await until(
             "the attachment to reach the forum (B1)",
             lambda: forum_att.exists(),
-            CALL_BOUND,
+            ATTACH_BOUND,
         )
-        out = await bounded(call, CALL_BOUND, "the confirmed outcome")
+        out = await bounded(call, ATTACH_BOUND, "the confirmed outcome")
         self.assertEqual(out.final_status, "confirmed")
         self.assertIsNotNone(out.response)
         # B5: the `confirmed` record and the attachment's deletion are one fact here —
@@ -2145,7 +2145,7 @@ class E2ETest(ActioTestCase):
         # the scenario: the destination inbox folder goes away while the request is
         # in flight
         shutil.rmtree(root / BETA / "inbox")
-        out = await bounded(call, CALL_BOUND, "the abandoned outcome")
+        out = await bounded(call, ATTACH_BOUND, "the abandoned outcome")
         self.assertEqual(out.final_status, "abandoned")
         self.assertIsNone(out.response, "no response was ever received")
         # the `outreq` record: `abandoned`, no response, and no confirmation written
@@ -2210,14 +2210,14 @@ class E2ETest(ActioTestCase):
                 attachments=items,
             )
         )
-        rid = await self._rid_of(root, BETA, CALL_BOUND)
+        rid = await self._rid_of(root, BETA, ATTACH_BOUND)
         req_dir = root / "forum" / f"{rid}.req"
         await until(
             "the three items in the forum under the rid folder (B1)",
             lambda: all((req_dir / n).exists() for n in ("f1.bin", "f2.bin", "f3.bin")),
-            CALL_BOUND,
+            ATTACH_BOUND,
         )
-        out = await bounded(call, CALL_BOUND, "the confirmed outcome")
+        out = await bounded(call, ATTACH_BOUND, "the confirmed outcome")
         self.assertEqual(out.final_status, "confirmed")
         result = cast("dict[str, Any]", cast("dict[str, Any]", out.response)["result"])
         self.assertEqual(result["contents"], [a.hex(), b.hex(), c.hex()])
@@ -2259,10 +2259,10 @@ class E2ETest(ActioTestCase):
                 attachments=items,
             )
         )
-        rid = await self._rid_of(root, BETA, CALL_BOUND)
-        await until("the handler to park on the cancel flag", started.is_set, CALL_BOUND)
+        rid = await self._rid_of(root, BETA, ATTACH_BOUND)
+        await until("the handler to park on the cancel flag", started.is_set, ATTACH_BOUND)
         cancel.set()
-        out = await bounded(call, CALL_BOUND, "the cancelled outcome")
+        out = await bounded(call, ATTACH_BOUND, "the cancelled outcome")
         self.assertEqual(out.final_status, "cancelled")
         self.assertEqual(seen, [(3, 3)], "all three attachments were present at the cancellation")
         self.assertFalse(
@@ -2309,8 +2309,8 @@ class E2ETest(ActioTestCase):
             )
         )
         # the two calls run concurrently from their `ensure_future`; each outcome is bounded on its own
-        o1 = await bounded(c1, CALL_BOUND, "alpha's outcome")
-        o2 = await bounded(c2, CALL_BOUND, "gamma's outcome")
+        o1 = await bounded(c1, ATTACH_BOUND, "alpha's outcome")
+        o2 = await bounded(c2, ATTACH_BOUND, "gamma's outcome")
         self.assertEqual(o1.final_status, "confirmed")
         self.assertEqual(o2.final_status, "confirmed")
         r1 = cast("dict[str, Any]", cast("dict[str, Any]", o1.response)["result"])
@@ -2335,15 +2335,15 @@ class E2ETest(ActioTestCase):
         self.addAsyncCleanup(rec.stop)
         cancel = asyncio.Event()
         call = asyncio.ensure_future(alpha.request(BETA, "pubatt", {}, cancel=cancel))
-        rid = await self._rid_of(root, BETA, CALL_BOUND)
+        rid = await self._rid_of(root, BETA, ATTACH_BOUND)
         res_dir = root / "forum" / f"{rid}.res"
         await until(
             "the published file in the forum (I5)",
             lambda: (res_dir / "out" / "report.txt").exists(),
-            CALL_BOUND,
+            ATTACH_BOUND,
         )
         cancel.set()
-        out = await bounded(call, CALL_BOUND, "the cancelled outcome")
+        out = await bounded(call, ATTACH_BOUND, "the cancelled outcome")
         self.assertEqual(out.final_status, "cancelled")
         # the wire: the cancellation response lists `[]`, never the published file
         self.assertIsNotNone(out.response)
@@ -2402,11 +2402,11 @@ class E2ETest(ActioTestCase):
             calls.append((list(paths), seen))
 
         call = asyncio.ensure_future(alpha.request(BETA, "pub2", {}, on_attachments=cb))
-        rid = await self._rid_of(root, BETA, CALL_BOUND)
+        rid = await self._rid_of(root, BETA, ATTACH_BOUND)
         rid_box.append(rid)
-        await until("the handler to park", lambda: started.is_set(), CALL_BOUND)
+        await until("the handler to park", lambda: started.is_set(), ATTACH_BOUND)
         park.set()  # the request file is read; the response may go
-        out = await bounded(call, CALL_BOUND, "the confirmed outcome")
+        out = await bounded(call, ATTACH_BOUND, "the confirmed outcome")
         self.assertEqual(out.final_status, "confirmed")
         self.assertEqual(out.attachments, [f"{rid}.res/out/a.txt", f"{rid}.res/out/b.txt"])
         self.assertEqual(len(calls), 1, "the callback fires once, not per attachment")
@@ -2452,10 +2452,10 @@ class E2ETest(ActioTestCase):
             raise RuntimeError("the callback's own failure")
 
         call = asyncio.ensure_future(alpha.request(BETA, "pub2", {}, on_attachments=cb))
-        rid = await self._rid_of(root, BETA, CALL_BOUND)
-        await until("the handler to park", lambda: started.is_set(), CALL_BOUND)
+        rid = await self._rid_of(root, BETA, ATTACH_BOUND)
+        await until("the handler to park", lambda: started.is_set(), ATTACH_BOUND)
         park.set()  # the request file is read; the response may go
-        out = await bounded(call, CALL_BOUND, "the confirmed outcome")
+        out = await bounded(call, ATTACH_BOUND, "the confirmed outcome")
         self.assertEqual(
             out.final_status, "confirmed", "the exchange confirms despite the callback"
         )
@@ -2500,23 +2500,23 @@ class E2ETest(ActioTestCase):
         alpha, beta = await self.pair(root, handlers=handlers, caps={**STANDARD_CAPS, "pub2": PUB2})
         call1 = asyncio.ensure_future(alpha.request(BETA, "pub2", {}, on_attachments=cb))
         call2 = asyncio.ensure_future(alpha.request(BETA, "echo", {"text": "x"}))
-        await until("the first callback to start (A5)", lambda: started.is_set(), CALL_BOUND)
+        await until("the first callback to start (A5)", lambda: started.is_set(), ATTACH_BOUND)
         out2 = await bounded(
-            call2, CALL_BOUND, "the other exchange's outcome while the callback runs"
+            call2, ATTACH_BOUND, "the other exchange's outcome while the callback runs"
         )
         self.assertEqual(out2.final_status, "confirmed")
         self.assertFalse(
             release.is_set(), "the other exchange completed while the callback was still parked"
         )
         release.set()
-        out1 = await bounded(call1, CALL_BOUND, "the first exchange's outcome")
+        out1 = await bounded(call1, ATTACH_BOUND, "the first exchange's outcome")
         self.assertEqual(out1.final_status, "confirmed")
         self.assertEqual(len(calls), 1, "the first callback ran, once")
 
     async def test_a_stop_finds_a_running_callback_and_sets_its_deadline(self) -> None:
-        """D-25 (T15 a,b): a stop that finds the callback running sets its deadline (A6);
+        """D-25 (stop leg a): a stop that finds the callback running sets its deadline (A6);
         the callback finishes, and the stop returns within `stop_grace` plus the named
-        margin. Not measured here (T15 d): a callback that ignores its deadline is the
+        margin. Not measured here (the late-dispatch leg): a callback that ignores its deadline is the
         caller's business, not the library's — the signal is owed, the obedience is not."""
         root = self.enterContext(actio_tree())
         started = asyncio.Event()
@@ -2549,7 +2549,7 @@ class E2ETest(ActioTestCase):
             saw_deadline.append(True)
 
         call = asyncio.ensure_future(alpha.request(BETA, "pub2", {}, on_attachments=cb))
-        await until("the callback to start", lambda: started.is_set(), CALL_BOUND)
+        await until("the callback to start", lambda: started.is_set(), ATTACH_BOUND)
         loop = asyncio.get_running_loop()
         t0 = loop.time()
         await bounded(alpha.stop(), 2.0 + STOP_MARGIN, "alpha's stop")
@@ -2558,8 +2558,260 @@ class E2ETest(ActioTestCase):
             elapsed, 2.0 + STOP_MARGIN, "the stop returns within stop_grace plus the margin"
         )
         self.assertEqual(saw_deadline, [True], "the running callback saw its deadline set")
-        out = await bounded(call, CALL_BOUND, "the exchange's outcome")
+        out = await bounded(call, ATTACH_BOUND, "the exchange's outcome")
         self.assertEqual(out.final_status, "confirmed")
+
+    async def test_a_callback_that_ignores_the_signal_holds_the_grace_and_is_abandoned(
+        self,
+    ) -> None:
+        """D-25 (stop leg b): an `async` callback that ignores the signal — it parks on an
+        event nobody sets — holds the grace while it runs: the stop spends its one
+        `stop_grace` on it and returns within `stop_grace` + 1 s plus the named margin.
+        The exchange is abandoned, the owed `outreq` line is down, and the callback's late
+        return is the work the stop cancels: nothing of it survives."""
+        root = self.enterContext(actio_tree())
+        started = asyncio.Event()
+        release = asyncio.Event()
+        saw: list[bool] = []
+        rid_box: list[str] = []
+        handlers = {"pub2": make_two_publisher()}
+        caps = {**STANDARD_CAPS, "pub2": PUB2}
+        # `confirm_timeout` 30 s keeps the A3 deadline (`res.ts + confirm_timeout - 15 s`)
+        # in the future when the callback starts: only the stop can set the deadline it ignores
+        ahead = 30.0 - 15.0
+        self.assertGreater(
+            ahead, 0.0, "the A3 window is in the future: only the stop can set the deadline"
+        )
+        alpha = self.make_agent(
+            root, ALPHA, handlers=handlers, caps=caps, stop_grace=2.0, confirm_timeout=30.0
+        )
+        beta = self.make_agent(
+            root,
+            BETA,
+            accepts=[ALPHA],
+            handlers=handlers,
+            caps=caps,
+            stop_grace=2.0,
+            confirm_timeout=30.0,
+        )
+        await bounded(beta.start(), START_BOUND, "beta's start")
+        await bounded(alpha.start(), START_BOUND, "alpha's start")
+        await until(f"{ALPHA}'s view to gain {BETA}", lambda: BETA in alpha.agmen(), SETTLE)
+
+        async def cb(paths: list[str], info: AttachmentsInfo) -> None:
+            rid_box.append(info.rid)
+            started.set()
+            loop = asyncio.get_running_loop()
+            t0 = loop.time()
+            # a beat: the stop's signal lands in this window and is noted once, then ignored
+            while loop.time() - t0 < 1.0 and not saw:
+                if info.deadline.is_set():
+                    saw.append(True)
+                await asyncio.sleep(0.05)
+            await release.wait()  # the signal is over; nobody sets this until the row ends
+
+        call = asyncio.ensure_future(alpha.request(BETA, "pub2", {}, on_attachments=cb))
+        await until("the callback to start", lambda: started.is_set(), ATTACH_BOUND)
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        await bounded(alpha.stop(), 2.0 + 1.0 + STOP_MARGIN, "alpha's stop")
+        elapsed = loop.time() - t0
+        self.assertGreaterEqual(
+            elapsed, 1.5, "the running callback held the grace: the stop spent its stop_grace on it"
+        )
+        self.assertLess(
+            elapsed,
+            2.0 + 1.0 + STOP_MARGIN,
+            "the stop returns within stop_grace + 1 s + the margin",
+        )
+        self.assertEqual(saw, [True], "the signal fired, and the callback ignored it")
+        out = await bounded(call, ATTACH_BOUND, "the abandoned outcome")
+        self.assertEqual(out.final_status, "abandoned", "the late return is ignored")
+        sent = await read_diarium(str(root / ALPHA))
+        self.assertEqual(
+            self._finals(sent, "outreq", rid_box[0]),
+            ["abandoned"],
+            "the owed outreq line is down for the abandoned exchange",
+        )
+        release.set()  # the row's own latch: nothing of the callback's work is left waiting
+
+    async def test_a_sync_callback_blocked_in_its_thread_is_released_after_the_stop(self) -> None:
+        """D-25 (stop leg c): a sync callback blocked in its thread on a `threading.Event` —
+        the library runs it on asyncio's default executor, not the file pool. It holds the
+        grace like any running callback; the stop spends its one `stop_grace` and returns
+        within `stop_grace` + 1 s plus the named margin. The row releases the event only
+        after the stop has returned, and asserts the callback's work is done: no thread is
+        left in it."""
+        root = self.enterContext(actio_tree())
+        started = threading.Event()
+        gate = threading.Event()
+        returned = threading.Event()
+        rid_box: list[str] = []
+        handlers = {"pub2": make_two_publisher()}
+        caps = {**STANDARD_CAPS, "pub2": PUB2}
+        alpha = self.make_agent(
+            root, ALPHA, handlers=handlers, caps=caps, stop_grace=2.0, confirm_timeout=30.0
+        )
+        beta = self.make_agent(
+            root,
+            BETA,
+            accepts=[ALPHA],
+            handlers=handlers,
+            caps=caps,
+            stop_grace=2.0,
+            confirm_timeout=30.0,
+        )
+        await bounded(beta.start(), START_BOUND, "beta's start")
+        await bounded(alpha.start(), START_BOUND, "alpha's start")
+        await until(f"{ALPHA}'s view to gain {BETA}", lambda: BETA in alpha.agmen(), SETTLE)
+
+        def cb(paths: list[str], info: AttachmentsInfo) -> None:
+            rid_box.append(info.rid)
+            started.set()
+            gate.wait()  # blocked in the thread until the row releases it
+            returned.set()
+
+        call = asyncio.ensure_future(alpha.request(BETA, "pub2", {}, on_attachments=cb))
+        await until("the callback's thread to start", lambda: started.is_set(), ATTACH_BOUND)
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        await bounded(alpha.stop(), 2.0 + 1.0 + STOP_MARGIN, "alpha's stop")
+        elapsed = loop.time() - t0
+        self.assertGreaterEqual(elapsed, 1.5, "the callback blocked in its thread held the grace")
+        self.assertLess(
+            elapsed,
+            2.0 + 1.0 + STOP_MARGIN,
+            "the stop returns within stop_grace + 1 s + the margin",
+        )
+        out = await bounded(call, ATTACH_BOUND, "the abandoned outcome")
+        self.assertEqual(
+            out.final_status, "abandoned", "the blocked work is not the stop's to wait for"
+        )
+        sent = await read_diarium(str(root / ALPHA))
+        self.assertEqual(
+            self._finals(sent, "outreq", rid_box[0]),
+            ["abandoned"],
+            "the owed outreq line is down for the abandoned exchange",
+        )
+        gate.set()  # released only after the stop has returned
+        await until("the callback's thread to return", lambda: returned.is_set(), 2.0)
+
+    async def test_a_callback_dispatched_in_the_grace_finds_its_deadline_set(self) -> None:
+        """D-25 (stop leg d), end to end, two live agents: exchange A's callback runs and
+        ignores its deadline, holding the grace, released by the row only at the end.
+        Exchange B's handler is parked; the stop begins; the row releases B inside the
+        grace. B's response lands in it, and B's callback — dispatched after the stop began
+        — finds `info.deadline` already set at its first line. Then: B is confirmed, A is
+        abandoned (its late return ignored), the stop returns within `stop_grace` + 1 s plus
+        the named margin, and the stop leaves both exchanges settled on disk: the `outreq`
+        lines down, `status.json` `inactive`, the published attachments of both gone by
+        name, the `<rid>.res/` folders gone — the last artefact in the archive's order —
+        and nothing armed."""
+        root = self.enterContext(actio_tree())
+        started_a = asyncio.Event()
+        started_b = asyncio.Event()
+        release_a = asyncio.Event()
+        park_b = asyncio.Event()
+        first_line: list[bool] = []
+        rid_a_box: list[str] = []
+        rid_b_box: list[str] = []
+        handlers = {
+            "pub2": make_two_publisher(),
+            "pubpark": make_publisher_parker(started_b, park_b, (("out/report.txt", REPORT),)),
+        }
+        caps = {**STANDARD_CAPS, "pub2": PUB2, "pubpark": PUBPARK}
+        # `confirm_timeout` 30 s keeps the A3 deadline (`res.ts + confirm_timeout - 15 s`)
+        # in the future at every dispatch: only the stop can set the deadline the row reads
+        ahead = 30.0 - 15.0
+        self.assertGreater(
+            ahead, 0.0, "the A3 window is in the future: only the stop can set the deadline"
+        )
+        alpha = self.make_agent(
+            root, ALPHA, handlers=handlers, caps=caps, stop_grace=2.0, confirm_timeout=30.0
+        )
+        beta = self.make_agent(
+            root,
+            BETA,
+            accepts=[ALPHA],
+            handlers=handlers,
+            caps=caps,
+            stop_grace=2.0,
+            confirm_timeout=30.0,
+        )
+        await bounded(beta.start(), START_BOUND, "beta's start")
+        await bounded(alpha.start(), START_BOUND, "alpha's start")
+        await until(f"{ALPHA}'s view to gain {BETA}", lambda: BETA in alpha.agmen(), SETTLE)
+
+        async def cb_a(paths: list[str], info: AttachmentsInfo) -> None:
+            rid_a_box.append(info.rid)
+            started_a.set()
+            await release_a.wait()  # ignores its deadline: it holds the grace
+
+        async def cb_b(paths: list[str], info: AttachmentsInfo) -> None:
+            rid_b_box.append(info.rid)
+            first_line.append(info.deadline.is_set())  # the first line of the callback
+
+        call_a = asyncio.ensure_future(alpha.request(BETA, "pub2", {}, on_attachments=cb_a))
+        call_b = asyncio.ensure_future(alpha.request(BETA, "pubpark", {}, on_attachments=cb_b))
+        await until("callback A to start", lambda: started_a.is_set(), ATTACH_BOUND)
+        await until("handler B to park", lambda: started_b.is_set(), ATTACH_BOUND)
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        stop_task = asyncio.ensure_future(alpha.stop())
+        await asyncio.sleep(STOP_LEAD)  # the stop is in its grace: A holds it, the watcher is open
+        park_b.set()  # B's response lands in the grace
+        await bounded(stop_task, 2.0 + 1.0 + STOP_MARGIN, "alpha's stop")
+        elapsed = loop.time() - t0
+        self.assertLess(
+            elapsed,
+            2.0 + 1.0 + STOP_MARGIN,
+            "the stop returns within stop_grace + 1 s + the margin",
+        )
+        await until("the late callback to run", lambda: bool(first_line), ATTACH_BOUND)
+        self.assertEqual(
+            first_line,
+            [True],
+            "the late-starting callback finds its deadline set at its first line",
+        )
+        out_b = await bounded(call_b, ATTACH_BOUND, "the late exchange's outcome")
+        self.assertEqual(out_b.final_status, "confirmed")
+        out_a = await bounded(call_a, ATTACH_BOUND, "the first exchange's outcome")
+        self.assertEqual(out_a.final_status, "abandoned", "A's late return is ignored")
+        # the stop's work on disk: both exchanges settled, the owed lines down, the agent inactive
+        sent = await read_diarium(str(root / ALPHA))
+        self.assertEqual(
+            self._finals(sent, "outreq", rid_a_box[0]), ["abandoned"], "A's owed line is down"
+        )
+        self.assertEqual(
+            self._finals(sent, "outreq", rid_b_box[0]), ["confirmed"], "B's owed line is down"
+        )
+        status = json.loads((root / ALPHA / "status.json").read_text())
+        self.assertEqual(status["status"], "inactive", "the agent is inactive on disk")
+        # beta still holds the archive of the exchange it answered without a confirmation (A's):
+        # stopping it takes the archive's order — the inbox files, the forum names, the folders last
+        await bounded(beta.stop(), ATTACH_BOUND, "beta's stop")
+        for rid, names in (
+            (rid_a_box[0], (f"{rid_a_box[0]}.res/out/a.txt", f"{rid_a_box[0]}.res/out/b.txt")),
+            (rid_b_box[0], (f"{rid_b_box[0]}.res/out/report.txt",)),
+        ):
+            for name in names:
+                self.assertFalse(
+                    (root / "forum" / name).exists(), f"the attachment {name!r} is gone by name"
+                )
+            folder = root / "forum" / f"{rid}.res"
+
+            def folder_gone(target: Path = folder) -> bool:
+                return not target.exists()
+
+            await until(
+                f"the archive to remove the <rid>.res folder {rid!r}",
+                folder_gone,
+                SETTLE,
+            )
+            self.assertFalse(
+                folder.exists(), f"the <rid>.res folder {rid!r} is gone, last in the order"
+            )
+        release_a.set()  # the stop is over: A's parked callback is the row's to release
 
     async def test_copy_attachments_to_keeps_the_files_beyond_the_cleanup(self) -> None:
         """D-25 (T16): `copy_attachments_to`'s ready callback (A8) copies each attachment
@@ -2579,10 +2831,10 @@ class E2ETest(ActioTestCase):
         call = asyncio.ensure_future(
             alpha.request(BETA, "pub2", {}, on_attachments=copy_attachments_to(keep))
         )
-        rid = await self._rid_of(root, BETA, CALL_BOUND)
-        await until("the handler to park", lambda: started.is_set(), CALL_BOUND)
+        rid = await self._rid_of(root, BETA, ATTACH_BOUND)
+        await until("the handler to park", lambda: started.is_set(), ATTACH_BOUND)
         park.set()  # the request file is read; the response may go
-        out = await bounded(call, CALL_BOUND, "the confirmed outcome")
+        out = await bounded(call, ATTACH_BOUND, "the confirmed outcome")
         self.assertEqual(out.final_status, "confirmed")
         await until(
             "the archive to remove the published folder",
