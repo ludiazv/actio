@@ -269,9 +269,12 @@ their tests:
   `attachments.go` owns those rules, as `actio-ts` does in `src/attachments.ts`; `requestor.go` and `receiver.go`
   hold the call sites. `109 attachment_unavailable` is a required `A0` check, and cleanup deletes the folder the
   exchange created (`B5`/give-up for `.req/`, `A4` for `.res/`), never anything else.
-- **Four mutexes, not five.** The publication mutex, the `OnEvent` dispatch mutex, the outbound-exchange
-  count mutex (`requestor.go`), the watcher's folder-table mutex (`watch.go`). No agent-lifecycle mutex: the
-  lifecycle is a channel, and `onEvent` queues callbacks instead of holding a mutex across them.
+- **Five mutexes, in five named places, and no more.** The publication mutex, the `OnEvent` dispatch mutex,
+  the outbound-exchange count mutex (`requestor.go`), the watcher's folder-table mutex (`watch.go`), and the
+  published-attachment list of one exchange (`receiver.go`) — one mutex per exchange, created in the handler
+  goroutine's own closure, guarding that list and nothing else, never held across a write, user code or file I/O.
+  No agent-lifecycle mutex: the lifecycle is a channel, and `onEvent` queues callbacks instead of holding a mutex
+  across them.
 
 The decisions named above are the ones where this port chose something. **The other decision numbers — D-2, D-3,
 D-4, D-5, D-6, D-8, D-12, D-13, D-14, D-16, D-17, D-21 — are *as in `actio-ts`***: the port copies the reference's
