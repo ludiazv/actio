@@ -604,6 +604,75 @@ class LaneATest(ReceiverTest):
             # C3 removes the whole `<rid>.res/` folder, not just the file.
             self.assertFalse(res_folder.exists())
 
+    async def test_the_published_items_signal_sync_before_the_response_that_lists_them(
+        self,
+    ) -> None:
+        # spec rule 3 (Attachments): the writer signals `sync` after the attachments and before
+        # the envelope that lists them — for I5's publish and A2's response. A recording provider
+        # stands in for the agent's: each `notify()` snapshots the forum and the inbox, in the
+        # writer's thread. The diarium's own writes signal too, so the row reads first
+        # appearances, not a total.
+        signals: list[tuple[list[str], list[str]]] = []
+
+        async def handler(parameters: Any, ctx: Any) -> str:
+            await ctx.publish_attachment(Attachment(name="out.txt", data=b"the summary"))
+            await ctx.publish_attachment(Attachment(name="deep/er.txt", data=b"nested"))
+            return "short"
+
+        with actio_tree() as root:
+            ctx, _, _ = await self.boot(root, handlers={"summarize": handler})
+            forum = agent_dir(root) / "forum"
+
+            class Recorder:
+                fsync = False
+                delay_ms = 0
+
+                def notify(self) -> None:
+                    items = (
+                        sorted(
+                            p.relative_to(forum).as_posix() for p in forum.rglob("*") if p.is_file()
+                        )
+                        if forum.is_dir()
+                        else []
+                    )
+                    signals.append((items, sorted(os.listdir(inbox(root)))))
+
+                async def flush(self) -> None:
+                    return None
+
+                def close(self) -> None:
+                    return None
+
+            ctx.sync = Recorder()
+            r = rid(7)
+            await self.files(root, **{f"{r}.json": request_file(r)})
+            await wait_for("the response file", lambda: self.res_path(root, r).exists())
+            res = await self.read_res(root, r)
+            self.assertEqual(
+                res["response"]["attachments"], [f"{r}.res/out.txt", f"{r}.res/deep/er.txt"]
+            )
+            res_name = f"{r}.res.json"
+            res_idxs = [i for i, s in enumerate(signals) if res_name in s[1]]
+            self.assertTrue(res_idxs, "no signal saw the response file")
+            res_idx = res_idxs[0]
+            for name in (f"{r}.res/out.txt", f"{r}.res/deep/er.txt"):
+                item_idxs = [i for i, s in enumerate(signals) if name in s[0]]
+                self.assertTrue(item_idxs, f"no signal saw the item's file: {name}")
+                item_idx = item_idxs[0]
+                self.assertLess(
+                    item_idx, res_idx, f"the item's signal is not before the response's: {name}"
+                )
+                self.assertNotIn(
+                    res_name,
+                    signals[item_idx][1],
+                    f"the response is already at the peer when {name} is signalled",
+                )
+            items, peer = signals[res_idx]
+            self.assertIn(res_name, peer)
+            for name in (f"{r}.res/out.txt", f"{r}.res/deep/er.txt"):
+                self.assertIn(name, items, f"the response's signal is before its own item: {name}")
+            await wait_inbox_empty(root)
+
     async def test_publish_attachment_fails_writing_nothing(self) -> None:
         # T11: `../x` fails and writes nothing; a duplicate name fails the second time, leaving the
         # first file unchanged; a failing generator writes nothing; a local-file item publishes its

@@ -319,6 +319,71 @@ class B1Test(RequestorTestCase):
         self.assertEqual(list(self.peer_inbox.glob("*.json")), [])  # no request went out
         self.assertEqual(sorted(os.listdir(self.root / "forum")), [])  # nothing was written
 
+    async def test_the_items_signal_sync_before_the_envelope_that_lists_them(self) -> None:
+        # spec rule 3 (Attachments): the writer signals `sync` after the attachments and before
+        # the envelope that lists them. A recording provider stands in for the agent's: each
+        # `notify()` snapshots the forum and the peer's inbox, in the writer's thread.
+        signals: list[tuple[list[str], list[str]]] = []
+        forum = self.root / "forum"
+        peer_inbox = self.peer_inbox
+
+        class Recorder:
+            fsync = False
+            delay_ms = 0
+
+            def notify(self) -> None:
+                items = (
+                    sorted(p.relative_to(forum).as_posix() for p in forum.rglob("*") if p.is_file())
+                    if forum.is_dir()
+                    else []
+                )
+                signals.append((items, sorted(os.listdir(peer_inbox))))
+
+            async def flush(self) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+        self.ctx.sync = Recorder()
+        a = self.root / "a.txt"
+        a.write_text("alpha", encoding="utf-8")
+        b = self.root / "n.txt"
+        b.write_text("beta", encoding="utf-8")
+        t = asyncio.create_task(
+            self.requestor.request(
+                "summarizer",
+                "summarize",
+                {"text": "x"},
+                timeout=0,
+                attachments=[
+                    str(a),
+                    Attachment(name="out/n.txt", path=b),
+                    Attachment(name="gen.txt", data=lambda: b"gen"),
+                ],
+            )
+        )
+        rid = await self._one_request_rid()
+        req = read_envelope(self.peer_inbox, rid)
+        names = [f"{rid}.req/a.txt", f"{rid}.req/out/n.txt", f"{rid}.req/gen.txt"]
+        self.assertEqual(req["request"]["attachments"], names)
+        await write_response(self.peer_inbox, req)
+        outcome = await asyncio.wait_for(t, WAKE)
+        self.assertEqual(outcome.final_status, "confirmed")
+        # one signal per item write, in list order, and one more for the envelope: the first four
+        # are the rule's. The confirmation (B4) writes through the same provider after the response.
+        self.assertGreaterEqual(len(signals), 4)
+        for i, name in enumerate(names):
+            items, peer = signals[i]
+            self.assertIn(name, items, f"the item's signal comes before its own file: {name}")
+            self.assertEqual(
+                peer, [], f"the envelope is already at the peer when {name} is signalled"
+            )
+        items, peer = signals[3]
+        self.assertEqual(peer, [f"{rid}.json"], "the envelope's own signal is the last of them")
+        for name in names:
+            self.assertIn(name, items, f"the envelope's signal is before its own item: {name}")
+
 
 class B2Test(RequestorTestCase):
     async def test_b2_wakes_on_the_response_file_and_confirms(self) -> None:
