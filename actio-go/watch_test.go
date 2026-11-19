@@ -344,14 +344,19 @@ func TestWatchRealOverflowWakesEverySubscriber(t *testing.T) {
 			limit = n
 		}
 	}
-	// The flood's size. fsnotify reads up to 4 096 events into its own buffer in one read() before it
-	// blocks on the unbuffered Events send (on Linux that channel has no buffer at all), so a small
-	// margin over the queue limit can be eaten by a single read: the kernel queue never fills, no
-	// IN_Q_OVERFLOW is queued, the overflow's wake of everyone never fires, and the other folder's leg
-	// waits out its whole bound for a wake that was never produced. Measured at the old margin of 1 000:
-	// 4 of 150 group iterations delivered every event of the flood and saw no overflow at all. The margin
-	// is three read buffers, derived from the limit so another machine's limit still overflows: measured,
-	// an overflow in 150 of 150 iterations.
+	// The flood's size, and the premise it rests on. fsnotify v1.10.1 reads up to 4 096 inotify events
+	// into one buffer per read() (backend_inotify.go: var buf [unix.SizeofInotifyEvent * 4096]byte,
+	// so 4 096 events at most, fewer when names are present) before it blocks sending them to the
+	// unbuffered Events channel, so a small margin over the queue limit can be eaten by a single read:
+	// the kernel queue never fills, no IN_Q_OVERFLOW is queued, the overflow's wake of everyone never
+	// fires, and the other folder's leg waits out its whole bound for a wake that was never produced.
+	// That premise can break this row but cannot make it lie: if fsnotify absorbs the flood the leg
+	// fails, it does not pass. At the old margin of 1 000 the row fails about once in a hundred group
+	// iterations, and *why* those iterations fail is an inference, not a measurement: the instrumented
+	// run at that margin left no log behind. The experiment that would settle it: counters behind the
+	// watcher's error hook, the old margin, a long bound, run until it fails, and read the failing
+	// iteration's overflow count. The margin here is three read buffers, derived from the limit so
+	// another machine's limit still overflows: with counters, an overflow in 150 of 150 iterations.
 	overflowFlood := limit + 3*4096
 	t.Logf("inotify queue limit: %d, flood: %d", limit, overflowFlood)
 
@@ -399,7 +404,9 @@ func TestWatchRealOverflowWakesEverySubscriber(t *testing.T) {
 	case <-s2.lost():
 		t.Fatal("an overflow was reported as a loss, for the other folder")
 	case <-time.After(overflowWakeBound):
-		t.Error("the overflow did not reach every subscriber")
+		t.Error("the overflow did not reach every subscriber: either the overflow no longer wakes every " +
+			"subscriber, or no IN_Q_OVERFLOW was queued at all because fsnotify v1.10.1's per-read buffer " +
+			"of 4 096 events absorbed the flood. Raise overflowFlood's margin, not this bound.")
 	}
 
 	// A scan after the overflow sees every file that was written: the "first" file plus the flood.
