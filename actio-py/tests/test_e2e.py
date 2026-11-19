@@ -29,12 +29,14 @@ from actio import (
     ActioAgent,
     ActioConfig,
     Attachment,
+    AttachmentsInfo,
     Capability,
     CapabilityContext,
     CapabilityHandler,
     CommandContext,
     DiariumRead,
     RequestOutcome,
+    copy_attachments_to,
     load_config,
     read_diarium,
 )
@@ -61,6 +63,11 @@ SCAN_SETTLE = 3.0  # E11: the window a malformed file is left to the watcher bef
 # A stale view: 30 s of `nuntium_debounce` keeps a view from rescan, so a row can act on what the
 # last scan saw while the tree has moved (E2's phantom, E3's 100, E5's and E9's stopped peer).
 STALE_VIEW_DEBOUNCE = 30.0
+
+STOP_MARGIN = 5.0  # T15: the named margin over `stop_grace` for the stop's own return
+STOP_LEAD = (
+    0.2  # T15: the sequencing gap between starting `stop()` and releasing the parked handler
+)
 
 
 def iso_now() -> str:
@@ -159,6 +166,12 @@ CANCELREAD = cap("cancelread", _EMPTY_PARAMS, _OK_RESULT)
 # `pubatt` publishes the answer's own file (I5) and then parks until the exchange ends.
 PUBATT = cap("pubatt", _EMPTY_PARAMS, _OK_RESULT)
 
+# `pub2` publishes the answer's two files (I5) and answers at once: the callback's rows.
+PUB2 = cap("pub2", _EMPTY_PARAMS, _OK_RESULT)
+
+# `pubpark` publishes the answer's file (I5), announces, and parks: the response is unwritten.
+PUBPARK = cap("pubpark", _EMPTY_PARAMS, _OK_RESULT)
+
 REPORT = b"the answer's own file"
 
 
@@ -201,6 +214,36 @@ def make_publisher(park: asyncio.Event) -> CapabilityHandler:
         return {"ok": True}
 
     return publish_park
+
+
+def make_two_publisher() -> CapabilityHandler:
+    """Publish `out/a.txt` and `out/b.txt` (I5) and answer at once."""
+
+    async def pub2(params: Any, ctx: CapabilityContext) -> dict[str, Any]:
+        await ctx.publish_attachment(Attachment(name="out/a.txt", data=b"A"))
+        await ctx.publish_attachment(Attachment(name="out/b.txt", data=b"B"))
+        return {"ok": True}
+
+    return pub2
+
+
+def make_publisher_parker(
+    started: asyncio.Event,
+    park: asyncio.Event,
+    files: tuple[tuple[str, bytes], ...],
+) -> CapabilityHandler:
+    """Publish the given files (I5), announce the start, and park until released: the
+    request file stays in the inbox until the row has read it, and the response is
+    unwritten until the row lets it go."""
+
+    async def pub_park(params: Any, ctx: CapabilityContext) -> dict[str, Any]:
+        for name, data in files:
+            await ctx.publish_attachment(Attachment(name=name, data=data))
+        started.set()
+        await park.wait()
+        return {"ok": True}
+
+    return pub_park
 
 
 async def echo_handler(params: Any, ctx: CapabilityContext) -> dict[str, Any]:
@@ -646,10 +689,21 @@ class E2ETest(ActioTestCase):
         self.assertEqual(
             self._finals(sent, "outreq", rid), want_out, f"{sender}'s `outreq` finals for {rid}"
         )
-        # (d) attachments are cleaned per *Envelope lifecycle*
+        # (d) attachments are cleaned per *Envelope lifecycle*. The archive's deletions run after
+        # its inbox pass, so the row waits for the forum artefacts it asserts on
         for name in attachments:
+            folder = root / "forum" / name
+
+            def removed(target: Path = folder) -> bool:
+                return not target.exists()
+
+            await until(
+                f"the archive to remove the attachment {name!r} from the forum",
+                removed,
+                SETTLE,
+            )
             self.assertFalse(
-                (root / "forum" / name).exists(),
+                folder.exists(),
                 f"the attachment {name!r} is still in the forum after the exchange",
             )
         # The recorder ran through the archive, so (a) saw every file; it is stopped here
@@ -2310,4 +2364,243 @@ class E2ETest(ActioTestCase):
             in_final="cancelled",
             out_final="cancelled",
             attachments=(f"{rid}.res/out/report.txt",),
+        )
+
+    # --- the callback's rows: A2's order, A4's containment, A5's non-blocking, A6's stop, A8's copy
+
+    async def test_the_callback_fires_once_with_the_response_paths_before_the_confirmation(
+        self,
+    ) -> None:
+        """D-25 (T7): `on_attachments` fires exactly once, with the captured response's
+        attachment paths (A7's list, as forum paths), and strictly before the confirmation
+        is written (A2) — the confirmation has not appeared in the destination's inbox when
+        the callback runs (read off the recorder's record, not the file: the archive deletes
+        the file a beat after it lands), and the recorder saw it land once the outcome
+        resolves."""
+        root = self.enterContext(actio_tree())
+        started = asyncio.Event()
+        park = asyncio.Event()
+        handlers = {
+            "pub2": make_publisher_parker(started, park, (("out/a.txt", b"A"), ("out/b.txt", b"B")))
+        }
+        alpha, beta = await self.pair(root, handlers=handlers, caps={**STANDARD_CAPS, "pub2": PUB2})
+        rec = InboxRecorder(root / BETA / "inbox")
+        rec.start()
+        self.addAsyncCleanup(rec.stop)
+        rid_box: list[str] = []
+        calls: list[tuple[list[str], list[str]]] = []
+
+        async def cb(paths: list[str], info: AttachmentsInfo) -> None:
+            # A2 is read off the recorder, not the file: the con is a kernel event the
+            # recorder keeps even after the archive deletes the file a beat after it lands
+            loop = asyncio.get_running_loop()
+            t0 = loop.time()
+            seen = rec.appeared(rid_box[0])
+            while "con" not in seen and loop.time() - t0 < 0.02:
+                await asyncio.sleep(0.005)
+                seen = rec.appeared(rid_box[0])
+            calls.append((list(paths), seen))
+
+        call = asyncio.ensure_future(alpha.request(BETA, "pub2", {}, on_attachments=cb))
+        rid = await self._rid_of(root, BETA, CALL_BOUND)
+        rid_box.append(rid)
+        await until("the handler to park", lambda: started.is_set(), CALL_BOUND)
+        park.set()  # the request file is read; the response may go
+        out = await bounded(call, CALL_BOUND, "the confirmed outcome")
+        self.assertEqual(out.final_status, "confirmed")
+        self.assertEqual(out.attachments, [f"{rid}.res/out/a.txt", f"{rid}.res/out/b.txt"])
+        self.assertEqual(len(calls), 1, "the callback fires once, not per attachment")
+        paths, seen_at_cb = calls[0]
+        self.assertEqual(
+            paths,
+            [str(root / "forum" / n) for n in out.attachments],
+            "the callback gets the response's attachment paths, in order",
+        )
+        self.assertNotIn(
+            "con", seen_at_cb, "the confirmation has not appeared when the callback runs (A2)"
+        )
+        await self.assert_exchange(
+            root,
+            ALPHA,
+            BETA,
+            rid,
+            rec,
+            inbox_order=("req", "res", "con"),
+            in_final="confirmed",
+            out_final="confirmed",
+            attachments=(f"{rid}.res/out/a.txt", f"{rid}.res/out/b.txt"),
+        )
+
+    async def test_a_raising_callback_sets_the_outcomes_error_and_the_exchange_still_confirms(
+        self,
+    ) -> None:
+        """D-25 (T8): a callback that raises is contained (A4): the outcome carries its
+        message as `attachments_error`, the diarium keeps the failure, and the exchange
+        still confirms — the con is written and the archive runs."""
+        root = self.enterContext(actio_tree())
+        started = asyncio.Event()
+        park = asyncio.Event()
+        handlers = {
+            "pub2": make_publisher_parker(started, park, (("out/a.txt", b"A"), ("out/b.txt", b"B")))
+        }
+        alpha, beta = await self.pair(root, handlers=handlers, caps={**STANDARD_CAPS, "pub2": PUB2})
+        rec = InboxRecorder(root / BETA / "inbox")
+        rec.start()
+        self.addAsyncCleanup(rec.stop)
+
+        async def cb(paths: list[str], info: AttachmentsInfo) -> None:
+            raise RuntimeError("the callback's own failure")
+
+        call = asyncio.ensure_future(alpha.request(BETA, "pub2", {}, on_attachments=cb))
+        rid = await self._rid_of(root, BETA, CALL_BOUND)
+        await until("the handler to park", lambda: started.is_set(), CALL_BOUND)
+        park.set()  # the request file is read; the response may go
+        out = await bounded(call, CALL_BOUND, "the confirmed outcome")
+        self.assertEqual(
+            out.final_status, "confirmed", "the exchange confirms despite the callback"
+        )
+        self.assertEqual(out.attachments, [f"{rid}.res/out/a.txt", f"{rid}.res/out/b.txt"])
+        self.assertIn("the callback's own failure", out.attachments_error or "")
+        sent = await read_diarium(str(root / ALPHA))
+        self.assertTrue(
+            any(
+                e["event"] == "log"
+                and str(e["event_data"]).startswith(f"attachments callback of {rid} failed")
+                for e in sent.lines
+            ),
+            "the diarium keeps the callback's failure",
+        )
+        await self.assert_exchange(
+            root,
+            ALPHA,
+            BETA,
+            rid,
+            rec,
+            inbox_order=("req", "res", "con"),
+            in_final="confirmed",
+            out_final="confirmed",
+            attachments=(f"{rid}.res/out/a.txt", f"{rid}.res/out/b.txt"),
+        )
+
+    async def test_a_running_callback_does_not_block_the_other_exchanges(self) -> None:
+        """D-25 (T14): while one exchange's callback runs (A5), the requestor's other
+        exchange completes — it gets its answer and its confirmation before the row
+        releases the first callback, which is still parked when the second outcome lands."""
+        root = self.enterContext(actio_tree())
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls: list[list[str]] = []
+
+        async def cb(paths: list[str], info: AttachmentsInfo) -> None:
+            started.set()
+            calls.append(list(paths))
+            await release.wait()
+
+        handlers = {"pub2": make_two_publisher(), "echo": echo_handler}
+        alpha, beta = await self.pair(root, handlers=handlers, caps={**STANDARD_CAPS, "pub2": PUB2})
+        call1 = asyncio.ensure_future(alpha.request(BETA, "pub2", {}, on_attachments=cb))
+        call2 = asyncio.ensure_future(alpha.request(BETA, "echo", {"text": "x"}))
+        await until("the first callback to start (A5)", lambda: started.is_set(), CALL_BOUND)
+        out2 = await bounded(
+            call2, CALL_BOUND, "the other exchange's outcome while the callback runs"
+        )
+        self.assertEqual(out2.final_status, "confirmed")
+        self.assertFalse(
+            release.is_set(), "the other exchange completed while the callback was still parked"
+        )
+        release.set()
+        out1 = await bounded(call1, CALL_BOUND, "the first exchange's outcome")
+        self.assertEqual(out1.final_status, "confirmed")
+        self.assertEqual(len(calls), 1, "the first callback ran, once")
+
+    async def test_a_stop_finds_a_running_callback_and_sets_its_deadline(self) -> None:
+        """D-25 (T15 a,b): a stop that finds the callback running sets its deadline (A6);
+        the callback finishes, and the stop returns within `stop_grace` plus the named
+        margin. Not measured here (T15 d): a callback that ignores its deadline is the
+        caller's business, not the library's — the signal is owed, the obedience is not."""
+        root = self.enterContext(actio_tree())
+        started = asyncio.Event()
+        saw_deadline: list[bool] = []
+        handlers = {"pub2": make_two_publisher()}
+        caps = {**STANDARD_CAPS, "pub2": PUB2}
+        # `confirm_timeout` 30 s keeps the A3 deadline (`res.ts + confirm_timeout - 15 s`)
+        # in the future when the callback starts, so the set the callback sees is the
+        # stop's (A6), not a deadline that has already passed
+        alpha = self.make_agent(
+            root, ALPHA, handlers=handlers, caps=caps, stop_grace=2.0, confirm_timeout=30.0
+        )
+        beta = self.make_agent(
+            root,
+            BETA,
+            accepts=[ALPHA],
+            handlers=handlers,
+            caps=caps,
+            stop_grace=2.0,
+            confirm_timeout=30.0,
+        )
+        await bounded(beta.start(), START_BOUND, "beta's start")
+        await bounded(alpha.start(), START_BOUND, "alpha's start")
+        await until(f"{ALPHA}'s view to gain {BETA}", lambda: BETA in alpha.agmen(), SETTLE)
+
+        async def cb(paths: list[str], info: AttachmentsInfo) -> None:
+            started.set()
+            while not info.deadline.is_set():
+                await asyncio.sleep(0.05)
+            saw_deadline.append(True)
+
+        call = asyncio.ensure_future(alpha.request(BETA, "pub2", {}, on_attachments=cb))
+        await until("the callback to start", lambda: started.is_set(), CALL_BOUND)
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        await bounded(alpha.stop(), 2.0 + STOP_MARGIN, "alpha's stop")
+        elapsed = loop.time() - t0
+        self.assertLess(
+            elapsed, 2.0 + STOP_MARGIN, "the stop returns within stop_grace plus the margin"
+        )
+        self.assertEqual(saw_deadline, [True], "the running callback saw its deadline set")
+        out = await bounded(call, CALL_BOUND, "the exchange's outcome")
+        self.assertEqual(out.final_status, "confirmed")
+
+    async def test_copy_attachments_to_keeps_the_files_beyond_the_cleanup(self) -> None:
+        """D-25 (T16): `copy_attachments_to`'s ready callback (A8) copies each attachment
+        to the user's directory; the cleanup takes the forum's files and the `<rid>.res/`
+        folder, and the copies survive."""
+        root = self.enterContext(actio_tree())
+        keep = root / "keep"
+        started = asyncio.Event()
+        park = asyncio.Event()
+        handlers = {
+            "pub2": make_publisher_parker(started, park, (("out/a.txt", b"A"), ("out/b.txt", b"B")))
+        }
+        alpha, beta = await self.pair(root, handlers=handlers, caps={**STANDARD_CAPS, "pub2": PUB2})
+        rec = InboxRecorder(root / BETA / "inbox")
+        rec.start()
+        self.addAsyncCleanup(rec.stop)
+        call = asyncio.ensure_future(
+            alpha.request(BETA, "pub2", {}, on_attachments=copy_attachments_to(keep))
+        )
+        rid = await self._rid_of(root, BETA, CALL_BOUND)
+        await until("the handler to park", lambda: started.is_set(), CALL_BOUND)
+        park.set()  # the request file is read; the response may go
+        out = await bounded(call, CALL_BOUND, "the confirmed outcome")
+        self.assertEqual(out.final_status, "confirmed")
+        await until(
+            "the archive to remove the published folder",
+            lambda: not (root / "forum" / f"{rid}.res").exists(),
+            SETTLE,
+        )
+        for name, data in (("out/a.txt", b"A"), ("out/b.txt", b"B")):
+            copy = keep / rid / f"{rid}.res" / name
+            self.assertTrue(copy.exists(), f"the copy {name!r} survives the cleanup")
+            self.assertEqual(copy.read_bytes(), data, f"the copy {name!r} is the file's bytes")
+        await self.assert_exchange(
+            root,
+            ALPHA,
+            BETA,
+            rid,
+            rec,
+            inbox_order=("req", "res", "con"),
+            in_final="confirmed",
+            out_final="confirmed",
+            attachments=(f"{rid}.res/out/a.txt", f"{rid}.res/out/b.txt"),
         )

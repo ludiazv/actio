@@ -522,6 +522,153 @@ class OutsideConsumerTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(src.exists(), "the source file survives the copy")
 
+    async def test_the_callback_fires_once_with_the_response_paths_before_the_confirmation(
+        self,
+    ) -> None:
+        """D-25 (T7) through the public surface: `on_attachments` fires exactly once, with
+        the captured response's attachment paths (A7's list, as forum paths), and strictly
+        before the confirmation is written (A2) — the con file is not in the destination's
+        inbox when the callback runs, and the confirmation is in the diarium record once
+        the outcome resolves."""
+        root = Path(tempfile.mkdtemp(prefix="actio-api-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        config = actio.load_config(root=str(root), sync="none")
+        pub2: dict[str, Any] = {
+            "name": "pub2",
+            "description": "publishes two answer files",
+            "parameters": {"type": "object", "properties": {}},
+            "actio": {
+                "result": {
+                    "type": "object",
+                    "properties": {"ok": {"type": "boolean"}},
+                    "required": ["ok"],
+                }
+            },
+        }
+
+        released = asyncio.Event()
+
+        async def pub2_handler(params: Any, ctx: actio.CapabilityContext) -> dict[str, Any]:
+            await ctx.publish_attachment(actio.Attachment(name="out/a.txt", data=b"A"))
+            await ctx.publish_attachment(actio.Attachment(name="out/b.txt", data=b"B"))
+            await released.wait()  # park: the request file stays until the row reads it
+            return {"ok": True}
+
+        beta = self._agent(root, "beta", accepts=["alpha"], config=config)
+        beta.capability(cast("actio.Capability", pub2), pub2_handler)
+        alpha = self._agent(root, "alpha", accepts=[], config=config)
+        self.addAsyncCleanup(beta.stop)
+        self.addAsyncCleanup(alpha.stop)
+        await asyncio.wait_for(beta.start(), self.BOUND)
+        await asyncio.wait_for(alpha.start(), self.BOUND)
+        await self._until("alpha's view to gain beta", lambda: "beta" in alpha.agmen())
+
+        rid_box: list[str] = []
+        calls: list[tuple[list[str], bool]] = []
+
+        async def cb(paths: list[str], info: actio.AttachmentsInfo) -> None:
+            con = root / "beta" / "inbox" / f"{rid_box[0]}.con.json"
+            calls.append((list(paths), con.exists()))
+
+        call = asyncio.create_task(alpha.request("beta", "pub2", {}, on_attachments=cb))
+        inbox = root / "beta" / "inbox"
+        await self._until(
+            "the request file in beta's inbox",
+            lambda: any(n.endswith(".json") and n.count(".") == 1 for n in os.listdir(inbox)),
+        )
+        rid = next(
+            n[: -len(".json")]
+            for n in os.listdir(inbox)
+            if n.endswith(".json") and n.count(".") == 1
+        )
+        rid_box.append(rid)
+        released.set()  # the request file is read; the response may go
+        out = await asyncio.wait_for(call, self.BOUND)
+        self.assertEqual(out.final_status, "confirmed")
+        self.assertEqual(out.attachments, [f"{rid}.res/out/a.txt", f"{rid}.res/out/b.txt"])
+        self.assertEqual(len(calls), 1, "the callback fires once, not per attachment")
+        paths, con_at_cb = calls[0]
+        self.assertEqual(
+            paths,
+            [str(root / "forum" / n) for n in out.attachments],
+            "the callback gets the response's attachment paths, in order",
+        )
+        self.assertFalse(con_at_cb, "the confirmation is not written when the callback runs")
+        sent = await actio.read_diarium(str(root / "alpha"))
+        finals = [
+            e
+            for e in sent.lines
+            if e["event"] == "outreq"
+            and cast("dict[str, Any]", e["event_data"])["req"]["rid"] == rid
+        ]
+        self.assertEqual(len(finals), 1, "the exchange's outreq line is down")
+        record = cast("dict[str, Any]", finals[0]["event_data"])
+        self.assertEqual(record["final_status"], "confirmed")
+        self.assertIsNotNone(record["con"], "the confirmation is written, after the callback")
+
+    async def test_copy_attachments_to_keeps_the_files_beyond_the_cleanup(self) -> None:
+        """D-25 (T16) through the public surface: `copy_attachments_to`'s ready callback
+        (A8) copies each attachment to the user's directory; the cleanup takes the
+        forum's files and the `<rid>.res/` folder, and the copies survive."""
+        root = Path(tempfile.mkdtemp(prefix="actio-api-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        config = actio.load_config(root=str(root), sync="none")
+        pub2: dict[str, Any] = {
+            "name": "pub2",
+            "description": "publishes two answer files",
+            "parameters": {"type": "object", "properties": {}},
+            "actio": {
+                "result": {
+                    "type": "object",
+                    "properties": {"ok": {"type": "boolean"}},
+                    "required": ["ok"],
+                }
+            },
+        }
+
+        released = asyncio.Event()
+
+        async def pub2_handler(params: Any, ctx: actio.CapabilityContext) -> dict[str, Any]:
+            await ctx.publish_attachment(actio.Attachment(name="out/a.txt", data=b"A"))
+            await ctx.publish_attachment(actio.Attachment(name="out/b.txt", data=b"B"))
+            await released.wait()  # park: the request file stays until the row reads it
+            return {"ok": True}
+
+        beta = self._agent(root, "beta", accepts=["alpha"], config=config)
+        beta.capability(cast("actio.Capability", pub2), pub2_handler)
+        alpha = self._agent(root, "alpha", accepts=[], config=config)
+        self.addAsyncCleanup(beta.stop)
+        self.addAsyncCleanup(alpha.stop)
+        await asyncio.wait_for(beta.start(), self.BOUND)
+        await asyncio.wait_for(alpha.start(), self.BOUND)
+        await self._until("alpha's view to gain beta", lambda: "beta" in alpha.agmen())
+
+        keep = root / "keep"
+        call = asyncio.create_task(
+            alpha.request("beta", "pub2", {}, on_attachments=actio.copy_attachments_to(keep))
+        )
+        inbox = root / "beta" / "inbox"
+        await self._until(
+            "the request file in beta's inbox",
+            lambda: any(n.endswith(".json") and n.count(".") == 1 for n in os.listdir(inbox)),
+        )
+        rid = next(
+            n[: -len(".json")]
+            for n in os.listdir(inbox)
+            if n.endswith(".json") and n.count(".") == 1
+        )
+        released.set()  # the request file is read; the response may go
+        out = await asyncio.wait_for(call, self.BOUND)
+        self.assertEqual(out.final_status, "confirmed")
+        await self._until(
+            "the forum's published folder to leave",
+            lambda: not (root / "forum" / f"{rid}.res").exists(),
+        )
+        for name, data in (("out/a.txt", b"A"), ("out/b.txt", b"B")):
+            copy = keep / rid / f"{rid}.res" / name
+            self.assertTrue(copy.exists(), f"the copy {name!r} survives the cleanup")
+            self.assertEqual(copy.read_bytes(), data, f"the copy {name!r} is the file's bytes")
+
 
 if __name__ == "__main__":
     unittest.main()
