@@ -122,15 +122,16 @@ The agent object:
 | `on_command(name, handler)` | register a command handler (`stop`, `restart`, `enable`, `ping`, and your own) |
 | `on_event(handler)` | observe `StatusEvent`, `AnnounceEvent`, `InreqEvent`, `OutreqEvent`, `LogEvent`, `IgnoredEvent` |
 | `start()` / `stop(force=…)` | the lifecycle; `stop` is the receiver's own D-9 order |
-| `wait_stopped()` | return once the agent has stopped, by command or by `fail` |
+| `wait_stopped()` | return once the agent has stopped for good: `stop()`, a `stop` command, or a restart that fails to start (a successful restart does not end it; `fail` does not either) |
 | `async with ActioAgent(config) as agent:` | start and stop, including on an exception |
 | `agmen()` / `refresh()` | the callable peers, and a forced discovery scan |
 | `request(dst, name, params, timeout=…, attachments=…, on_attachments=…, cancel=…)` | lane B: a request, and its `RequestOutcome` |
 | `command(dst, name, params)` | lane D: a command, returning its `rid` |
-| `fail(message)` | stop because of an unrecoverable error, after a `status.json` of `error` |
+| `fail(message)` | report an unrecoverable error: `status.json` becomes `error` and the agent re-announces. The agent is not stopped: it stays in `error`, still running, until `stop()` |
 
 Module functions: `load_config()`, `scan()`, `health()`, `check_params()`, `read_diarium()`.
-Exceptions: `ActioError` (a handler's refusal, `code >= 1000`), `ActioCallError` (the callability
+Exceptions: `ActioError` (a handler's refusal, `code >= 1000`; a code below that raises `ValueError`
+at the raise site), `ActioCallError` (the callability
 rules refused it before anything was written), `ActioResultError` (the peer's answer broke its own
 declared `result` schema).
 
@@ -180,7 +181,7 @@ choice is what the code is doing.
 | **D-12** | Result schema: a non-error response whose `result` breaks the peer's declared `result` schema ends as `ActioResultError` in the caller. An error response is the peer's answer, not our bug. |
 | **D-13** | The confirmation guard: the requestor checks that the request still exists before writing its confirmation, because the receiver may have archived it. |
 | **D-14** | Encrypted bodies: the core profile writes and reads plaintext envelopes. The protocol's encryption fields are accepted where the schema allows them and are never produced here. |
-| **D-15** | Malformed files are reported, never raised and never silent. A rejection reason is one line of at most 200 characters, built from the path and the schema and never from the peer's value: `(root) missing 'rid', 'src'`, `/status must be one of 'inactive', 'idle'`, `/code must be of type integer`, otherwise `/src fails 'maxLength'`. A path segment can be a peer's key, so it is escaped. The wording is by context: an inbox file that is not JSON says `malformed JSON: <the parser's error>`, an unparsable publication in a scan and an unparsable diarium line say `not valid JSON`, flat. `unreadable: <error>` is ours, because the reference has no counterpart for it. |
+| **D-15** | Malformed files are reported, never raised and never silent. A rejection reason is one line of at most 200 characters, built from the path and the schema and never from the peer's value: `(root) missing 'rid', 'src'`, `/status must be one of 'inactive', 'idle'`, `/code must be of type integer`, otherwise `/src fails 'maxLength'`. A path segment can be a peer's key, so it is escaped. The wording is by context: an inbox file that is not JSON says `malformed JSON: <the parser's error>`, an unparsable publication in a scan and an unparsable diarium line say `not valid JSON`, flat. |
 | **D-16** | Housekeeping, and the attachments' removal: removing a file or folder that is already gone is not an error; the requestor removes the request attachments it wrote when its exchange settles, whatever the final status (`confirmed`, `cancelled` or `abandoned`), after the `outreq` line and the confirmation, in B5's order — each `<rid>.req/<name>`, then the folders those names created, deepest first, then `<rid>.req/`; the receiver's archive removes the response attachments its exchange published; it removes by name, never by listing, so a foreign file is never touched; the one case that leaves files is a B1 whose envelope write is torn with the request possibly already at the peer, where the items stay for the peer to read and nothing removes them later. |
 | **D-17** | `nuntium`: any change under the root's `nuntium/` schedules one debounced full scan, so a peer that starts later is found without anyone calling `refresh()`. |
 | **D-18** | Watching the destination (`B2`): an exchange subscribes to the destination's inbox on the agent's one watcher *before* writing its request, then loops — clear the wake flag, look for its own `<rid>.res.json`, then wait on the flag, the timer, the cancellation and its own task. Whoever owns the exchange when the caller is cancelled keeps that subscription, so the exchange can still finish in the background. `actio-go` learned this the hard way; the reference keeps a per-destination subscription instead. |
@@ -197,7 +198,8 @@ choice is what the code is doing.
 ## Differences from `actio-ts`
 
 These are the places where reading the reference will not predict this implementation. Everything
-not listed here is "as `actio-ts`", and `CONFORMANCE.md` states each rule with the row that proves it.
+not listed here is "as `actio-ts`" at `11504dd`, and `CONFORMANCE.md` states each rule with the row
+that proves it.
 
 - **The regex dialect and strict-mode limits.** Schema `pattern` keywords are evaluated by Python's
   `re`, not JavaScript's; a pattern using JS-only syntax is a registration error rather than a
@@ -213,29 +215,12 @@ not listed here is "as `actio-ts`", and `CONFORMANCE.md` states each rule with t
 - **The watcher's audit tick.** One `watchdog` observer per agent can miss an event, so a periodic
   audit re-checks the folders it should have seen. The reference leans on `fs.watch`.
 - **The wording of rejection reasons** is `D-15`'s: one line, built from path and schema, never from
-  a value. `unreadable: …` and the strict-UTF-8 case below have no counterpart in the reference, so
-  those reason strings stay as they are here.
-- **`ActioError` below 1000 raises `ValueError`** at the raise site. The protocol's refusal codes are
-  100–108 and belong to the receiver, so a handler that names one has a bug; the reference does not
-  check.
-- **Strict UTF-8.** A file that is not valid UTF-8 is unparsable: a publication is ignored with the
-  reference's reason, an inbox file with the inbox's. The reference substitutes U+FFFD and hands the
-  mangled text to the parser.
-- **A handler that will not stop is left.** After `stop_grace` the stop moves on and the task is
-  abandoned; it is the one thing that can still be armed after `stop()` returns.
+  a value; the reference's reasons are the schema library's own wording.
+- **A handler that will not stop is left.** The reference aborts the work of an exchange when its
+  stop reaches it; here the stop waits `stop_grace`, then moves on and the task is abandoned — the
+  one thing that can still be armed after `stop()` returns.
 - **Two named thread pools:** asyncio's default executor, and `actio-io` (`_files.py`) for the file
   layer's reads and writes. The pool is the one piece of module state in the package.
-- **Restart's delay is clamped** to 60 seconds whatever the command asked for.
-- **`D-24`'s line before file:** the `announce` diarium entry is on disk before the `nuntium` signal
-  that announces it.
-- **Duplicate attachment basenames are refused** where the reference lets two attachments collide in
-  `forum`.
-- **A response attachment stays valid until the confirmation.** The exchange owns it until its
-  confirmation arrives or times out; the reference sweeps it at the same moment it archives.
-- **At `stop`, an answered exchange waits for its confirmation.** Up to `stop_grace`, the archive is
-  held so the caller can read and confirm the answer (`D-9`); the reference archives as soon as the
-  stop reaches that phase, which leaves a caller whose read was in flight with an archived exchange
-  and a `dropped` answer it cannot confirm.
 
 ---
 
