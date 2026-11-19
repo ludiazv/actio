@@ -2263,6 +2263,150 @@ func TestAgentStopCommandShrunkGrace(t *testing.T) {
 	}
 }
 
+// TestAgentStopCommandIntoItsBound: a real stop command runs into the command's bound. The stop
+// command's handler ignores its own context by design — the receiver's context dies with the
+// stop, so the stop runs on its own bound context, the protocol's grace plus the stop's own 30 s.
+// With a tick stuck on the publication mutex, the stop's heartbeat wait runs that bound all the
+// way: the command lane returns with the deadline, not before, not after. The outbound half: a
+// completing stop command abandons the in-flight outbound exchange, and its outreq line lands in
+// the diarium before the stop's C1 (the inactive status), as in TS.
+func TestAgentStopCommandIntoItsBound(t *testing.T) {
+	t.Run("lane_returns_at_the_command_bound", func(t *testing.T) {
+		const stopGrace = 1 * time.Second
+		const bound = stopGrace + 30*time.Second // the command bound for this StopGrace
+		const laneBound = bound + 15*time.Second // the named bound for this leg
+		root := t.TempDir()
+		a := newTestAgent(t, root, "alpha", func(o *Options) {
+			o.AcceptsCommandsFrom = []string{"beta"}
+			o.Config.StopGrace = stopGrace
+			o.Config.HeartbeatInterval = 10 * time.Millisecond
+		})
+		b := newTestAgent(t, root, "beta", nil)
+		var mu sync.Mutex
+		var events []Event
+		a.OnEvent(func(e Event) {
+			mu.Lock()
+			events = append(events, e)
+			mu.Unlock()
+		})
+		if err := a.Start(startCtx(t)); err != nil {
+			t.Fatalf("Start(alpha): %v", err)
+		}
+		if err := b.Start(startCtx(t)); err != nil {
+			t.Fatalf("Start(beta): %v", err)
+		}
+		a.cur().pubMu.Lock() // a stuck publication: the next tick blocks on it, inside the heartbeat
+		time.Sleep(100 * time.Millisecond)
+		if _, err := b.Command(ctxN(5*time.Second), "alpha", "stop", map[string]any{"force": false}); err != nil {
+			t.Fatalf("Command(stop): %v", err)
+		}
+		got := make(chan string, 1)
+		go func() {
+			deadline := time.Now().Add(laneBound)
+			for time.Now().Before(deadline) {
+				mu.Lock()
+				for _, e := range events {
+					if le, ok := e.(LogEvent); ok && strings.HasPrefix(le.Message, `receiver: command "stop" from beta failed:`) {
+						mu.Unlock()
+						got <- le.Message
+						return
+					}
+				}
+				mu.Unlock()
+				time.Sleep(50 * time.Millisecond)
+			}
+			got <- ""
+		}()
+		msg := <-got
+		a.cur().pubMu.Unlock()
+		if msg == "" {
+			t.Fatalf("the stop command's lane did not return within %s: the command bound for StopGrace=%s is %s", laneBound, stopGrace, bound)
+		}
+		if !strings.Contains(msg, "context deadline exceeded") {
+			t.Fatalf("the lane returned with %q, want the command bound's deadline", msg)
+		}
+		// The stop failed at the bound: the agent is still running, and a plain Stop completes it.
+		if err := a.Stop(startCtx(t), StopOptions{}); err != nil {
+			t.Fatalf("the Stop after the bounded stop command: %v", err)
+		}
+		if got := statusState(t, root, "alpha"); got != "inactive" {
+			t.Errorf("status after the stop: %q, want inactive", got)
+		}
+	})
+
+	t.Run("abandoned_outreq_before_c1", func(t *testing.T) {
+		root := t.TempDir()
+		release := make(chan struct{})
+		defer close(release)
+		echo := Capability{
+			Name: "echo", Description: "echoes its parameters",
+			Parameters: json.RawMessage(`{"type":"object"}`),
+			Actio:      CapabilityActio{Result: json.RawMessage(`{"type":"object"}`)},
+		}
+		gamma := newTestAgent(t, root, "gamma", nil)
+		if err := gamma.Capability(echo, func(ctx context.Context, p json.RawMessage, c *CallContext) (any, error) {
+			<-release // the work outlives the stop: it never answers, so alpha's outbound is abandoned
+			return nil, nil
+		}); err != nil {
+			t.Fatalf("Capability: %v", err)
+		}
+		a := newTestAgent(t, root, "alpha", func(o *Options) {
+			o.AcceptsCommandsFrom = []string{"beta"}
+			o.Config.StopGrace = 1 * time.Second
+		})
+		b := newTestAgent(t, root, "beta", nil)
+		if err := gamma.Start(startCtx(t)); err != nil {
+			t.Fatalf("Start(gamma): %v", err)
+		}
+		if err := a.Start(startCtx(t)); err != nil {
+			t.Fatalf("Start(alpha): %v", err)
+		}
+		if err := b.Start(startCtx(t)); err != nil {
+			t.Fatalf("Start(beta): %v", err)
+		}
+		reqDone := make(chan struct{})
+		go func() {
+			defer close(reqDone)
+			_, _ = a.Request(context.Background(), "gamma", "echo", map[string]any{"in": "x"}, RequestOptions{Timeout: 30 * time.Second})
+		}()
+		waitFor(t, 10*time.Second, "alpha to be busy with the in-flight request", func() bool { return statusState(t, root, "alpha") == "busy" })
+		if _, err := b.Command(ctxN(5*time.Second), "alpha", "stop", map[string]any{"force": false}); err != nil {
+			t.Fatalf("Command(stop): %v", err)
+		}
+		waitFor(t, 15*time.Second, "Done to close after the stop command", func() bool { return doneOf(a) })
+		select {
+		case <-reqDone:
+		case <-time.After(5 * time.Second): // the named bound for the abandoned outbound's return
+			t.Fatal("the abandoned outbound never returned within 5s")
+		}
+		read, err := a.Diarium()
+		if err != nil {
+			t.Fatalf("Diarium: %v", err)
+		}
+		outreqIdx, c1Idx := -1, -1
+		for i, l := range read.Lines {
+			if l.Event == EventOutreq {
+				var env ExchangeEnvelopes
+				if json.Unmarshal(l.EventData, &env) == nil && env.FinalStatus == FinalAbandoned {
+					outreqIdx = i
+				}
+			}
+			if l.Event == EventStatus && string(l.EventData) == `"inactive"` {
+				c1Idx = i
+			}
+		}
+		if outreqIdx < 0 {
+			t.Fatal("no outreq line with final status abandoned in alpha's diarium")
+		}
+		if c1Idx < 0 {
+			t.Fatal("no inactive status line (C1) in alpha's diarium")
+		}
+		if outreqIdx >= c1Idx {
+			t.Fatalf("the abandoned outreq (line %d) is not before the C1 inactive (line %d): the stop's order is the outreq, then C1", outreqIdx, c1Idx)
+		}
+	})
+}
+
 // TestAgentE21OwnInboxLossFailsInOrder: a lost own inbox is D-22 — the LogEvent goes on the stream
 // first, then the agent fails (status → error), and the diarium keeps its log line. The fail comes
 // from the failWatch hook, not from an IgnoredEvent-matching hack.

@@ -743,7 +743,7 @@ func TestPvReasonHasNoFileURI(t *testing.T) {
 // The read path must hand back the json.RawMessage fields with the bytes exactly as the file
 // wrote them: the envelopes are stored as exchanged, and an audit that diffs a diarium envelope
 // against the inbox files byte-for-byte depends on it. The write path was always byte-exact; the
-// read path used to re-marshal the parsed document, and json.Marshal sorts every object's keys.
+// read path must not re-marshal the parsed document, and json.Marshal sorts every object's keys.
 
 // writtenRequestVector is the real request vector as one JSON document, its surrounding
 // whitespace removed. The diarium test compacts it further, because a diarium line is one line.

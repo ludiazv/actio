@@ -205,6 +205,35 @@ func TestWatchOwnerSeesEveryFileOnce(t *testing.T) {
 	}
 }
 
+// A subscribe of a folder that does not exist returns an error and arms nothing: the watcher's
+// folder table is unchanged, and no goroutine is left running. The one fsnotify watcher and its
+// one goroutine are the watcher's own, already running before the failed subscribe.
+func TestWatchSubscribeMissingFolderArmsNothing(t *testing.T) {
+	w, err := newWatcher()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.close()
+	before := runtime.NumGoroutine()
+	missing := filepath.Join(t.TempDir(), "no-such-folder")
+	s, err := w.subscribe(missing)
+	if err == nil {
+		t.Fatal("a subscribe of a folder that does not exist returned no error")
+	}
+	if s != nil {
+		t.Fatal("a failed subscribe returned a subscription")
+	}
+	w.mu.Lock()
+	folded := len(w.folders)
+	w.mu.Unlock()
+	if folded != 0 {
+		t.Fatalf("the folder table holds %d entries after a failed subscribe, want none", folded)
+	}
+	if got := runtime.NumGoroutine(); got != before {
+		t.Fatalf("goroutine count %d after the failed subscribe, want %d: nothing was armed", got, before)
+	}
+}
+
 // 200 requests at once to one inbox, half leaving without reading, under -race: nothing left
 // running, and one inotify instance for the whole watcher, from creation through 200 subscribers
 // to close (D-23).
