@@ -152,9 +152,9 @@ class _Exchange:
 
 class _CapabilityContext:
     """The per-request context a handler sees: `rid`, `src`, the cancel flag, the attachment names,
-    their absolute paths, and publish. The paths (H2) are in `forum`, in `attachments`' order, and
+    their absolute paths, and publish. The paths are in `forum`, in `attachments`' order, and
     are guaranteed until the handler returns, unless the request was cancelled; the library copies
-    nothing. `publish_attachment` (I5) takes one item and returns the name it wrote."""
+    nothing. `publish_attachment` takes one item and returns the name it wrote."""
 
     rid: str
     src: AgentId
@@ -571,7 +571,7 @@ class Receiver:
         return None
 
     async def _attachments_available(self, body: RequestBody) -> str | None:
-        # H1, at A0: every listed request attachment passes C1 and, once resolved (symlinks followed),
+        # At A0: every listed request attachment passes the containment rule and, once resolved (symlinks followed),
         # is a regular file inside `forum`; the first that is not is named in a 109, and the handler
         # is never called. A directory does not count, and a link that leads out of `forum` — through
         # the name's own folder or through the file — does not either.
@@ -925,7 +925,7 @@ class Receiver:
         for suffix in (".json", ".can.json", ".res.json", ".con.json"):
             await remove(os.path.join(self._inbox, ex.rid + suffix))
         if ex.attachments:
-            # C3: the response attachments this exchange published, then the folders under
+            # The response attachments this exchange published, then the folders under
             # `<rid>.res/`, then `<rid>.res/` — by name, never by listing. This runs for an exchange
             # answered with a cancellation or an error as well as a confirmed one.
             await remove_names(self._forum, ex.attachments)
@@ -964,8 +964,8 @@ class Receiver:
     # --- attachments --------------------------------------------------------------
 
     async def _publish_attachment(self, ex: _Exchange, item: AttachmentItem) -> str:
-        # I5: publish one response attachment to `forum/<rid>.res/<name>`, through the shared rules.
-        # It fails — writing nothing — on a name that breaks C1, a name already published in this
+        # Publish one response attachment to `forum/<rid>.res/<name>`, through the shared rules.
+        # It fails — writing nothing — on a name that breaks the containment rule, a name already published in this
         # exchange, or a generator that raises or returns non-bytes. The generator runs inside the
         # handler's own time: the call is not bounded by the library. The archive (C3) deletes it.
         name = attachment_name(item)

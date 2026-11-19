@@ -1,5 +1,5 @@
-"""D-25's shared attachment rules (spec *Attachments*): the containment rule (C1), the outbound
-items (I1-I4), the forum removal (C2, C3), and the copy helper (A8).
+"""D-25's shared attachment rules (spec *Attachments*): the containment rule, the outbound
+items, the forum removal, and the copy helper.
 
 Both sides of an exchange use these — the requestor writes and deletes the request items, the
 receiver publishes and deletes the response items — so the rule lives here, once, and the lane
@@ -24,7 +24,7 @@ from ._types import SyncProvider
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class Attachment:
-    """One attachment item (I1): a local file (`path`), data (`name` plus bytes), or generated data
+    """One attachment item: a local file (`path`), data (`name` plus bytes), or generated data
     (`name` plus a callable that returns bytes, sync or async). Exactly one of `path` and `data`; a
     `data` item needs its `name`."""
 
@@ -39,12 +39,12 @@ class Attachment:
             raise ValueError("a data attachment needs a name (I1)")
 
 
-# A bare path is a local file (I1).
+# A bare path is a local file.
 AttachmentItem = str | os.PathLike[str] | Attachment
 
 
 def attachment_name(item: AttachmentItem) -> str:
-    """The name an item is written under (I1, I2): a bare path is a local file whose name defaults
+    """The name an item is written under: a bare path is a local file whose name defaults
     to its basename; an item's own name, when it has one."""
     if isinstance(item, Attachment):
         if item.data is not None:
@@ -59,7 +59,7 @@ def attachment_name(item: AttachmentItem) -> str:
 
 
 def contained_name(name: str) -> str | None:
-    """C1, the one containment rule (used by I2, H1 and A1): None when the name can leave the
+    """The one containment rule (used for item names, the acceptance check and the callback): None when the name can leave the
     forum — a NUL, a backslash (a separator on Windows), or a segment that is empty, `.` or `..` —
     the name itself, in the form it is joined, when it is contained. Symlinks are not resolved."""
     if "\\" in name or "\x00" in name:
@@ -84,7 +84,7 @@ async def _is_dir(folder: str) -> bool:
 
 
 async def _generated_data(data: Any, name: str) -> bytes:
-    """The bytes of a generated item (I1): the callable is the generator, called exactly once.
+    """The bytes of a generated item: the callable is the generator, called exactly once.
 
     Raises `ValueError` when it raises, rejects, or returns something that is not bytes. A
     cancellation of the caller's task is not a generator error — `CancelledError` is not an
@@ -105,11 +105,11 @@ async def _generated_data(data: Any, name: str) -> bytes:
 async def write_items(
     forum: str, rid: str, items: Sequence[AttachmentItem], provider: SyncProvider
 ) -> list[str]:
-    """I4, B1: write one exchange's request items, in list order, to `forum/<rid>.req/` (I3).
+    """B1: write one exchange's request items, in list order, to `forum/<rid>.req/`.
 
     Each generator is called exactly once, every item is written atomically (a temp file in its
     folder, then a rename), and every item is written before the envelope that lists it (spec rule
-    3). The call is refused with `ValueError` when a name breaks C1, two items share a name, a path
+    3). The call is refused with `ValueError` when a name breaks the containment rule, two items share a name, a path
     names no file or not a regular file, or a generator raises or returns non-bytes; on refusal
     every file this call wrote, and the folders it created, are removed, deepest first, so nothing
     is left behind. Returns the forum-relative names it wrote.
@@ -148,7 +148,7 @@ async def write_items(
                     ) from err
             written.append(f"{rid}.req/{name}")
     except BaseException:
-        # I4: a refusal leaves nothing behind — the files this call wrote, then the folders it
+        # A refusal leaves nothing behind — the files this call wrote, then the folders it
         # created, deepest first. A cancelled caller takes the same path.
         for rel in written:
             await remove(forum_path(forum, rel))
@@ -178,11 +178,11 @@ async def remove_names(forum: str, names: Sequence[str]) -> None:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class AttachmentsInfo:
-    """What the callback is told about the attachments it is handed (A1)."""
+    """What the callback is told about the attachments it is handed."""
 
     rid: str
     names: list[str]
-    deadline: asyncio.Event  # A3: set at the deadline, or at stop (A6)
+    deadline: asyncio.Event  # Set at the deadline, or at stop
 
 
 type AttachmentsCallback = Callable[[list[str], AttachmentsInfo], Awaitable[None] | None]
@@ -191,7 +191,7 @@ type AttachmentsCallback = Callable[[list[str], AttachmentsInfo], Awaitable[None
 def copy_attachments_to(
     dir: str | os.PathLike[str],
 ) -> Callable[[list[str], AttachmentsInfo], Awaitable[None]]:
-    """A8: a ready callback that copies each attachment, atomically, to
+    """A ready callback that copies each attachment, atomically, to
     `<dir>/<rid>/<forum-relative name>`, creating the folders. It tries every file, then raises one
     error naming the files it could not copy. The library never deletes the copies. The copies go
     to a directory the user owns, so the copy takes no sync provider of the agent's: atomic (temp

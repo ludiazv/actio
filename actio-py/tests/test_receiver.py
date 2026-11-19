@@ -6,8 +6,7 @@ load, and the suite runs eight times at once at each milestone, where a flake is
 
 The late-cancellation expectations follow the protocol's *Envelope lifecycle* paths table and
 *Sync and Race Conditions* (a `can` after the response archives the exchange as `cancelled`, the
-`can` recorded, no second response); `../actio-ts/src/receiver.ts` agrees. A brief once said
-otherwise; the protocol is the authority.
+`can` recorded, no second response); `../actio-ts/src/receiver.ts` agrees; the protocol is the authority.
 """
 
 from __future__ import annotations
@@ -587,7 +586,7 @@ class LaneATest(ReceiverTest):
             await self.boot(root, handlers={"summarize": handler})
             r = rid(2)
             await self.files(root, **{f"{r}.json": request_file(r)})
-            # I5 publishes to `forum/<rid>.res/<name>`; the response carries that forum-relative name.
+            # `publish_attachment` writes to `forum/<rid>.res/<name>`; the response carries that forum-relative name.
             forum_file = agent_dir(root) / "forum" / f"{r}.res" / "notes" / "out.txt"
             await wait_for("the attachment in the forum", lambda: forum_file.exists())
             self.assertEqual(forum_file.read_bytes(), b"the summary")
@@ -608,7 +607,7 @@ class LaneATest(ReceiverTest):
         self,
     ) -> None:
         # spec rule 3 (Attachments): the writer signals `sync` after the attachments and before
-        # the envelope that lists them — for I5's publish and A2's response. A recording provider
+        # the envelope that lists them — for the handler's publish and the response. A recording provider
         # stands in for the agent's: each `notify()` snapshots the forum and the inbox, in the
         # writer's thread. The diarium's own writes signal too, so the row reads first
         # appearances, not a total.
@@ -674,7 +673,7 @@ class LaneATest(ReceiverTest):
             await wait_inbox_empty(root)
 
     async def test_publish_attachment_fails_writing_nothing(self) -> None:
-        # T11: `../x` fails and writes nothing; a duplicate name fails the second time, leaving the
+        # `../x` fails and writes nothing; a duplicate name fails the second time, leaving the
         # first file unchanged; a failing generator writes nothing; a local-file item publishes its
         # bytes.
         outcomes: list[str] = []
@@ -822,7 +821,7 @@ class AcceptanceTest(ReceiverTest):
     async def _expect_109(
         self, root: Path, file: dict[str, Any], calls: list[int], what: str
     ) -> None:
-        # H1: the response is a 109 whose `msg` names the first unavailable attachment, and the
+        # The response is a 109 whose `msg` names the first unavailable attachment, and the
         # handler is never called.
         r = file["rid"]
         await self.files(root, **{f"{r}.json": file})
@@ -838,7 +837,7 @@ class AcceptanceTest(ReceiverTest):
         self.assertEqual(calls, [], f"the handler ran on an unavailable attachment: {what}")
 
     async def test_a_missing_listed_attachment_is_109(self) -> None:
-        # T3: the envelope lists a file that is not in `forum`; the handler is never called.
+        # The envelope lists a file that is not in `forum`; the handler is never called.
         calls: list[int] = []
 
         async def handler(parameters: Any, ctx: Any) -> str:
@@ -852,7 +851,7 @@ class AcceptanceTest(ReceiverTest):
             )
 
     async def test_an_escaping_or_invalid_attachment_is_109(self) -> None:
-        # T4: an escaping name (a file at the escaped target exists), a double slash, a backslash,
+        # An escaping name (a file at the escaped target exists), a double slash, a backslash,
         # and a directory in `forum` are all 109; the handler is never called and nothing outside
         # `forum` is read or deleted.
         calls: list[int] = []
@@ -877,7 +876,7 @@ class AcceptanceTest(ReceiverTest):
             self.assertEqual(calls, [], "the handler ran on an unavailable attachment")
 
     async def test_a_link_to_a_file_outside_the_forum_is_109(self) -> None:
-        # T4, leg (a): C1 is name-based and does not resolve, so a name that stays inside `forum` by
+        # Leg (a): the containment rule is name-based and does not resolve, so a name that stays inside `forum` by
         # string can still be a link to a file outside it. The resolved check rejects it: 109, and the
         # handler is never called.
         calls: list[int] = []
@@ -902,7 +901,7 @@ class AcceptanceTest(ReceiverTest):
             self.assertEqual(calls, [], "the handler ran on an attachment that leads out of forum")
 
     async def test_a_linked_req_folder_that_leads_out_is_109(self) -> None:
-        # T4, leg (b): `<rid>.req` itself is a link to an outside folder that holds a real file. The
+        # Leg (b): `<rid>.req` itself is a link to an outside folder that holds a real file. The
         # name is contained by C1, but the resolved path leaves `forum`: 109, and the handler is never
         # called.
         calls: list[int] = []

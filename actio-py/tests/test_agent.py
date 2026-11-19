@@ -862,7 +862,7 @@ class RestartTest(AgentTest):
         self.assertEqual(asked, [60.0], f"the restart asked to sleep {asked}s")
 
     async def test_a_restart_command_with_a_negative_delay_is_ignored(self) -> None:
-        """*Envelope lifecycle* A6 and D1: a `restart` command's `delay` is a `duration`, and a `duration`
+        """*Envelope lifecycle* D1: a `restart` command's `delay` is a `duration`, and a `duration`
         is "`minimum: 0`". A negative delay is therefore an invalid envelope: the receiver ignores it — one
         `log` line naming the file, the file itself left in the inbox — and the agent is never stopped. That
         is why the clamp's floor is not reachable over the wire, and why the next row goes through the
@@ -2209,7 +2209,7 @@ class TwoAgentTest(AgentTest):
             )  # in order, before the confirmation
             self.assertEqual(
                 outcome.attachments, [f"{rid}.res/out.txt"]
-            )  # A7: what the response listed
+            )  # What the response listed
 
     # --- semantics 6: the protocol's I/O has a thread pool of its own --------------------------------
 
@@ -2505,7 +2505,7 @@ class TwoAgentTest(AgentTest):
 
     # --- D-9's bound on the receiver's last phase ---------------------------------------------------
     #
-    # A handler that swallows the cancellation `stop()` sends used to hold `stop()` forever: the code-300
+    # A handler that swallows the cancellation `stop()` sends must not hold `stop()` forever: the code-300
     # answer was already on disk, but the receiver waited on the handler task, so `inactive`, the watcher's
     # close and every later lifecycle step never came. `HANDLER_CANCEL_WAIT` bounds that wait. The handler
     # task left running is the one documented exception to "nothing of ours is armed after `stop`", so each
@@ -2835,7 +2835,7 @@ class TwoAgentTest(AgentTest):
 
     async def test_an_answer_held_by_the_stop_is_read_and_confirmed_by_its_caller(self) -> None:
         """The other half of phase (3)'s bound. `beta` answers a request whose caller is slow — it reads and
-        confirms only after the stop has begun — so the archive that used to take the answer away meets a
+        confirms only after the stop has begun — so the archive that would take the answer away meets a
         caller that has not read it yet. The answer stays in the inbox, the caller confirms it from there, and
         the exchange lands `confirmed`, as any other answered request does, not `completed`."""
         grace = 0.2
@@ -3110,7 +3110,7 @@ class TwoAgentTest(AgentTest):
                     task.cancel()
                 await asyncio.gather(*work, return_exceptions=True)
 
-    # --- D-9's grace: the outbound side, and A6's place in it -----------------------------------------
+    # --- D-9's grace: the outbound side, and the attachments callback's place in it -----------------------------------------
 
     async def test_an_idle_stop_with_one_exchange_in_b2_spends_no_grace(self) -> None:
         """The grace is a wait for work the agent owes — an inbound handler, or an attachments
@@ -3146,7 +3146,7 @@ class TwoAgentTest(AgentTest):
     async def test_a_stop_during_a_running_callback_with_no_inbound_work_spends_one_grace(
         self,
     ) -> None:
-        """The grace is the wait A6 belongs to: the callback running when the stop begins is signalled
+        """The grace is the wait the stop's callback signal belongs to: the callback running when the stop begins is signalled
         at the top of the stop and holds the grace — under the same single `stop_grace` as an inbound
         handler. With no inbound work, the stop returns within `stop_grace` + 1 s + the named margin,
         and never near 2 × `stop_grace`: the stop's last phase settles, and waits for nothing.

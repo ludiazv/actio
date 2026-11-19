@@ -1,6 +1,6 @@
-"""`_attachments.py`: D-25's shared rules — the containment rule (C1), the item kinds (I1, I2), the
-write and its refusals (I3, I4), the cancellation pass-through, the removal (C2, C3), and the copy
-helper (A8).
+"""`_attachments.py`: D-25's shared rules — the containment rule, the item kinds, the
+write and its refusals, the cancellation pass-through, the removal, and the copy
+helper.
 
 No agents here: the rows drive the rules directly on a temporary tree, and the public-vocabulary
 row builds every item kind through `actio.` names only.
@@ -165,7 +165,7 @@ class CancellationTest(ActioTestCase):
 
 
 class RefusalTest(ActioTestCase):
-    """I4: the refusals, each leaving no file and no folder behind."""
+    """The refusals, each leaving no file and no folder behind."""
 
     async def _refused(self, items: Sequence[actio.AttachmentItem], tree: Path) -> None:
         with self.assertRaises(ValueError):
@@ -290,7 +290,7 @@ class CopyTest(ActioTestCase):
                     deadline=asyncio.Event(),
                 ),
             )
-            assert result is not None  # the A8 callback is the async form
+            assert result is not None  # the copy helper's callback is the async form
             await result
             self.assertEqual((dest / Rid_ / f"{Rid_}.res" / "a.bin").read_bytes(), b"alpha")
             self.assertEqual((dest / Rid_ / f"{Rid_}.res" / "out" / "b.bin").read_bytes(), b"beta")
@@ -302,7 +302,7 @@ class CopyTest(ActioTestCase):
     async def test_one_missing_file_yields_one_error_naming_it_and_the_other_copy_exists(
         self,
     ) -> None:
-        # A8: the helper tries every file, then raises one error naming the files it could not
+        # The helper tries every file, then raises one error naming the files it could not
         # copy. The missing file comes first, so a helper that gave up at its first failure
         # would have left the copy behind it undone.
         with actio_tree() as root:
@@ -323,7 +323,7 @@ class CopyTest(ActioTestCase):
                         deadline=asyncio.Event(),
                     ),
                 )
-                assert result is not None  # the A8 callback is the async form
+                assert result is not None  # the copy helper's callback is the async form
                 await result
             # the one error names the missing attachment by its forum-relative name and counts one failure
             self.assertEqual(
@@ -335,7 +335,7 @@ class CopyTest(ActioTestCase):
             self.assertEqual((dest / Rid_ / f"{Rid_}.res" / "a.bin").read_bytes(), b"alpha")
 
     async def test_two_missing_files_yield_one_error_naming_both_and_counting_two(self) -> None:
-        # A8, missing first and missing last with a real file between: the copy between the
+        # The copy helper, missing first and missing last with a real file between: the copy between the
         # failures still lands, and the one error names both missing files and counts two.
         with actio_tree() as root:
             forum = root / "forum"
@@ -360,7 +360,7 @@ class CopyTest(ActioTestCase):
                         deadline=asyncio.Event(),
                     ),
                 )
-                assert result is not None  # the A8 callback is the async form
+                assert result is not None  # the copy helper's callback is the async form
                 await result
             self.assertEqual(
                 str(ctx.exception),
@@ -371,7 +371,7 @@ class CopyTest(ActioTestCase):
             self.assertEqual((dest / Rid_ / f"{Rid_}.res" / "a.bin").read_bytes(), b"alpha")
 
     async def test_the_copy_callback_promises_an_awaitable_so_the_user_can_await_it(self) -> None:
-        # A8: the ready callback is an `async def`, so its type promises an awaitable
+        # The ready callback is an `async def`, so its type promises an awaitable
         # and its call returns one: the user's `await` needs no narrowing.
         hints = get_type_hints(copy_attachments_to)
         args = get_args(hints["return"])

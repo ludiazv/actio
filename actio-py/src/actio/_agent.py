@@ -461,7 +461,7 @@ class ActioAgent:
             self._restart_task = None
         if run is None or run.stopped.is_set():
             return  # not running, or a second stop: it only waited for the first
-        # (1) The heartbeat and any pending discovery scan. A6's signal fires here, at the top of the
+        # (1) The heartbeat and any pending discovery scan. The attachments callback's stop signal fires here, at the top of the
         # stop: every running attachments callback is told its window is over, and the requestor is
         # marked stopping, so a callback dispatched later in the grace finds its deadline set.
         run.stopped.set()

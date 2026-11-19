@@ -3,7 +3,7 @@ inbox **before** it writes the request (D-18), then loops: clear `changed`, look
 `<rid>.res.json`, wait on `changed`, the timeout and cancel flag, and unsubscribes when it ends.
 `timeout > 0` ends in B4 and the give-up; `timeout == 0` waits forever, then ends in the background.
 
-B1 writes the request items to `forum/<rid>.req/` (D-25, I3) before the request file; B3 hands the
+B1 writes the request items to `forum/<rid>.req/` (D-25) before the request file; B3 hands the
 captured response attachments to the caller's `on_attachments` callback before it confirms; B5
 removes the request attachments by name (D-16, never by a forum listing).
 """
@@ -75,10 +75,12 @@ class _Outbound:
     # of saying so to the peer.
     give_up: bool = False
     on_attachments: AttachmentsCallback | None = None
-    deadline: asyncio.Event | None = None  # A3/A6: the callback's deadline signal
+    deadline: asyncio.Event | None = None  # The callback's deadline signal
     deadline_task: asyncio.Task[Any] | None = None
-    callback_running: bool = False  # A6: the callback is between its first line and its return
-    outcome_attachments: list[str] = field(default_factory=list)  # A7
+    callback_running: bool = False  # The callback is between its first line and its return
+    outcome_attachments: list[str] = field(
+        default_factory=list
+    )  # what the captured response listed
     outcome_attachments_error: str | None = None  # A4
     sub: FolderWatch | None = None  # the exchange's own watch, so a give-up can wake the exchange
     cancel_deadline: float | None = None
@@ -104,7 +106,7 @@ async def _peek(path: str) -> tuple[int, str] | None:
         return None
 
 
-# A3: the callback's deadline is `res.ts + confirm_timeout - 15 s`, the 120 s rule at 15 s early.
+# The callback's deadline is `res.ts + confirm_timeout - 15 s`, the 120 s rule at 15 s early.
 _ATTACHMENTS_DEADLINE_MARGIN = 15.0
 
 
@@ -119,9 +121,7 @@ class Requestor:
         self._watch = watch
         self._spawn = spawn  # every task this lane starts, including a settlement, is the agent's
         self._exchanges: dict[Rid, _Outbound] = {}
-        self._stopping = (
-            False  # A6: set by `signal_stop` at D-9's phase (1); a callback that starts
-        )
+        self._stopping = False  # Set by `signal_stop` at D-9's phase (1); a callback that starts
         # after it finds its deadline set at once
 
     async def request(
@@ -214,7 +214,7 @@ class Requestor:
         return rid
 
     def signal_stop(self) -> None:
-        """A6, at D-9's phase (1): the stopping mark, and the deadline of every running callback.
+        """At D-9's phase (1): the stopping mark, and the deadline of every running callback.
         Synchronous: it runs at the top of the stop, before the grace the signal belongs to; the mark
         is what a callback dispatched later in that grace finds its deadline set by. Phase (2) waits
         for the callbacks; phase (4) settles, and waits for nothing."""
@@ -231,7 +231,7 @@ class Requestor:
     async def stop(self) -> None:
         """D-9's phase (4): settle what is outstanding — the abandoned `outreq` lines, then the
         cancelled tasks. The signal and the mark are the agent's phase (1), the grace its phase (2);
-        this starts no wait of its own. A callback still running past the grace is the late return A6
+        this starts no wait of its own. A callback still running past the grace is the late return the stop
         ignores: its exchange is abandoned like any other. Nothing is left armed afterwards."""
         live = list(self._exchanges.values())
         for ex in live:
@@ -300,7 +300,7 @@ class Requestor:
         items: Sequence[AttachmentItem],
         cancel: asyncio.Event | None,
     ) -> RequestFile:
-        """B1: write the items to `forum/<rid>.req/` (I3, I4), then write `<dst inbox>/<rid>.json`."""
+        """B1: write the items to `forum/<rid>.req/`, then write `<dst inbox>/<rid>.json`."""
         ctx = self._ctx
         path = os.path.join(ex.inbox, f"{ex.rid}.json")
         if self._refused(ex, cancel):
@@ -325,7 +325,7 @@ class Requestor:
             # B1 did not finish, and the items it wrote are this exchange's alone, so they go by name
             # (D-16). The envelope is the exchange at the peer: where it is, its items are owed to the peer.
             if await _peek(path) is None:
-                # No envelope at the peer: nothing may stay (I4).
+                # No envelope at the peer: nothing may stay.
                 await remove_names(ctx.folders.forum, ex.attachments)
                 ex.attachments.clear()
             # Where the envelope is, the items stay on purpose: the write was torn by the caller's
@@ -337,7 +337,7 @@ class Requestor:
     async def _items(
         self, ex: _Outbound, items: Sequence[AttachmentItem], cancel: asyncio.Event | None
     ) -> list[str]:
-        """I4: the items, raced against the caller's cancellation and its going away.
+        """The request items, raced against the caller's cancellation and its going away.
 
         The caller's cancellation is the only bound on a generator that waits, so the write runs as a
         task and loses to the cancel event or the give-up: the task is cancelled (its own cleanup removes
@@ -383,7 +383,7 @@ class Requestor:
 
     @staticmethod
     def _refused(ex: _Outbound, cancel: asyncio.Event | None) -> bool:
-        """I4: the caller's cancellation - its `cancel` signal, or its own task - during the item phase."""
+        """The caller's cancellation - its `cancel` signal, or its own task - during the item phase."""
         return ex.give_up or (cancel is not None and cancel.is_set())
 
     # -- B2 ---------------------------------------------------------------
@@ -496,7 +496,7 @@ class Requestor:
         ex.outcome_attachments = (
             [n for n in listed if isinstance(n, str)] if isinstance(listed, list) else []
         )
-        # A2: the callback runs after the capture, and only then do the `outreq` line and the con follow.
+        # The callback runs after the capture, and only then do the `outreq` line and the con follow.
         if ex.on_attachments is not None and ex.outcome_attachments and not ex.cancelled:
             await self._on_attachments(ex)
         try:
@@ -514,11 +514,13 @@ class Requestor:
         return await self._settle(ex, "cancelled" if ex.cancelled else "confirmed", con)
 
     async def _on_attachments(self, ex: _Outbound) -> None:
-        """A1-A5: the `on_attachments` callback, on the names the captured response lists."""
+        """The `on_attachments` callback, on the names the captured response lists."""
         forum = self._ctx.folders.forum
         kept: list[str] = []
         for name in ex.outcome_attachments:
-            if contained_name(name) is None:  # A1: a name that breaks C1 is left out, logged once
+            if (
+                contained_name(name) is None
+            ):  # A1: a name that breaks the containment rule is left out, logged once
                 message = f"attachment of {ex.rid} leaves the forum (C1): {name!r}"
                 self._ctx.emit(LogEvent(message=message))
                 await self._ctx.append_diarium(log_event(self._ctx.id, self._ctx.now(), message))
@@ -548,12 +550,12 @@ class Requestor:
         callback = cast("Callable[[list[str], AttachmentsInfo], object]", ex.on_attachments)
         info = AttachmentsInfo(ex.rid, kept, deadline)
         paths = [forum_path(self._ctx.folders.forum, n) for n in kept]
-        ex.callback_running = True  # A6: the agent's grace counts this callback while it runs
+        ex.callback_running = True  # The agent's grace counts this callback while it runs
         try:
             result: object
             if inspect.iscoroutinefunction(callback):
                 result = callback(paths, info)
-            else:  # A5: a sync callback must not block the loop
+            else:  # A sync callback must not block the loop
                 result = await asyncio.to_thread(callback, paths, info)
             if inspect.isawaitable(result):
                 await cast(

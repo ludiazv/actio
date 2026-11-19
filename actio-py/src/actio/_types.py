@@ -1,7 +1,7 @@
 """The public non-protocol types, the exceptions, and the handler contracts (*Public API*).
 
 These are the types a caller passes or receives, other than the protocol shapes in `_protocol.py`.
-Everything here is frozen at M0: a work package that wants one changed stops and asks.
+Everything here is public API: change it deliberately, together with `tests/test_api.py`.
 """
 
 from __future__ import annotations
@@ -70,7 +70,7 @@ class RequestOutcome:
     """How an outgoing exchange ended. `response` is None when no response file ever arrived.
 
     `attachments` lists the forum-relative names the captured response carried, in order, and `[]`
-    when there is none (A7); `attachments_error` holds the callback's message, or none (A4). Both
+    when there is none; `attachments_error` holds the callback's message, or none. Both
     default, so a construction that does not deal in attachments keeps working.
     """
 

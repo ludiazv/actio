@@ -1,4 +1,4 @@
-"""The public surface was frozen at M0: this test pins the names, the shapes and the signatures.
+"""The public surface is frozen: this test pins the names, the shapes and the signatures.
 
 A work package that changes one of these names, one keyword-only marker or one dataclass field has to
 stop and ask, and this test says so first.
@@ -433,7 +433,7 @@ class OutsideConsumerTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.05)
 
     async def test_an_outside_consumer_sends_and_reads_three_attachment_items(self) -> None:
-        """D-25 (T1) through the public surface: the three item kinds — a bare path, a data item,
+        """D-25 through the public surface: the three item kinds — a bare path, a data item,
         an async callable — land at `forum/<rid>.req/<name>`, the request's envelope lists them,
         the handler reads them back through its context's paths, the source file survives the
         copy, and the forum's files and folder are gone once the outcome resolves."""
@@ -525,9 +525,9 @@ class OutsideConsumerTest(unittest.IsolatedAsyncioTestCase):
     async def test_the_callback_fires_once_with_the_response_paths_before_the_confirmation(
         self,
     ) -> None:
-        """D-25 (T7) through the public surface: `on_attachments` fires exactly once, with
-        the captured response's attachment paths (A7's list, as forum paths), and strictly
-        before the confirmation is written (A2) — the con file is not in the destination's
+        """D-25 through the public surface: `on_attachments` fires exactly once, with
+        the captured response's attachment paths (the outcome's list, as forum paths), and strictly
+        before the confirmation is written — the con file is not in the destination's
         inbox when the callback runs, and the confirmation is in the diarium record once
         the outcome resolves."""
         root = Path(tempfile.mkdtemp(prefix="actio-api-"))
@@ -607,8 +607,8 @@ class OutsideConsumerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(record["con"], "the confirmation is written, after the callback")
 
     async def test_copy_attachments_to_keeps_the_files_beyond_the_cleanup(self) -> None:
-        """D-25 (T16) through the public surface: `copy_attachments_to`'s ready callback
-        (A8) copies each attachment to the user's directory; the cleanup takes the
+        """D-25 through the public surface: `copy_attachments_to`'s ready callback
+        copies each attachment to the user's directory; the cleanup takes the
         forum's files and the `<rid>.res/` folder, and the copies survive."""
         root = Path(tempfile.mkdtemp(prefix="actio-api-"))
         self.addCleanup(shutil.rmtree, root, True)

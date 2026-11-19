@@ -186,7 +186,7 @@ class B1Test(RequestorTestCase):
         self.assertEqual(req["dst"], "summarizer")
         self.assertEqual(req["src"], "planner")
         self.assertEqual(req["request"]["name"], "summarize")
-        # I3: the items are listed by their `forum/<rid>.req/` names
+        # The items are listed by their `forum/<rid>.req/` names
         self.assertEqual(req["request"]["attachments"], [f"{rid}.req/a.txt", f"{rid}.req/b.txt"])
         # the items sit in forum under `forum/<rid>.req/`, with the peer's content
         self.assertEqual(
@@ -201,7 +201,7 @@ class B1Test(RequestorTestCase):
         self.assertFalse((self.root / "forum" / f"{rid}.req").exists())  # B5 took the folder out
 
     async def test_b1_refuses_before_anything_is_written(self) -> None:
-        """I4: the call is refused locally - no envelope at the peer, nothing in the forum."""
+        """The call is refused locally - no envelope at the peer, nothing in the forum."""
         # (1) two items of one name
         a = self.root / "n.txt"
         a.write_text("one", encoding="utf-8")
@@ -296,7 +296,9 @@ class B1Test(RequestorTestCase):
         )
         rid = await self._one_request_rid()
         req = read_envelope(self.peer_inbox, rid)
-        self.assertEqual(req["request"]["attachments"], [f"{rid}.req/paper.pdf"])  # I3
+        self.assertEqual(
+            req["request"]["attachments"], [f"{rid}.req/paper.pdf"]
+        )  # the <rid>.req/ layout
         await write_response(self.peer_inbox, req)
         await asyncio.wait_for(t, WAKE)
         (_, forum_at_line) = next(e for e in self.ctx.diarium if e[0]["event"] == "outreq")
@@ -315,7 +317,7 @@ class B1Test(RequestorTestCase):
         b.write_text("two", encoding="utf-8")
         with self.assertRaises(ValueError) as cm:
             await self.requestor.request("summarizer", "summarize", attachments=[str(a), str(b)])
-        self.assertIn("same.txt", str(cm.exception))  # the clashing name (I2)
+        self.assertIn("same.txt", str(cm.exception))  # the clashing name
         self.assertEqual(list(self.peer_inbox.glob("*.json")), [])  # no request went out
         self.assertEqual(sorted(os.listdir(self.root / "forum")), [])  # nothing was written
 
@@ -848,7 +850,7 @@ class SelfCallTest(RequestorTestCase):
 
 
 class AttachmentsCallbackTest(RequestorTestCase):
-    """D-25, A1-A7: the `on_attachments` callback of `request()`. The peer is the test: it writes a
+    """D-25: the `on_attachments` callback of `request()`. The peer is the test: it writes a
     normal response that lists one attachment under `forum/<rid>.res/`."""
 
     async def _answer_with_attachment(self, rid: str) -> None:
@@ -859,7 +861,7 @@ class AttachmentsCallbackTest(RequestorTestCase):
         await write_response(self.peer_inbox, req, attachments=[f"{rid}.res/out.txt"])
 
     async def test_the_outcome_lists_the_response_attachments_without_a_callback(self) -> None:
-        # A7: the names the captured response listed, in order
+        # The names the captured response listed, in order
         t = asyncio.create_task(self.requestor.request("summarizer", "summarize"))
         rid = await self._one_request_rid()
         await self._answer_with_attachment(rid)
@@ -908,7 +910,7 @@ class AttachmentsCallbackTest(RequestorTestCase):
     async def test_a_failing_callback_is_logged_and_the_exchange_confirms(self) -> None:
         # A4: the message on the outcome, one log event naming the rid; the protocol goes on
         def cb(paths: list[str], info: AttachmentsInfo) -> None:
-            raise RuntimeError("the copy failed")  # sync: the lane runs it off the loop (A5)
+            raise RuntimeError("the copy failed")  # sync: the lane runs it off the loop
 
         t = asyncio.create_task(
             self.requestor.request("summarizer", "summarize", on_attachments=cb)
@@ -929,7 +931,7 @@ class AttachmentsCallbackTest(RequestorTestCase):
         self.assertEqual(len(diarium_logs), 1)
 
     async def test_a_cancelled_call_never_gets_the_callback(self) -> None:
-        # A2: the caller cancelled - the response is captured, the callback is never called
+        # The caller cancelled - the response is captured, the callback is never called
         calls = 0
 
         async def cb(paths: list[str], info: AttachmentsInfo) -> None:
@@ -947,14 +949,16 @@ class AttachmentsCallbackTest(RequestorTestCase):
         outcome = await asyncio.wait_for(t, WAKE)
         self.assertEqual(outcome.final_status, "cancelled")
         self.assertEqual(calls, 0)
-        self.assertEqual(outcome.attachments, [f"{rid}.res/out.txt"])  # A7 still reports them
+        self.assertEqual(
+            outcome.attachments, [f"{rid}.res/out.txt"]
+        )  # the outcome still reports them
 
     async def test_a_callback_dispatched_after_the_stop_begins_finds_its_deadline_set(self) -> None:
-        # A6: the stop begins with the signal and the stopping mark (the agent's phase (1)), and the
+        # The stop begins with the signal and the stopping mark (the agent's phase (1)), and the
         # callback dispatched while the stop's grace (phase (2)) is running must find its deadline set
         # on its first line. The settlement (phase (4)) starts no wait of its own: it returns once the
         # lines are down and the tasks are cancelled — a callback still running then is the late return
-        # A6 ignores, and its exchange is abandoned like any other.
+        # the stop ignores, and its exchange is abandoned like any other.
         #
         # The row keeps b's deadline window in the future at its arming point (b's response, captured
         # in the grace phase), so the only thing that can set it is the stop: with `confirm_timeout`
@@ -1030,7 +1034,7 @@ class AttachmentsCallbackTest(RequestorTestCase):
         self.assertEqual(outcome_b.attachments, [f"{rid_b}.res/out.txt"])
 
     async def test_a_callable_object_with_an_async_call_is_awaited(self) -> None:
-        # A5: the dispatch is on what the callback returns, not on its type: a callable object with
+        # The dispatch is on what the callback returns, not on its type: a callable object with
         # an `async __call__` is not a coroutine function, and it must run on the loop
         ran = asyncio.Event()
 
@@ -1051,7 +1055,7 @@ class AttachmentsCallbackTest(RequestorTestCase):
         self.assertIsNone(outcome.attachments_error)
 
     async def test_a_response_name_that_resolves_out_of_the_forum_is_left_out(self) -> None:
-        # A1: a name whose path resolves outside the forum is left out of the callback and logged once;
+        # A name whose path resolves outside the forum is left out of the callback and logged once;
         # the other names still reach it, and the exchange confirms
         seen: list[list[str]] = []
 
@@ -1079,7 +1083,7 @@ class AttachmentsCallbackTest(RequestorTestCase):
         )  # the inner name only
         self.assertEqual(
             outcome.attachments, [f"{rid}.res/ok.txt", f"{rid}.res/link.txt"]
-        )  # A7: what the captured response listed
+        )  # What the captured response listed
         logs = [e for e in self.ctx.events if isinstance(e, LogEvent) and "link.txt" in e.message]
         self.assertEqual(len(logs), 1)  # the log line names it once
         diarium_logs = [

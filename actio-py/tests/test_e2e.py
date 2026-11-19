@@ -149,7 +149,7 @@ STANDARD_CAPS: dict[str, Capability] = {
 
 # --- the attachment rows' capabilities: read the request's attachments, publish the answer's own
 
-# `readatt` answers with the hex of every attachment it is given, in the handler's order (H2).
+# `readatt` answers with the hex of every attachment it is given, in the handler's order.
 READATT = cap(
     "readatt",
     _EMPTY_PARAMS,
@@ -163,20 +163,20 @@ READATT = cap(
 # `cancelread` parks on the peer's cancel flag until the exchange is cancelled.
 CANCELREAD = cap("cancelread", _EMPTY_PARAMS, _OK_RESULT)
 
-# `pubatt` publishes the answer's own file (I5) and then parks until the exchange ends.
+# `pubatt` publishes the answer's own file and then parks until the exchange ends.
 PUBATT = cap("pubatt", _EMPTY_PARAMS, _OK_RESULT)
 
-# `pub2` publishes the answer's two files (I5) and answers at once: the callback's rows.
+# `pub2` publishes the answer's two files and answers at once: the callback's rows.
 PUB2 = cap("pub2", _EMPTY_PARAMS, _OK_RESULT)
 
-# `pubpark` publishes the answer's file (I5), announces, and parks: the response is unwritten.
+# `pubpark` publishes the answer's file, announces, and parks: the response is unwritten.
 PUBPARK = cap("pubpark", _EMPTY_PARAMS, _OK_RESULT)
 
 REPORT = b"the answer's own file"
 
 
 def make_readatt(sleep: float = 0.0) -> CapabilityHandler:
-    """Read the request's attachments through the handler's paths (H2) and answer with their
+    """Read the request's attachments through the handler's paths and answer with their
     hex, in order. The `sleep` keeps the B1-to-B5 window open for the row to observe it."""
 
     async def readatt(params: Any, ctx: CapabilityContext) -> dict[str, Any]:
@@ -206,7 +206,7 @@ def make_cancel_reader(started: asyncio.Event, records: list[tuple[int, int]]) -
 
 
 def make_publisher(park: asyncio.Event) -> CapabilityHandler:
-    """Publish `out/report.txt` (I5), then park until the exchange is cancelled or answered."""
+    """Publish `out/report.txt`, then park until the exchange is cancelled or answered."""
 
     async def publish_park(params: Any, ctx: CapabilityContext) -> dict[str, Any]:
         await ctx.publish_attachment(Attachment(name="out/report.txt", data=REPORT))
@@ -217,7 +217,7 @@ def make_publisher(park: asyncio.Event) -> CapabilityHandler:
 
 
 def make_two_publisher() -> CapabilityHandler:
-    """Publish `out/a.txt` and `out/b.txt` (I5) and answer at once."""
+    """Publish `out/a.txt` and `out/b.txt` and answer at once."""
 
     async def pub2(params: Any, ctx: CapabilityContext) -> dict[str, Any]:
         await ctx.publish_attachment(Attachment(name="out/a.txt", data=b"A"))
@@ -232,7 +232,7 @@ def make_publisher_parker(
     park: asyncio.Event,
     files: tuple[tuple[str, bytes], ...],
 ) -> CapabilityHandler:
-    """Publish the given files (I5), announce the start, and park until released: the
+    """Publish the given files, announce the start, and park until released: the
     request file stays in the inbox until the row has read it, and the response is
     unwritten until the row lets it go."""
 
@@ -2005,7 +2005,7 @@ class E2ETest(ActioTestCase):
         self.assertIsNotNone(out.response)
         # B5: the `confirmed` record and the attachment's deletion are one fact here —
         # the record lands first, the deletions follow, and the wait takes both. The stronger
-        # fact is the folder: the files are gone, and `<rid>.req/` with them (I3's layout)
+        # fact is the folder: the files are gone, and `<rid>.req/` with them (the `<rid>.req/` layout)
         await until(
             "the confirmed archive and the attachment's deletion (B5)",
             lambda: (
@@ -2181,10 +2181,10 @@ class E2ETest(ActioTestCase):
     # --- the attachment rows (D-25): items in, paths out, the shared forum, the two owners ---
 
     async def test_a_request_carries_three_item_kinds_and_the_folder_leaves_at_b5(self) -> None:
-        """D-25 (T1): the three item kinds — a bare path, a data item, an async callable — land
-        at `forum/<rid>.req/<name>` (I3), the request's envelope lists them in order, the handler
-        reads them through `attachment_paths` (H2), and the files and the `<rid>.req/` folder are
-        gone once the `confirmed` outcome resolves (C2)."""
+        """D-25: the three item kinds — a bare path, a data item, an async callable — land
+        at `forum/<rid>.req/<name>`, the request's envelope lists them in order, the handler
+        reads them through `attachment_paths`, and the files and the `<rid>.req/` folder are
+        gone once the `confirmed` outcome resolves."""
         root = self.enterContext(actio_tree())
         handlers = {"readatt": make_readatt(0.3)}
         alpha, beta = await self.pair(
@@ -2237,7 +2237,7 @@ class E2ETest(ActioTestCase):
         self.assertTrue(src.exists(), "the source file is untouched by the copy")
 
     async def test_a_cancelled_handler_reads_its_attachments_and_b5_removes_them(self) -> None:
-        """D-25 (T2): C2's cancel leg — the handler parks on the peer's cancel flag, reads its
+        """D-25: C2's cancel leg — the handler parks on the peer's cancel flag, reads its
         attachments at the moment of the cancellation (they must still be there: the removal is
         B5's, after the cancellation), and the files and the folder are gone once the `cancelled`
         outcome resolves."""
@@ -2270,7 +2270,7 @@ class E2ETest(ActioTestCase):
         )
 
     async def test_two_requestors_attach_the_same_name_and_each_reads_its_own(self) -> None:
-        """D-25 (T5): I3's collision — two requestors attach a `data.bin` of different contents
+        """D-25: the forum-name collision — two requestors attach a `data.bin` of different contents
         to one receiver; each lands at its own `<rid>.req/data.bin`, the handler reads its own
         exchange's file, and each caller gets its own content back."""
         root = self.enterContext(actio_tree())
@@ -2321,7 +2321,7 @@ class E2ETest(ActioTestCase):
     async def test_a_published_attachment_of_a_cancelled_exchange_is_removed_at_the_archive(
         self,
     ) -> None:
-        """D-25 (T12): C3's cancel leg — the handler publishes `out/report.txt` (I5), the call is
+        """D-25: C3's cancel leg — the handler publishes `out/report.txt`, the call is
         cancelled, the cancellation response lists `[]`, and the archive removes the published
         file and `<rid>.res/` (C3 includes exchanges answered with a cancellation)."""
         root = self.enterContext(actio_tree())
@@ -2366,14 +2366,14 @@ class E2ETest(ActioTestCase):
             attachments=(f"{rid}.res/out/report.txt",),
         )
 
-    # --- the callback's rows: A2's order, A4's containment, A5's non-blocking, A6's stop, A8's copy
+    # --- the callback's rows: its order, a failing callback, non-blocking, the stop, the copy helper
 
     async def test_the_callback_fires_once_with_the_response_paths_before_the_confirmation(
         self,
     ) -> None:
-        """D-25 (T7): `on_attachments` fires exactly once, with the captured response's
-        attachment paths (A7's list, as forum paths), and strictly before the confirmation
-        is written (A2) — the confirmation has not appeared in the destination's inbox when
+        """D-25: `on_attachments` fires exactly once, with the captured response's
+        attachment paths (the outcome's list, as forum paths), and strictly before the confirmation
+        is written — the confirmation has not appeared in the destination's inbox when
         the callback runs (read off the recorder's record, not the file: the archive deletes
         the file a beat after it lands), and the recorder saw it land once the outcome
         resolves."""
@@ -2434,7 +2434,7 @@ class E2ETest(ActioTestCase):
     async def test_a_raising_callback_sets_the_outcomes_error_and_the_exchange_still_confirms(
         self,
     ) -> None:
-        """D-25 (T8): a callback that raises is contained (A4): the outcome carries its
+        """D-25: a callback that raises is contained: the outcome carries its
         message as `attachments_error`, the diarium keeps the failure, and the exchange
         still confirms — the con is written and the archive runs."""
         root = self.enterContext(actio_tree())
@@ -2483,7 +2483,7 @@ class E2ETest(ActioTestCase):
         )
 
     async def test_a_running_callback_does_not_block_the_other_exchanges(self) -> None:
-        """D-25 (T14): while one exchange's callback runs (A5), the requestor's other
+        """D-25: while one exchange's callback runs, the requestor's other
         exchange completes — it gets its answer and its confirmation before the row
         releases the first callback, which is still parked when the second outcome lands."""
         root = self.enterContext(actio_tree())
@@ -2514,7 +2514,7 @@ class E2ETest(ActioTestCase):
         self.assertEqual(len(calls), 1, "the first callback ran, once")
 
     async def test_a_stop_finds_a_running_callback_and_sets_its_deadline(self) -> None:
-        """D-25 (stop leg a): a stop that finds the callback running sets its deadline (A6);
+        """D-25 (stop leg a): a stop that finds the callback running sets its deadline;
         the callback finishes, and the stop returns within `stop_grace` plus the named
         margin. Not measured here (the late-dispatch leg): a callback that ignores its deadline is the
         caller's business, not the library's — the signal is owed, the obedience is not."""
@@ -2525,7 +2525,7 @@ class E2ETest(ActioTestCase):
         caps = {**STANDARD_CAPS, "pub2": PUB2}
         # `confirm_timeout` 30 s keeps the A3 deadline (`res.ts + confirm_timeout - 15 s`)
         # in the future when the callback starts, so the set the callback sees is the
-        # stop's (A6), not a deadline that has already passed
+        # stop's, not a deadline that has already passed
         alpha = self.make_agent(
             root, ALPHA, handlers=handlers, caps=caps, stop_grace=2.0, confirm_timeout=30.0
         )
@@ -2814,7 +2814,7 @@ class E2ETest(ActioTestCase):
         release_a.set()  # the stop is over: A's parked callback is the row's to release
 
     async def test_copy_attachments_to_keeps_the_files_beyond_the_cleanup(self) -> None:
-        """D-25 (T16): `copy_attachments_to`'s ready callback (A8) copies each attachment
+        """D-25: `copy_attachments_to`'s ready callback copies each attachment
         to the user's directory; the cleanup takes the forum's files and the `<rid>.res/`
         folder, and the copies survive."""
         root = self.enterContext(actio_tree())
