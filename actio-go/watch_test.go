@@ -344,7 +344,20 @@ func TestWatchRealOverflowWakesEverySubscriber(t *testing.T) {
 			limit = n
 		}
 	}
-	t.Logf("inotify queue limit: %d", limit)
+	// The flood's size. fsnotify reads up to 4 096 events into its own buffer in one read() before it
+	// blocks on the unbuffered Events send (on Linux that channel has no buffer at all), so a small
+	// margin over the queue limit can be eaten by a single read: the kernel queue never fills, no
+	// IN_Q_OVERFLOW is queued, the overflow's wake of everyone never fires, and the other folder's leg
+	// waits out its whole bound for a wake that was never produced. Measured at the old margin of 1 000:
+	// 4 of 150 group iterations delivered every event of the flood and saw no overflow at all. The margin
+	// is three read buffers, derived from the limit so another machine's limit still overflows: measured,
+	// an overflow in 150 of 150 iterations.
+	overflowFlood := limit + 3*4096
+	t.Logf("inotify queue limit: %d, flood: %d", limit, overflowFlood)
+
+	// The bound for the wake legs. The leg's own cost is the hand-off of the queued events (measured
+	// 58-67 ms); 5 s is a margin over that cost, not a cover for a wake that is never produced.
+	const overflowWakeBound = 5 * time.Second
 
 	// Stall the watch path and overflow the queue in one piece: the deferred unlock also runs if a
 	// Fatal fires in between, so the deferred watcher close can never block on the mutex.
@@ -355,7 +368,7 @@ func TestWatchRealOverflowWakesEverySubscriber(t *testing.T) {
 		go func() {
 			putWatch(t, dir, "first")
 			time.Sleep(50 * time.Millisecond)
-			for i := 0; i < limit+1000; i++ { // an empty file makes one event, so go well past the limit
+			for i := 0; i < overflowFlood; i++ { // an empty file makes one event, so go well past the limit
 				if werr := os.WriteFile(filepath.Join(dir, fmt.Sprintf("n%06d", i)), nil, 0o644); werr != nil {
 					t.Errorf("flood write %d: %v", i, werr)
 				}
@@ -372,31 +385,30 @@ func TestWatchRealOverflowWakesEverySubscriber(t *testing.T) {
 	case <-s.changed():
 	case <-s.lost():
 		t.Fatal("an overflow was reported as a loss")
-	case <-time.After(20 * time.Second):
+	case <-time.After(overflowWakeBound):
 		t.Fatal("nothing after the overflow")
 	}
 
-	// Every subscriber is woken: the other folder has no event of its own, so only the overflow's
-	// wake of everyone can reach it. The overflow event sits at the tail of the kernel's queue, so
-	// this leg waits out the hand-off of every event queued before it (~16 000 of them, no file I/O).
-	// Measured: 1.7 s of its own solo, and 1.8 s with eight whole-suite -race runs at GOMAXPROCS=1
-	// going at the same time; one instance was seen past the old 10 s bound on a machine that was also
-	// running black-box agents and builds, so the bound carries the machine's load, not one run's.
+	// Every subscriber is woken: the other folder has no event of its own, so only the overflow's wake of
+	// everyone can reach it — the control that makes the overflow wake a folder nobody watches fails
+	// here and leaves the leg above standing. The overflow sits at the tail of the kernel's queue, so
+	// this leg waits out the hand-off of what the queue kept: ~16 900 events of the 28 673 written, the
+	// rest dropped at the overflow, and no file I/O. Measured 58-67 ms.
 	select {
 	case <-s2.changed():
 	case <-s2.lost():
 		t.Fatal("an overflow was reported as a loss, for the other folder")
-	case <-time.After(30 * time.Second):
+	case <-time.After(overflowWakeBound):
 		t.Error("the overflow did not reach every subscriber")
 	}
 
-	// A scan after the overflow sees every file that was written.
+	// A scan after the overflow sees every file that was written: the "first" file plus the flood.
 	changed, _, err := scanFolder(dir, map[string]string{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(changed) != limit+1001 {
-		t.Errorf("a scan after the overflow saw %d files of %d", len(changed), limit+1001)
+	if len(changed) != 1+overflowFlood {
+		t.Errorf("a scan after the overflow saw %d files of %d", len(changed), 1+overflowFlood)
 	}
 
 	// The folder is still watched: drain the buffered wake-ups, then a new write must wake again.
