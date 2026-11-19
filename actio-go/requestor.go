@@ -29,15 +29,15 @@ type requestor struct {
 	st       *agentState
 	stopCh   chan struct{}
 
-	// The mutex of the outbound-exchange count (D-8): the third of the four the concurrency
-	// contract allows. It also guards the two dedup sets, the stopped flag, and the live deadline
-	// signals (A6); nothing else in this file takes a lock.
+	// The mutex of the outbound-exchange count (D-8). It also guards the two dedup sets, the
+	// stopped flag, and the live deadline signals; nothing else in this file takes a lock. It is
+	// taken after the publication mutex, never before it.
 	mu      sync.Mutex
 	out     int
 	stopped bool
 	ignored map[string]struct{} // D-11: the paths already reported
 	skipped map[string]struct{} // D-19: the peer schemas whose compile failure is already logged
-	// A6: the live deadline signals of the callbacks in flight, under mu. Firing one is a
+	// The live deadline signals of the callbacks in flight, under mu. Firing one is a
 	// non-blocking send on a capacity-1 channel; stop() fires every one of them.
 	deadlineSignals map[chan struct{}]struct{}
 
@@ -96,7 +96,7 @@ func (r *requestor) request(ctx context.Context, dst AgentID, name string, param
 	if err != nil {
 		return Outcome{}, err
 	}
-	// The outbound count (for busy, D-8) is kept under its own mutex, the third of the four.
+	// The outbound count (for busy, D-8) is kept under the requestor's mutex.
 	r.mu.Lock()
 	r.out++
 	tracked := !r.stopped // after stop, nobody waits: the exchange abandons at its first select
@@ -160,7 +160,7 @@ func (r *requestor) command(ctx context.Context, dst AgentID, name string, param
 		return "", &CallError{Dst: dst, Name: name, Reason: "peer does not accept our commands"}
 	}
 	// B1 for a command: the envelope, then the diarium right after, then the live signal. Commands
-	// carry no attachments (I6): the list is empty.
+	// carry no attachments: the list is empty.
 	ex, err := r.beginOutbound(ctx, dst, name, params, TypeCommand, 0, nil)
 	if err != nil {
 		return "", err
@@ -173,7 +173,7 @@ func (r *requestor) command(ctx context.Context, dst AgentID, name string, param
 }
 
 // stop releases the watchers and timers of the exchanges still going: every in-flight exchange
-// selects on stopCh and ends, and nothing is armed after it (D-9). A6: it also fires the deadline
+// selects on stopCh and ends, and nothing is armed after it (D-9). It also fires the deadline
 // signal of every callback in flight (a non-blocking send under mu); a running callback is then
 // bounded by the stopGraceTimer in runCallback (Config.StopGrace), not by stop itself.
 func (r *requestor) stop() {
@@ -230,15 +230,15 @@ func (r *requestor) callablePeer(dst AgentID, name string) (*Capability, error) 
 	return &cap, nil
 }
 
-// beginOutbound is B1: copy the attachments into forum, build the envelope, self-validate it (G-5)
-// and write <rid>.json in the destination inbox. The attachments are the outbound items (I1); a
-// refusal (I4) removes every file the call wrote and its <rid>.req/ folder, so nothing is left
+// beginOutbound is B1: copy the attachments into forum, build the envelope, self-validate it
+// and write <rid>.json in the destination inbox. The attachments are the outbound items; a
+// refusal removes every file the call wrote and its <rid>.req/ folder, so nothing is left
 // behind.
 func (r *requestor) beginOutbound(ctx context.Context, dst AgentID, name string, params any, typ string, timeout time.Duration, attachments []Attachment) (*outbound, error) {
 	st := r.st
 	now := st.now()
 	rid := newULID(now)
-	published, err := writeRequestAttachments(st, ctx, rid, attachments) // I4: the items, before the envelope
+	published, err := writeRequestAttachments(st, ctx, rid, attachments) // The items, before the envelope
 	if err != nil {
 		return nil, err
 	}
@@ -265,7 +265,7 @@ func (r *requestor) beginOutbound(ctx context.Context, dst AgentID, name string,
 		return nil, err
 	}
 	if _, err := validateRequestFile(raw); err != nil {
-		return nil, err // G-5: what we are about to write must conform
+		return nil, err // What we are about to write must conform
 	}
 	if err := st.files.writeBytesAtomic(filepath.Join(r.inboxOf(dst), string(rid)+".json"), raw, st.folders.agent); err != nil {
 		return nil, err
@@ -325,20 +325,20 @@ func (r *requestor) finishAnswered(ex *outbound, capObj *Capability, resRaw []by
 
 // confirm is B3 (+D-13) and B5: the attachments callback (A2, strictly before the outreq line and
 // the .con.json write), then the diarium, then the live signal, then the confirmation file, then the
-// attachment cleanup (C2). A callback error never stops the protocol (A4): one log event, the
+// attachment cleanup. A callback error never stops the protocol: one log event, the
 // message in the outcome, confirm as usual.
 func (r *requestor) confirm(ex *outbound, resRaw []byte, body *ResponseBody, final string, opts RequestOptions) (Outcome, error) {
 	st := r.st
 	out := Outcome{FinalStatus: final, Response: body}
-	// A7: the outcome's attachments are the response's attachments, never nil, in order. Names that
-	// break C1 are left out of both the outcome and the callback, and each one is logged once.
+	// The outcome's attachments are the response's attachments, never nil, in order. Names that
+	// break the containment rule are left out of both the outcome and the callback, and each one is logged once.
 	cbNames, cbPaths := attachmentsOutcome(st, ex.rid, body)
 	out.Attachments = cbNames
-	// A2: the callback runs strictly before the outreq line and the .con.json write, on its own
-	// goroutine (A5), with the stop bound (A6): the stopGraceTimer in runCallback, then abandon.
+	// The callback runs strictly before the outreq line and the .con.json write, on its own
+	// goroutine, with the stop bound: the stopGraceTimer in runCallback, then abandon.
 	// Not called for no callback, an empty list, or a cancelled request.
 	if opts.OnAttachments != nil && len(cbNames) > 0 && final != FinalCancelled {
-		ctx, cancel := r.callbackCtx(ex, body) // A3: the deadline signal; A6: stop fires it
+		ctx, cancel := r.callbackCtx(ex, body) // The deadline signal; Stop fires it
 		abandonedOut, abandoned := runCallback(st, ctx, cancel, opts.OnAttachments, r.stopCh, st.config.StopGrace, ex, body, &out, cbNames, cbPaths)
 		if abandoned {
 			return abandonedOut, nil
@@ -367,12 +367,12 @@ func (r *requestor) confirm(ex *outbound, resRaw []byte, body *ResponseBody, fin
 	return out, werr
 }
 
-// callbackCtx is A3 and A6: the callback's context, Done at the deadline (response.ts +
+// callbackCtx is the callback's context, Done at the deadline (response.ts +
 // ConfirmTimeout - attachmentsDeadlineMargin, read through the agent's clock) or at stop. If the
 // deadline instant has passed, the signal fires at once; a signal registered after stop() fires at
 // once too (r.stopped read under mu at registration). Invariant: it never blocks while holding mu;
-// every send on a deadline signal is non-blocking (fireSignal). No lock is held across the callback
-// (A5); its stop bound is the stopGraceTimer in runCallback (Config.StopGrace).
+// every send on a deadline signal is non-blocking (fireSignal). No lock is held across the callback;
+// its stop bound is the stopGraceTimer in runCallback (Config.StopGrace).
 func (r *requestor) callbackCtx(ex *outbound, body *ResponseBody) (context.Context, context.CancelFunc) {
 	st := r.st
 	sig, stopTimer := deadlineSignal(st.now(), st.config.ConfirmTimeout, body.TS)

@@ -17,9 +17,9 @@ import (
 )
 
 // answerBound is the named bound on a leg whose only bound is the test's own cooperation (its
-// x.answer, or a test action like deleting the destination folder): if a mutant stops the answer
-// path, the leg fails at this bound with a message instead of hanging the suite (plan §5, oracle
-// rule 3). One constant for the whole family of answer-bounded legs, named again in the message.
+// x.answer, or a test action like deleting the destination folder): if a change breaks the answer
+// path, the leg fails at this bound with a message instead of hanging the suite.
+// One constant for the whole family of answer-bounded legs, named again in the message.
 const answerBound = 5 * time.Second
 
 // testCapability is the one capability the fake peers offer; its result schema is what the
@@ -179,7 +179,7 @@ func cancelBody() ResponseBody {
 }
 
 // okBodyWithAttachment is a normal (non-error, non-cancellation) response that lists one attachment,
-// so the requestor's attachments callback is invoked (A2).
+// so the requestor's attachments callback is invoked.
 func okBodyWithAttachment(name string) ResponseBody {
 	return ResponseBody{TS: time.Now().Unix(), Nonce: newNonce(), Error: false, Cancellation: false, Result: json.RawMessage(`{"ok":true}`), Attachments: []string{name}}
 }
@@ -579,7 +579,7 @@ func TestRequestCallabilityRefusals(t *testing.T) {
 	}
 }
 
-// Row 6.4: the requestor validates its own file before it writes it (G-5). An outbound request
+// Row 6.4: the requestor validates its own file before it writes it. An outbound request
 // whose built file would not conform to request.schema.json is refused — the error is ours, and
 // nothing is written: no <rid>.json in the destination inbox, no outreq diarium line. The
 // injection point is from the public surface: a capability name with a space, which the schema's
@@ -821,7 +821,7 @@ func TestCommandWritesEnvelopeAndReportsSent(t *testing.T) {
 	if jerr := json.Unmarshal(file.Request, &body); jerr != nil {
 		t.Fatal(jerr)
 	}
-	// I6: a command carries no attachments, and the key is present as [] — never null, never absent.
+	// A command carries no attachments, and the key is present as [] — never null, never absent.
 	if body.Attachments == nil || len(body.Attachments) != 0 {
 		t.Fatalf("the command's attachments list is not the empty list: %v (I6: a command carries no attachments, written as [])", body.Attachments)
 	}
@@ -844,7 +844,7 @@ func TestRequestAttachmentsPublishedAndDeleted(t *testing.T) {
 	}
 	done := runRequest(t, x.r, "peer", "cap", nil, RequestOptions{Attachments: []Attachment{FileAttachment(src)}})
 	rid := waitForRequest(t, x.inbox)
-	forumFile := filepath.Join(x.root, FolderForum, string(rid)+".req", "a.txt") // I3: forum/<rid>.req/<name>
+	forumFile := filepath.Join(x.root, FolderForum, string(rid)+".req", "a.txt") // Forum/<rid>.req/<name>
 	waitForFile(t, forumFile)
 	x.answer(rid, okBody())
 	select {
@@ -1031,7 +1031,7 @@ func TestRequestAbandonLogsAttachmentDeletionFailure(t *testing.T) {
 	}()
 	rid := waitForRequest(t, x.inbox)
 	forum := filepath.Join(x.root, FolderForum)
-	waitForFile(t, filepath.Join(forum, string(rid)+".req", "att.bin")) // I3: forum/<rid>.req/<name>
+	waitForFile(t, filepath.Join(forum, string(rid)+".req", "att.bin")) // Forum/<rid>.req/<name>
 	// The attachment is published: make the forum read-only so B5's deletion fails with a real
 	// error (a removed forum would not do: removePath treats a missing file as success).
 	if err := os.Chmod(forum, 0o500); err != nil {
@@ -1145,14 +1145,14 @@ func TestRequestD13ArchivedBeforeConfirm(t *testing.T) {
 	settleGoroutines(t, before)
 }
 
-// T6 (I4): a refusal on the request side leaves nothing behind. Four refusals — two items with the
+// A refusal on the request side leaves nothing behind. Four refusals — two items with the
 // same name, a path that names no file, a generator that fails after a valid item, and a call
 // cancelled while a generator waits — each one leaves the peer's inbox without an envelope and the
 // forum without anything from that call.
 func TestRequestAttachmentRefusalLeavesNothing(t *testing.T) {
 	// L: a real directory that a FileAttachment names; the path branch must refuse it, not copy it.
 	dirItem := t.TempDir()
-	// J and L: the names that break the containment rule (C1) and the directory item are refused
+	// J and L: the names that break the containment rule and the directory item are refused
 	// before anything is written. The path-branch legs (the missing file, J, and L) run with a
 	// bounded ctx (jBound, named): if a mutant lets an item through, the request proceeds as a live
 	// call with no answerer, and the bound turns the hang into a fast, named failure.
@@ -1181,7 +1181,7 @@ func TestRequestAttachmentRefusalLeavesNothing(t *testing.T) {
 				GeneratedAttachment("fail.txt", func(ctx context.Context) ([]byte, error) { return nil, errors.New("the generator failed") }),
 			},
 		},
-		// J: names that break the containment rule (C1) are refused before anything is written.
+		// J: names that break the containment rule are refused before anything is written.
 		{
 			name:  "a data item named ..",
 			items: []Attachment{DataAttachment("..", []byte("escape"))},
@@ -1355,7 +1355,7 @@ func TestRequestResponseAttachmentNameBreakingC1IsLeftOut(t *testing.T) {
 	}
 }
 
-// TestRequestorCallbackStartsAfterStop (T15c: A6): a callback that starts after stop() gets a ctx
+// TestRequestorCallbackStartsAfterStop : a callback that starts after stop() gets a ctx
 // that is Done at once — the registration path fires the signal for a stopped requestor. The
 // control leg proves the row is about the stop, not about the deadline: without a stop, the same
 // ctx is not Done within 300 ms (the deadline is 105 s ahead).
@@ -1386,7 +1386,7 @@ func TestRequestorCallbackStartsAfterStop(t *testing.T) {
 		}
 	})
 	// The same registration with ConfirmTimeout 1.5 s — below the 15 s margin, so the deadline
-	// signal is already full (control M10 blocks on the send there). callbackCtx must return within
+	// signal is already full (a blocking send there would hang). callbackCtx must return within
 	// the named bound (a blocking send on the full signal would hold mu for ever), its ctx must be
 	// Done, and outboundCount must then return within the named bound (mu is free). Every wait is
 	// bounded, so a deadlock fails by name; the mutex probe says which half broke.
@@ -1432,7 +1432,7 @@ const n1StopBound = 2 * time.Second
 
 // TestRequestorStopFiresAFullSignal (N1): stop() fires a deadline signal that is already full.
 // A callback ctx is registered with ConfirmTimeout 1.5 s (the deadline instant has passed, so the
-// signal is full at registration — the state T15d proved callbackCtx survives). That signal's
+// signal is full at registration — a state callbackCtx must survive). That signal's
 // draining goroutine (the one callbackCtx starts to cancel the ctx) receives from the signal and
 // calls the context's cancel; the removal from r.deadlineSignals happens in the returned cancel
 // function, under r.mu. The drain races stop(), so a full signal at stop() time is a window, and
@@ -1441,7 +1441,7 @@ const n1StopBound = 2 * time.Second
 // received, and (b) the deadline instant had already passed at registration (the r.stopped branch
 // or the at-once send filled it) and the goroutine has not yet been scheduled. stop()'s loop must
 // fire every registered signal without blocking, and this undrained one is what pins the
-// blocking-send bug (M11) deterministically. stop() is called once, from a goroutine, waited on the
+// blocking-send bug deterministically. stop() is called once, from a goroutine, waited on the
 // named bound. After it returns: the ctx is Done, and outboundCount() — in a goroutine, bounded at
 // the named 100 ms — returns, proving r.mu is free.
 func TestRequestorStopFiresAFullSignal(t *testing.T) {
@@ -1450,9 +1450,9 @@ func TestRequestorStopFiresAFullSignal(t *testing.T) {
 	x.r.st.config.ConfirmTimeout = 1500 * time.Millisecond // below the margin: the deadline has passed, the signal is full
 	bodyTS := time.Now().Unix()
 	ctx, cancel := x.r.callbackCtx(&outbound{rid: newULID(time.Now())}, &ResponseBody{TS: bodyTS})
-	// No deferred cancel(): the returned cancel locks r.mu, and under the M11 mutation stop() holds
+	// No deferred cancel(): the returned cancel locks r.mu, and if stop() ever held
 	// r.mu for ever, so a deferred cancel would hang the test goroutine. The ctx is cancelled by the
-	// draining goroutine callbackCtx started; that goroutine may leak under M11, which is fine.
+	// draining goroutine callbackCtx started; that goroutine could leak in that case, which is acceptable in a test.
 	_ = cancel
 	// A second, full signal with no draining goroutine: stop()'s loop must fire it without blocking.
 	stuck := make(chan struct{}, 1)
@@ -1484,9 +1484,9 @@ func TestRequestorStopFiresAFullSignal(t *testing.T) {
 	}
 }
 
-// --- D-25 attachments: the requestor's callback (A2, A3, A4) ------------------------
+// --- D-25 attachments: the requestor's callback ------------------------
 
-// TestRequestDeadlineSignal (D-25 T9, A3): the deadline signal fires at response.ts + 120s - 15s,
+// TestRequestDeadlineSignal (D-25): the deadline signal fires at response.ts + 120s - 15s,
 // measured with the agent's clock. (a) With the real clock the deadline is 105s in the future, so the
 // signal is not fired when the callback starts (the callback's bounded wait runs to the bound).
 // (b) With the requestor's clock pushed forward 110s the deadline is 5s in the past, so the signal
@@ -1591,7 +1591,7 @@ func TestRequestDeadlineSignal(t *testing.T) {
 	})
 }
 
-// TestRequestCallbackErrorStillConfirmed (D-25 T10, A4): a callback that fails never stops the
+// TestRequestCallbackErrorStillConfirmed (D-25): a callback that fails never stops the
 // protocol. The outcome is still confirmed, the attachments error holds the callback's message, and
 // exactly one log event names the rid.
 func TestRequestCallbackErrorStillConfirmed(t *testing.T) {
@@ -1651,7 +1651,7 @@ drained:
 	}
 }
 
-// TestRequestCallbackNotCalledWhenCancelled (D-25 T13, A2): with a raw test receiver, the requestor
+// TestRequestCallbackNotCalledWhenCancelled (D-25): with a raw test receiver, the requestor
 // cancels; once <rid>.can.json appears the test writes a normal response that lists an attachment. The
 // callback is never called (the request was cancelled) and the outcome is cancelled.
 func TestRequestCallbackNotCalledWhenCancelled(t *testing.T) {

@@ -40,7 +40,7 @@ func publishSpec(files *fileIO, folder string, spec *Spec) error {
 	}
 	checked, err := validateSpec(raw)
 	if err != nil {
-		return err // G-5: nothing invalid reaches the tree, so no file is created or changed
+		return err // Nothing invalid reaches the tree, so no file is created or changed
 	}
 	return files.writeJSONAtomic(filepath.Join(folder, "spec.json"), checked, folder)
 }
@@ -53,7 +53,7 @@ func publishStatus(files *fileIO, folder string, status *Status) error {
 	}
 	checked, err := validateStatus(raw)
 	if err != nil {
-		return err // G-5: nothing invalid reaches the tree, so no file is created or changed
+		return err // Nothing invalid reaches the tree, so no file is created or changed
 	}
 	return files.writeJSONAtomic(filepath.Join(folder, "status.json"), checked, folder)
 }
@@ -69,7 +69,7 @@ func publishAnnounce(files *fileIO, log *diaria, agentFolder, nuntiumDir string,
 	}
 	checked, err := validateAnnounce(raw)
 	if err != nil {
-		return err // G-5: the announce file is not written and the diarium is not touched
+		return err // The announce file is not written and the diarium is not touched
 	}
 	if err := files.makeDir(nuntiumDir); err != nil {
 		return err
@@ -90,7 +90,7 @@ func Broadcast(cfg Config, text string) error {
 		return err
 	}
 	if _, err := validateAnnounce(raw); err != nil {
-		return err // G-5: the reserved file is not written
+		return err // The reserved file is not written
 	}
 	// A tool write: its own provider from cfg.Sync, no agent involved. Its hooks cannot fail here —
 	// Notify and Delay have no error path and Flush is never called — so the sink has nothing to

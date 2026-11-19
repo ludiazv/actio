@@ -662,7 +662,7 @@ func TestAgentBusyOutbound(t *testing.T) {
 	})
 }
 
-// TestAgentTwoAgentsExchange (M3): two agents in one process exchange a request, a response and a
+// TestAgentTwoAgentsExchange: two agents in one process exchange a request, a response and a
 // confirmation; a cancelled request leaves the cancellation in the peer's inbox.
 func TestAgentTwoAgentsExchange(t *testing.T) {
 	root := t.TempDir()

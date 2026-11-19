@@ -269,12 +269,13 @@ their tests:
   `attachments.go` owns those rules, as `actio-ts` does in `src/attachments.ts`; `requestor.go` and `receiver.go`
   hold the call sites. `109 attachment_unavailable` is a required `A0` check, and cleanup deletes the folder the
   exchange created (`B5`/give-up for `.req/`, `A4` for `.res/`), never anything else.
-- **Five mutexes, in five named places, and no more.** The publication mutex, the `OnEvent` dispatch mutex,
+- **Few mutexes, each in a named place.** The publication mutex, the `OnEvent` dispatch mutex,
   the outbound-exchange count mutex (`requestor.go`), the watcher's folder-table mutex (`watch.go`), and the
   published-attachment list of one exchange (`receiver.go`) — one mutex per exchange, created in the handler
   goroutine's own closure, guarding that list and nothing else, never held across a write, user code or file I/O.
-  No agent-lifecycle mutex: the lifecycle is a channel, and `onEvent` queues callbacks instead of holding a mutex
-  across them.
+  Three more are leaves guarding their own start/stop state: the heartbeat's (`status.go`) and the mutagen
+  provider's two (`sync.go`). No agent-lifecycle mutex: the lifecycle is a channel, and `onEvent` queues callbacks
+  instead of holding a mutex across them. `internals.md` lists them all with the lock order.
 
 The decisions named above are the ones where this port chose something. **The other decision numbers — D-2, D-3,
 D-4, D-5, D-6, D-8, D-12, D-13, D-14, D-16, D-17, D-21 — are *as in `actio-ts`***: the port copies the reference's
@@ -288,7 +289,7 @@ record. The protocol's own behaviour is not in this list.
 | Difference | Why | Where it is pinned |
 |---|---|---|
 | **A stop command's bound: `StopGrace + 30 s`** (D-9). | The reference's command lane has **no** bound: `drainCommands` (`actio-ts/src/receiver.ts:269-284`) and the stop path after the grace (`actio-ts/src/agent.ts:259-292`) await a handler forever. A handler that never returns leaves a TS agent unable to stop; ours returns `ctx.Err()` and reports. Hardening, not a behaviour change for any conforming handler. | `TestAgentCommandStopBound`, `TestAgentStopBoundedWithStuckTick`, `TestAgentAbortStartBoundedByCtx` |
-| **`restart` clamps its delay at 60 s, and a stop or a start cancels the pending restart** (D-10). | The reference sleeps for whatever `delay` says and nothing cancels the sleep, so `delay: 100000` parks an agent and a stop during it is ignored. The clamp (`maxRestartDelay`) and the cancellation are ours. | `TestAgentClampedRestartDelay`, `TestAgentRestartFractionalDelayIsHonoured`, `TestAgentStopDuringRestartDelayLeavesDown` |
+| **A stop or a start cancels a pending restart** (D-10). | Both implementations clamp the delay at 60 s. Here a stop or a start during the delay also cancels the restart, so the agent stays down when it was asked to stop. | `TestAgentClampedRestartDelay`, `TestAgentRestartFractionalDelayIsHonoured`, `TestAgentStopDuringRestartDelayLeavesDown` |
 | **A broken peer response is reported once per `(path, content hash)`, not `(path, mtime)`** (D-11). | A byte-identical rewrite is not new news. The key only limits repeated reports; nothing is skipped that was not already reported. | `TestRequestIgnoredRewriteReportedAgain`: one report through many looks, a second when the bytes change, still two when the same bytes are re-sent under a new mtime |
 | **Capability schemas are RE2.** No lookahead, no backreferences; Ajv's other strict checks (`strictTypes`, `strictRequired`) are not ported (D-19). | Go's `regexp` cannot express those constructs. An own schema using one is a registration error; a peer's schema that fails to compile skips the parameter checks and logs once — the same path Ajv's unknown-keyword failure takes. | `TestCompileCapability`, `TestBadSchemaFailsAtCompile`, `TestNilCapabilitySchemasSkipChecks` |
 | **Six exports D-25 added on top of the reference's surface, in Go shapes:** `Attachment`, `FileAttachment`, `DataAttachment`, `GeneratedAttachment`, `AttachmentsCallback`, `CopyAttachmentsTo`, plus the `Outcome`/`CallContext`/`RequestOptions` fields. | The reference (which has D-25 too) spells one item as a **union** — `string \| {path,name?} \| {name, data: bytes \| () => bytes}` — because a bare path must keep working in TypeScript. Go has tagged unions nowhere, so it is one struct with exactly one source set, checked at the call, and three constructors that say which. The callback is the same rule in Go's idiom: `(ctx, rid, names, paths) error` instead of `(paths, info) => Promise<void>`, with the deadline signal carried by the `ctx`. The reference also exports its containment helpers (`isSafeAttachmentName`, `resolveAttachment`); ours are internal, because nothing outside the module may resolve a forum path. | `TestRequestAttachmentRefusalLeavesNothing`, `TestRecvPublishAttachmentRules`, and the `D25` rows in `CONFORMANCE.md` |

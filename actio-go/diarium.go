@@ -36,7 +36,7 @@ func (d *diaria) append(line DiariumLine) error {
 		return err
 	}
 	if _, err := validateDiariumLine(raw); err != nil {
-		return err // G-5: the invalid line is not written
+		return err // The invalid line is not written
 	}
 	return d.files.appendJSONL(filepath.Join(d.folder, "diarium.jsonl"), raw)
 }

@@ -524,7 +524,7 @@ func (a *Agent) Log(message string) error {
 }
 
 // onEvent is the agent's dispatch of observability events. The dispatch mutex guards the queue
-// only (the second of the four): an event that arrives while a delivery is in progress joins the
+// only, and is never nested with another lock: an event that arrives while a delivery is in progress joins the
 // queue, and whoever is delivering delivers the rest, in order, one at a time. No callback runs
 // under a mutex, so any API may be called from a callback.
 func (a *Agent) onEvent(e Event) {

@@ -656,8 +656,8 @@ func nilHandler() CapabilityHandler {
 }
 
 // writeRequestWithAttachments writes a valid request envelope for the capability name into the inbox,
-// listing the given forum-relative attachment names. It is the raw-envelope shape T3/T4 need: a fixture
-// that must not cooperate with the H1 rule it tests (the requestor is not involved).
+// listing the given forum-relative attachment names. It is the raw-envelope shape the 109 tests need: a fixture
+// that must not cooperate with the 109 rule it tests (the requestor is not involved).
 func (tt *recvTest) writeRequestWithAttachments(t *testing.T, rid RID, name string, params json.RawMessage, attachments []string) {
 	t.Helper()
 	now := tt.now()
@@ -676,7 +676,7 @@ func (tt *recvTest) writeRequestWithAttachments(t *testing.T, rid RID, name stri
 	}
 }
 
-// TestRecvCode109MissingAttachment (D-25 T3, H1): a raw request envelope that lists a request
+// TestRecvCode109MissingAttachment (D-25): a raw request envelope that lists a request
 // attachment which does not exist is rejected with code 109 before any work starts, and the handler is
 // never called. The fixture is a raw envelope (the requestor is not involved): it must not cooperate
 // with the rule it tests.
@@ -699,7 +699,7 @@ func TestRecvCode109MissingAttachment(t *testing.T) {
 	}
 }
 
-// TestRecvCode109AttachmentEscapesForum (D-25 T4, H1 + C1): for each of the escape names, with a real
+// TestRecvCode109AttachmentEscapesForum (D-25, the containment rule): for each of the escape names, with a real
 // file at the escaped target, and for a name that is a directory in the forum, the request is rejected
 // with 109, the handler is not called, and nothing outside the forum is read or deleted (the escaped
 // target still exists).
@@ -757,7 +757,7 @@ func TestRecvCode109AttachmentEscapesForum(t *testing.T) {
 	})
 }
 
-// TestRecvCode109PendingRequestAfterRequestorGaveUp (H: H1 + C1, the pending path): a <rid>.json
+// TestRecvCode109PendingRequestAfterRequestorGaveUp (the 109 check and the containment rule, the pending path): a <rid>.json
 // that lists <rid>.req/gone.bin is already in the inbox when the receiver starts, and there is no
 // forum folder. The requestor has already given up — the fixture is a raw envelope written
 // directly, with no requestor involved. The receiver picks the request up at start and rejects it
@@ -1720,7 +1720,7 @@ func TestRecvIgnoredRequestDropsDeferred(t *testing.T) {
 	}
 }
 
-// T11 (I5): the response-side publish. Publishing ../x fails and writes nothing; the same name
+// The response-side publish. Publishing ../x fails and writes nothing; the same name
 // twice fails the second time and leaves the first file unchanged; a failing generator writes
 // nothing; a local-file item publishes its bytes.
 func TestRecvPublishAttachmentRules(t *testing.T) {
@@ -1831,7 +1831,7 @@ func TestRecvPublishAttachmentRules(t *testing.T) {
 	}
 }
 
-// TestRecvPublishAttachmentConcurrent (I5): a handler that publishes from its own goroutines is a
+// TestRecvPublishAttachmentConcurrent: a handler that publishes from its own goroutines is a
 // shape a user writes. Leg (a): eight names from eight goroutines — all eight publishes succeed and the
 // response lists all eight (the list is what the unsynchronised append breaks). Leg (b): one name from
 // two goroutines — exactly one publish succeeds and the other is refused (no silent overwrite), and the

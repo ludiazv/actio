@@ -34,7 +34,7 @@ type CommandHandler func(ctx context.Context, params json.RawMessage, cmd *Comma
 
 // CallContext is what a capability handler knows about its request. Cancellation arrives through
 // ctx, not through a field (TS: ctx.signal). Attachments are the forum-relative names of the
-// request's attachments, and AttachmentPaths their absolute paths in forum, in the same order (H2):
+// request's attachments, and AttachmentPaths their absolute paths in forum, in the same order:
 // the handler reads them through the paths; the library never copies them. The paths are guaranteed
 // until the handler returns, unless the request was cancelled (the requestor may then give up and
 // delete them, spec B2).
@@ -42,9 +42,9 @@ type CallContext struct {
 	RID             RID
 	Src             AgentID
 	Attachments     []string // request attachments, as paths relative to forum
-	AttachmentPaths []string // absolute paths of the request attachments in forum, same order (H2)
+	AttachmentPaths []string // absolute paths of the request attachments in forum, same order
 	// PublishAttachment writes one response attachment into forum and returns its forum-relative
-	// name (I5). It fails, and writes nothing, when the name breaks C1, the name was already
+	// name. It fails, and writes nothing, when the name breaks the containment rule, the name was already
 	// published in this exchange, or the item's generator fails. It is safe to call from goroutines
 	// the handler starts: the name is reserved for the exchange at the call, so two concurrent
 	// publishes of one name cannot both write, and the handler's context is valid until the handler
@@ -61,8 +61,8 @@ type CommandContext struct {
 // Outcome is the end of a request (lane B). FinalStatus is "confirmed", "cancelled" or "abandoned";
 // Response is nil when no response was received. A peer's error answer is not a Go error: check
 // Response.Error. Attachments is the forum-relative names the response listed, in order, and []
-// when there is none (A7); a caller without a callback still learns what it missed. AttachmentsError
-// is the callback's error message, or none (A4).
+// when there is none; a caller without a callback still learns what it missed. AttachmentsError
+// is the callback's error message, or none.
 type Outcome struct {
 	FinalStatus      string
 	Response         *ResponseBody
@@ -71,39 +71,39 @@ type Outcome struct {
 }
 
 // RequestOptions tunes one request. Timeout 0 waits until ctx is done; a positive Timeout is written
-// to the envelope in whole seconds, rounded up. Attachments are the outbound items (I1); OnAttachments
-// is the callback that runs strictly before the confirmation (A1).
+// to the envelope in whole seconds, rounded up. Attachments are the outbound items; OnAttachments
+// is the callback that runs strictly before the confirmation.
 type RequestOptions struct {
 	Timeout       time.Duration
 	Attachments   []Attachment
 	OnAttachments AttachmentsCallback
 }
 
-// Attachment is one outbound item (I1): exactly one of Path, Data, Generate is set. Name is required
+// Attachment is one outbound item: exactly one of Path, Data, Generate is set. Name is required
 // for Data and Generate; for Path it defaults to the file's basename. Names use / on every OS and
-// must pass the containment rule (C1).
+// must pass the containment rule.
 type Attachment struct {
 	Name     string
 	Path     string
 	Data     []byte
-	Generate func(ctx context.Context) ([]byte, error) // ctx = the request's ctx (I4) or the handler's (I5)
+	Generate func(ctx context.Context) ([]byte, error) // ctx = the request's ctx or the handler's
 }
 
-// FileAttachment is an I1 local-file item: a path, with the name defaulting to the basename.
+// FileAttachment is a local-file item: a path, with the name defaulting to the basename.
 func FileAttachment(path string) Attachment { return Attachment{Path: path} }
 
-// DataAttachment is an I1 data item: a name plus bytes.
+// DataAttachment is a data item: a name plus bytes.
 func DataAttachment(name string, data []byte) Attachment { return Attachment{Name: name, Data: data} }
 
-// GeneratedAttachment is an I1 generated-data item: a name plus a function that returns the bytes.
+// GeneratedAttachment is a generated-data item: a name plus a function that returns the bytes.
 func GeneratedAttachment(name string, gen func(ctx context.Context) ([]byte, error)) Attachment {
 	return Attachment{Name: name, Generate: gen}
 }
 
-// AttachmentsCallback runs strictly before the confirmation (A2). ctx is Done at the deadline (A3)
-// or at Stop (A6); it is not the request's ctx. names and paths are the forum-relative names and
-// the absolute paths of the response's attachments, in response order (A1); names that break C1 are
-// left out and logged once (A7).
+// AttachmentsCallback runs strictly before the confirmation. ctx is Done at the deadline
+// or at Stop; it is not the request's ctx. names and paths are the forum-relative names and
+// the absolute paths of the response's attachments, in response order (A1); names that break the containment rule are
+// left out and logged once.
 type AttachmentsCallback func(ctx context.Context, rid RID, names, paths []string) error
 
 // StopOptions: Force cancels the work in progress instead of letting it finish within StopGrace.

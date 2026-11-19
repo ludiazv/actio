@@ -776,7 +776,7 @@ func (r *receiver) accept(src AgentID, body *RequestBody) (entry *capabilityEntr
 	if body.Timeout != 0 && body.TS+int64(body.Timeout) < r.st.now().Unix() {
 		return nil, CodeRequestExpired, "request_expired: the timeout passed before acceptance"
 	}
-	// H1 (a required check, code 109): every listed request attachment must pass C1 and be an
+	// 109 (a required check): every listed request attachment must pass the containment rule and be an
 	// existing regular file (a directory does not count). The C1 check here is deliberate: these
 	// are peer names from the request, not items, so attachmentNameOf does not apply. The handler
 	// is never called; the same check runs for requests found pending at startup.
@@ -805,8 +805,8 @@ func (r *receiver) startWork(ex *exchange, entry *capabilityEntry, body *Request
 		var result any
 		var err error
 		var atts []string
-		// I5: a handler may publish from its own goroutines. This per-exchange mutex guards `atts`
-		// (the published names) only — plan §5 names it as the fifth place a mutex is allowed, and the
+		// A handler may publish from its own goroutines. This per-exchange mutex guards `atts`
+		// (the published names) only. It is one of the few mutexes the package allows (see internals.md), and the
 		// rule is that it stays a leaf. It is created in the handler goroutine's closure, is not
 		// reachable from the receiver loop, never takes another lock, and is never held across
 		// writeAttachmentItem or across anything that runs user code or does file I/O: it is held only
@@ -822,9 +822,9 @@ func (r *receiver) startWork(ex *exchange, entry *capabilityEntry, body *Request
 			}()
 			call := &CallContext{
 				RID: ex.rid, Src: ex.header.Src, Attachments: body.Attachments,
-				AttachmentPaths: attachmentPaths(body.Attachments, r.st.folders.forum), // H2: the absolute paths
-				PublishAttachment: func(a Attachment) (string, error) { // I5: the handler's publish
-					name, err := attachmentNameOf(a) // I1+C1: the resolved name, once per item
+				AttachmentPaths: attachmentPaths(body.Attachments, r.st.folders.forum), // The absolute paths
+				PublishAttachment: func(a Attachment) (string, error) { // The handler's publish
+					name, err := attachmentNameOf(a) // The resolved name, once per item
 					if err != nil {
 						return "", err
 					}
@@ -1021,9 +1021,10 @@ func (r *receiver) archive(ex *exchange) {
 	for _, suffix := range []string{".json", ".can.json", ".res.json", ".con.json"} {
 		_ = r.st.files.removePath(filepath.Join(r.st.folders.inbox, string(ex.rid)+suffix))
 	}
-	// C3: delete each published response attachment, then the <rid>.res/ folder. This includes
-	// attachments published by a handler whose exchange ended in a cancellation or an error
-	// response (that response lists []). A file or folder that is already gone is not an error.
+	// Delete each published response attachment, then the <rid>.res/ folder. This includes
+	// attachments published by a handler whose exchange ended in a cancellation response (which
+	// lists []) or in a handler-error response (which lists what the handler published). A file
+	// or folder that is already gone is not an error.
 	for _, name := range ex.responseAttachments {
 		_ = r.st.files.removePath(filepath.Join(r.st.folders.forum, filepath.FromSlash(name)))
 	}

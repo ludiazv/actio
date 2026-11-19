@@ -466,17 +466,17 @@ func TestE21WatchLost(t *testing.T) {
 	})
 }
 
-// ---- D-25 attachments, the end-to-end rows (T1, T2, T5, T7, T8, T12, T14, T15, T16) ----
+// ---- D-25 attachments, the end-to-end rows ----
 //
 // Every row runs on real agents: a real handler on a real receiver, called by a real requestor,
 // both started on a t.TempDir() root; a fixture must not cooperate with the rule it tests. The
-// unit rows (T3, T4, T6, T9 to T11, T13) are in requestor_test.go and receiver_test.go.
+// unit cases are in requestor_test.go and receiver_test.go.
 
 // tForumBound is the named bound for the "the exchange's forum folder is gone after the archive"
-// wait: the oracle's rows (T7, T12, T16) name 10 s for this observation.
+// wait: 10 s.
 const tForumBound = 10 * time.Second
 
-// t15StopBound is T15's named bound: T15's requestor runs with StopGrace at 1 s, and the A6 wait
+// t15StopBound is the stop test's named bound: its requestor runs with StopGrace at 1 s, and the callback's stop wait
 // of stopInternal (waitBounded(ctx, &st.req.inflight), agent.go) is bounded here by the 1 s Stop
 // ctx, so Stop() must return within 1 s + 5 s of slack.
 const t15StopBound = 6 * time.Second
@@ -523,7 +523,7 @@ func e2eOutreqRequest(t *testing.T, env ExchangeEnvelopes) (Header, RequestBody)
 }
 
 // e2ePublishCap is a capability handler that publishes the named response attachments (in a stable
-// order) and returns a marker; the mutator, when non-nil, runs after the publishes (T16 deletes
+// order) and returns a marker; the mutator, when non-nil, runs after the publishes (the copy-helper test deletes
 // one published file).
 func e2ePublishCap(publishes map[string][]byte, after func(*CallContext)) CapabilityHandler {
 	return func(ctx context.Context, p json.RawMessage, c *CallContext) (any, error) {
@@ -557,7 +557,7 @@ func publishNames(m map[string][]byte) []string {
 	return keys
 }
 
-// TestT1RequestAttachmentsReachTheHandlerAndAreCleaned (T1: G1, I1, I3, H2, C2): the request
+// TestT1RequestAttachmentsReachTheHandlerAndAreCleaned : the request
 // carries three items with distinct contents — a local file given as a bare path, a data item, and
 // an async generator item. The handler sleeps 300 ms, then reads the three files through the
 // handler paths and returns their contents. The result equals the original bytes, and the envelope
@@ -581,7 +581,7 @@ func TestT1RequestAttachmentsReachTheHandlerAndAreCleaned(t *testing.T) {
 		if len(c.AttachmentPaths) != 3 {
 			return nil, &Error{Code: 1000, Message: "want 3 attachment paths, got " + strconv.Itoa(len(c.AttachmentPaths))}
 		}
-		time.Sleep(300 * time.Millisecond) // G1: the files must survive the work
+		time.Sleep(300 * time.Millisecond) // The files must survive the work
 		result := map[string]any{}
 		for i, p := range c.AttachmentPaths {
 			b, err := os.ReadFile(p)
@@ -624,7 +624,7 @@ func TestT1RequestAttachmentsReachTheHandlerAndAreCleaned(t *testing.T) {
 			t.Errorf("the handler read %q for item %s, want the original %q", got, i, w)
 		}
 	}
-	// The envelope lists <rid>.req/<name> for each item, in list order (I3).
+	// The envelope lists <rid>.req/<name> for each item, in list order.
 	header, body := e2eOutreqRequest(t, e2eLastOutreq(t, root, "alpha"))
 	wantNames := []string{
 		string(header.RID) + ".req/src-file.txt",
@@ -647,7 +647,7 @@ func TestT1RequestAttachmentsReachTheHandlerAndAreCleaned(t *testing.T) {
 	}
 }
 
-// TestT2CancelledRequestKeepsAttachmentsUntilTheExchangeEnds (T2: G1, C2 on cancel): the handler
+// TestT2CancelledRequestKeepsAttachmentsUntilTheExchangeEnds (cleanup on cancel): the handler
 // blocks until it sees the cancel signal, then reads its attachments and finds them still there
 // (B4 deletes nothing). After the exchange ends cancelled, the files and the folder are gone.
 func TestT2CancelledRequestKeepsAttachmentsUntilTheExchangeEnds(t *testing.T) {
@@ -715,11 +715,11 @@ func TestT2CancelledRequestKeepsAttachmentsUntilTheExchangeEnds(t *testing.T) {
 	}
 }
 
-// t5BarrierBound is the named bound on T5's barrier wait: both exchanges must be inside the
+// t5BarrierBound is the named bound on the barrier wait: both exchanges must be inside the
 // receiver's work (and their items in the forum) before the row gives up.
 const t5BarrierBound = 4 * time.Second
 
-// TestT5ConcurrentRequestorsDoNotCollideInTheForum (T5: I3, collision): two requestor agents call
+// TestT5ConcurrentRequestorsDoNotCollideInTheForum (forum-name collision): two requestor agents call
 // one receiver concurrently, both inside the exchange at the same time, each attaching a data item
 // named data.bin with different contents. The handler waits on a barrier (count 2, bounded by
 // t5BarrierBound) until both exchanges have arrived — so both items are in the forum at the same
@@ -801,7 +801,7 @@ func TestT5ConcurrentRequestorsDoNotCollideInTheForum(t *testing.T) {
 	}
 }
 
-// TestT7TheAttachmentsCallbackRunsBeforeTheConfirmation (T7: G2, A1, A2, I5, C3): the handler
+// TestT7TheAttachmentsCallbackRunsBeforeTheConfirmation : the handler
 // publishes out/report.txt; the callback asserts the file exists and that <dst inbox>/<rid>.con.json
 // does not exist yet, and reads the bytes into a closure. After the call resolves: confirmed, the
 // saved bytes exact, Outcome.Attachments == ["<rid>.res/out/report.txt"], and within 10 s
@@ -863,8 +863,8 @@ func TestT7TheAttachmentsCallbackRunsBeforeTheConfirmation(t *testing.T) {
 	})
 }
 
-// TestT8TheOutcomeListsResponseAttachmentsWithoutACallback (T8: A7, no callback): the same
-// exchange as T7 without a callback. The outcome lists the name, and nothing is created outside
+// TestT8TheOutcomeListsResponseAttachmentsWithoutACallback (no callback): the same
+// exchange as the callback test, without a callback. The outcome lists the name, and nothing is created outside
 // the Actio root.
 func TestT8TheOutcomeListsResponseAttachmentsWithoutACallback(t *testing.T) {
 	root := t.TempDir()
@@ -910,7 +910,7 @@ func TestT8TheOutcomeListsResponseAttachmentsWithoutACallback(t *testing.T) {
 	})
 }
 
-// TestT12ACancelledExchangeDeletesThePublishedAttachments (T12: C3 on cancel): the handler
+// TestT12ACancelledExchangeDeletesThePublishedAttachments (archive cleanup on cancel): the handler
 // publishes a file, then the call is cancelled. The cancellation response lists [], and after the
 // archive forum/<rid>.res/ is gone.
 func TestT12ACancelledExchangeDeletesThePublishedAttachments(t *testing.T) {
@@ -983,7 +983,7 @@ func TestT12ACancelledExchangeDeletesThePublishedAttachments(t *testing.T) {
 	})
 }
 
-// TestT14ACallbackDoesNotBlockTheOtherExchanges (T14: A5): two concurrent requests, to two
+// TestT14ACallbackDoesNotBlockTheOtherExchanges : two concurrent requests, to two
 // receivers. The first one's callback waits (bounded) until the second call's outcome has
 // resolved. Both calls resolve.
 func TestT14ACallbackDoesNotBlockTheOtherExchanges(t *testing.T) {
@@ -1017,7 +1017,7 @@ func TestT14ACallbackDoesNotBlockTheOtherExchanges(t *testing.T) {
 			Timeout: 10 * time.Second,
 			OnAttachments: func(ctx context.Context, rid RID, names, paths []string) error {
 				// Wait (bounded) until the second call's outcome has resolved: while this runs,
-				// the second exchange must keep capturing, confirming and resolving (A5).
+				// the second exchange must keep capturing, confirming and resolving.
 				select {
 				case <-call2Done:
 				case <-time.After(e2eBound):
@@ -1052,13 +1052,13 @@ func TestT14ACallbackDoesNotBlockTheOtherExchanges(t *testing.T) {
 	}
 }
 
-// TestT15StopFiresTheCallbackDeadlineSignal (T15: A6): the callback waits on its deadline signal;
+// TestT15StopFiresTheCallbackDeadlineSignal : the callback waits on its deadline signal;
 // Stop() is called with StopGrace at 1 s; the signal fires and Stop() returns within the bound plus
 // 5 s. The bound stopInternal uses for the in-flight work is waitBounded(ctx, &st.req.inflight)
 // (agent.go), bounded here by the 1 s Stop ctx.
 func TestT15StopFiresTheCallbackDeadlineSignal(t *testing.T) {
 	root := t.TempDir()
-	// alpha: the requestor, with StopGrace at 1 s (the A6 bound) and a ConfirmTimeout above the
+	// alpha: the requestor, with StopGrace at 1 s (the callback's stop bound) and a ConfirmTimeout above the
 	// 15 s margin, so the A3 deadline does not fire naturally during the test.
 	alpha := newE2EAgent(t, root, "alpha", func(o *Options) {
 		o.Config.StopGrace = time.Second
@@ -1119,20 +1119,20 @@ func TestT15StopFiresTheCallbackDeadlineSignal(t *testing.T) {
 	}
 }
 
-// t15bRowBound is the named row-level timer for T15b: if the row as a whole — the call, the stop,
+// t15bRowBound is the named row-level timer for the ignoring-callback test: if the row as a whole — the call, the stop,
 // and the assertions — runs past it, the row fails by name.
 const t15bRowBound = 10 * time.Second
 
-// TestE2ET15bCallbackThatIgnoresTheStopSignal (T15b: A6): the callback ignores its ctx and blocks
+// TestE2ET15bCallbackThatIgnoresTheStopSignal : the callback ignores its ctx and blocks
 // on a channel the test closes only after its assertions. Stop(context.Background(),
 // StopOptions{}) returns within 2*StopGrace+2, computed from the StopGrace in use; the outcome is
-// abandoned and carries the response and its attachment names (A7); no .con.json is written in the
+// abandoned and carries the response and its attachment names; no .con.json is written in the
 // peer's inbox; the outreq line is abandoned; the request attachment and its forum folder are gone
 // (C2 at abandon); and when the stubborn callback finally returns, no .con.json appears within
 // 500 ms — a late callback return resumes nothing.
 func TestE2ET15bCallbackThatIgnoresTheStopSignal(t *testing.T) {
 	stopGrace := time.Second
-	// The A6 bound is computed from the value in use: 2*StopGrace+2, so the failure message can
+	// The callback's stop bound is computed from the value in use: 2*StopGrace+2, so the failure message can
 	// name it.
 	t15bStopBound := 2*stopGrace + 2*time.Second
 
@@ -1264,7 +1264,7 @@ func TestE2ET15bCallbackThatIgnoresTheStopSignal(t *testing.T) {
 	}
 }
 
-// TestT16CopyAttachmentsToCopiesAndNamesFailures (T16: A8): the helper copies two response
+// TestT16CopyAttachmentsToCopiesAndNamesFailures : the helper copies two response
 // attachments to <dir>/<rid>/<name> with exact bytes; the copies still exist after
 // forum/<rid>.res/ is gone. A listed file that is missing yields an attachments error naming it,
 // while the other file is still copied.
@@ -1298,7 +1298,7 @@ func TestT16CopyAttachmentsToCopiesAndNamesFailures(t *testing.T) {
 			t.Fatalf("attachments error: %q (want none)", out.AttachmentsError)
 		}
 		header, _ := e2eOutreqRequest(t, e2eLastOutreq(t, root, "alpha"))
-		// The listed names carry the <rid>.res/ prefix (as in T7), so the copies land at
+		// The listed names carry the <rid>.res/ prefix, so the copies land at
 		// <dir>/<rid>/<name> with the full listed name.
 		for _, tc := range []struct {
 			name string

@@ -1,4 +1,4 @@
-// The D-25 attachment rows T1, T7 and T16 re-run through the public API only: package actio_test,
+// The main D-25 attachment scenarios re-run through the public API only: package actio_test,
 // exported identifiers, from outside the module's own package. If any of these rows needed
 // something internal to do its job, the API would be incomplete — that is a finding, not a
 // workaround. The same rows, with the internal seams available, are TestT1, TestT7 and TestT16 in
@@ -24,7 +24,7 @@ import (
 const apiBound = 5 * time.Second
 
 // apiForumBound is the named bound for the "the exchange's forum folder is gone after the archive"
-// wait: the oracle's rows (T7, T16) name 10 s for this observation.
+// wait: 10 s.
 const apiForumBound = 10 * time.Second
 
 // apiCfg is the fast configuration every api agent runs with: the protocol's timers shrunk to
@@ -160,7 +160,7 @@ func apiPublishHandler(publishes map[string][]byte) actio.CapabilityHandler {
 	}
 }
 
-// TestAPIT1RequestAttachmentsReachTheHandlerAndAreCleaned is T1 (G1, I1, I3, H2, C2) through the
+// TestAPIT1RequestAttachmentsReachTheHandlerAndAreCleaned is the request-attachment scenario through the
 // public API only: three items with distinct contents — a local file given as a bare path, a data
 // item, and an async generator item; the handler sleeps 300 ms, reads the three files through the
 // handler paths and returns their contents; the result equals the original bytes, and the envelope
@@ -186,7 +186,7 @@ func TestAPIT1RequestAttachmentsReachTheHandlerAndAreCleaned(t *testing.T) {
 		if len(c.AttachmentPaths) != 3 {
 			return nil, &actio.Error{Code: 1000, Message: "want 3 attachment paths, got " + strconv.Itoa(len(c.AttachmentPaths))}
 		}
-		time.Sleep(300 * time.Millisecond) // G1: the files must survive the work
+		time.Sleep(300 * time.Millisecond) // The files must survive the work
 		result := map[string]any{}
 		for i, p := range c.AttachmentPaths {
 			b, err := os.ReadFile(p)
@@ -235,7 +235,7 @@ func TestAPIT1RequestAttachmentsReachTheHandlerAndAreCleaned(t *testing.T) {
 			t.Errorf("the handler read %q for item %s, want the original %q", got, i, w)
 		}
 	}
-	// The envelope lists <rid>.req/<name> for each item, in list order (I3).
+	// The envelope lists <rid>.req/<name> for each item, in list order.
 	header, body := apiLastOutreq(t, root, "alpha")
 	wantNames := []string{
 		string(header.RID) + ".req/src-file.txt",
@@ -256,7 +256,7 @@ func TestAPIT1RequestAttachmentsReachTheHandlerAndAreCleaned(t *testing.T) {
 	}
 }
 
-// TestAPIT7TheAttachmentsCallbackRunsBeforeTheConfirmation is T7 (G2, A1, A2, I5, C3) through the
+// TestAPIT7TheAttachmentsCallbackRunsBeforeTheConfirmation is the callback-ordering scenario through the
 // public API only: the handler publishes out/report.txt; the callback asserts the file exists and
 // that <dst inbox>/<rid>.con.json does not exist yet, and reads the bytes into a closure. After the
 // call resolves: confirmed, the saved bytes exact, Outcome.Attachments ==
@@ -326,7 +326,7 @@ func TestAPIT7TheAttachmentsCallbackRunsBeforeTheConfirmation(t *testing.T) {
 	})
 }
 
-// TestAPIT16CopyAttachmentsToCopiesAndNamesFailures is T16 (A8) through the public API only: the
+// TestAPIT16CopyAttachmentsToCopiesAndNamesFailures is the copy-helper scenario through the public API only: the
 // helper copies two response attachments to <dir>/<rid>/<name> with exact bytes; the copies still
 // exist after forum/<rid>.res/ is gone. A listed file that is missing yields an attachments error
 // naming it, while the other file is still copied.
@@ -368,7 +368,7 @@ func TestAPIT16CopyAttachmentsToCopiesAndNamesFailures(t *testing.T) {
 			t.Fatalf("attachments error: %q (want none)", out.AttachmentsError)
 		}
 		header, _ := apiLastOutreq(t, root, "alpha")
-		// The listed names carry the <rid>.res/ prefix (as in T7), so the copies land at
+		// The listed names carry the <rid>.res/ prefix, so the copies land at
 		// <dir>/<rid>/<name> with the full listed name.
 		for _, tc := range []struct {
 			name string
@@ -458,7 +458,7 @@ func TestAPIT16CopyAttachmentsToCopiesAndNamesFailures(t *testing.T) {
 			t.Fatal("a copy of the missing b.txt exists")
 		}
 	})
-	// The FIRST of two listed files is missing (control MO7 breaks on that branch). A helper that
+	// The FIRST of two listed files is missing. A helper that
 	// stops at the first failure would copy nothing after it, so the second copy is the witness: the
 	// helper tries every file, and the error names the first file and not the second.
 	t.Run("the_first_listed_file_missing_still_copies_the_rest", func(t *testing.T) {
@@ -608,7 +608,7 @@ func TestAPIT16CopyAttachmentsToCopiesAndNamesFailures(t *testing.T) {
 	})
 }
 
-// TestAPIConfirmedOutcomeAttachmentsAreAnEmptyList pins the never-nil half of A7: a confirmed request whose
+// TestAPIConfirmedOutcomeAttachmentsAreAnEmptyList pins the never-nil half of the outcome's attachments list: a confirmed request whose
 // response lists no attachments has an outcome whose Attachments is a non-nil empty list, never nil.
 func TestAPIConfirmedOutcomeAttachmentsAreAnEmptyList(t *testing.T) {
 	root := t.TempDir()
@@ -648,7 +648,7 @@ func TestAPIConfirmedOutcomeAttachmentsAreAnEmptyList(t *testing.T) {
 	}
 }
 
-// TestAPIAbandonedOutcomeAttachmentsAreAnEmptyList pins the same half of A7 on the other path: an abandoned request with no
+// TestAPIAbandonedOutcomeAttachmentsAreAnEmptyList pins the same half on the other path: an abandoned request with no
 // captured response (the requestor stops while the exchange is waiting for an answer) has an
 // outcome whose Attachments is a non-nil empty list, never nil.
 func TestAPIAbandonedOutcomeAttachmentsAreAnEmptyList(t *testing.T) {

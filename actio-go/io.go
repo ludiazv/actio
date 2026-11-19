@@ -182,7 +182,7 @@ func marshalJSON(value any) ([]byte, error) {
 
 // readFile returns the bytes of a file: a JSON envelope, a diarium, team metadata. A missing
 // file is fs.ErrNotExist, and the caller decides whether that is silence (a peer that has not
-// published yet) or a report. The bytes are validated before they are decoded (G-5): this file
+// published yet) or a report. The bytes are validated before they are decoded: this file
 // hands out bytes, it does not parse them.
 func (f *fileIO) readFile(target string) ([]byte, error) { return readFile(target) }
 
@@ -219,7 +219,7 @@ func (f *fileIO) removePath(target string) error {
 
 // exists reports whether a file or folder is there.
 // isRegularFile reports whether the path is an existing regular file (a directory does not count).
-// It is the H1 acceptance check (code 109): a listed request attachment must be a file in forum.
+// It is the acceptance check (code 109): a listed request attachment must be a file in forum.
 func (f *fileIO) isRegularFile(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && info.Mode().IsRegular()
