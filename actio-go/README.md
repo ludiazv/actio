@@ -202,7 +202,7 @@ The layout is the protocol's recommended one and it is not negotiable at the wir
 for the request's, `forum/<rid>.res/` for the response's, `/`-separated in the envelope on every OS. Each side
 deletes only what it published, folder included. A request whose listed attachment is not a regular file inside
 `forum` is refused at `A0` with code `109 attachment_unavailable` (a **required** check) and its handler never
-runs. Commands carry no attachments: their list is always `[]`.
+runs. A hard link and a file swapped after the check are not covered. Commands carry no attachments: their list is always `[]`.
 
 The rest: `Agmen()` and `Refresh()` for the discovery view, `Fail()` and `Stop()`, `Diarium()` and
 `ReadDiarium()`, `HealthOf()`, `Scan()` and the eight callability rules, `CheckParams()`, `Call` and

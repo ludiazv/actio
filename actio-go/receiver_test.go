@@ -2060,3 +2060,135 @@ func TestRecvStopNeverSendsCancellationOnItsOwn(t *testing.T) {
 		t.Fatalf("a .can.json appeared for this exchange: no cancellation was requested")
 	}
 }
+
+// TestRecvCode109SymlinkEscapesForum (T17, D-25 revision 3, C4): a symlink inside forum that points
+// outside forum is refused with 109. (a) leaf link out, (b) <rid>.req folder link out, (c) link
+// inside forum (accepted), (e) `forum` itself is a symlink and a regular file under it is accepted:
+// containment is measured against the resolved forum, not against the root. (d), the requestor's
+// callback half, is TestRequestCallbackSkipsSymlinkOutOfForum. After every leg of (a)-(c),
+// outside.txt still exists with SECRET. Controls: C-absent (the rule removed) reddens (a), (b) and
+// (d) and leaves (c) and (e) green; M13 (a symlink refused at the leaf, the folders above never
+// resolved) reddens (b) and (c) alone; M14 (`resolvedForum := forum`) reddens (e) alone.
+func TestRecvCode109SymlinkEscapesForum(t *testing.T) {
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "outside.txt")
+	os.WriteFile(outsideFile, []byte("SECRET"), 0o644)
+	// (a) forum/<rid>.req/x.txt symlink to outside.txt: 109 naming x.txt, handler never called.
+	t.Run("leaf link out", func(t *testing.T) {
+		tt := newRecvTest(t, 5*time.Second)
+		tt.registerEcho()
+		rid := tt.newRID()
+		reqDir := filepath.Join(tt.st.folders.forum, string(rid)+".req")
+		os.MkdirAll(reqDir, 0o755)
+		os.Symlink(outsideFile, filepath.Join(reqDir, "x.txt"))
+		tt.start()
+		tt.writeRequestWithAttachments(t, rid, "echo", json.RawMessage(`{}`), []string{string(rid) + ".req/x.txt"})
+		b := tt.readResponse(t, rid)
+		er := tt.errorResult(t, b)
+		if !b.Error || er.Code == nil || *er.Code != CodeAttachmentUnavailable {
+			t.Fatalf("want 109, got %+v", er)
+		}
+		if !strings.Contains(er.Msg, "x.txt") || tt.calls() != 0 {
+			t.Fatalf("want msg naming x.txt and 0 calls, got %q and %d", er.Msg, tt.calls())
+		}
+		if d, e := os.ReadFile(outsideFile); e != nil || string(d) != "SECRET" {
+			t.Fatalf("outside.txt modified: %v %q", e, d)
+		}
+	})
+	// (b) forum/<rid>.req itself is a symlink to the outside folder holding x.txt: 109.
+	t.Run("rid.req folder link out", func(t *testing.T) {
+		tt := newRecvTest(t, 5*time.Second)
+		tt.registerEcho()
+		rid := tt.newRID()
+		os.WriteFile(filepath.Join(outsideDir, "x.txt"), []byte("X"), 0o644)
+		os.Symlink(outsideDir, filepath.Join(tt.st.folders.forum, string(rid)+".req"))
+		tt.start()
+		tt.writeRequestWithAttachments(t, rid, "echo", json.RawMessage(`{}`), []string{string(rid) + ".req/x.txt"})
+		b := tt.readResponse(t, rid)
+		er := tt.errorResult(t, b)
+		if !b.Error || er.Code == nil || *er.Code != CodeAttachmentUnavailable || tt.calls() != 0 {
+			t.Fatalf("want 109 and 0 calls, got %+v and %d", er, tt.calls())
+		}
+		if d, e := os.ReadFile(outsideFile); e != nil || string(d) != "SECRET" {
+			t.Fatalf("outside.txt modified: %v %q", e, d)
+		}
+	})
+	// (c) link points at forum/other/y.txt (inside forum): accepted, handler reads y.txt's bytes.
+	t.Run("link inside forum accepted", func(t *testing.T) {
+		tt := newRecvTest(t, 5*time.Second)
+		tt.registerCap(echoCap(), func(_ context.Context, _ json.RawMessage, c *CallContext) (any, error) {
+			if len(c.AttachmentPaths) != 1 {
+				return nil, fmt.Errorf("want 1 path, got %d", len(c.AttachmentPaths))
+			}
+			d, e := os.ReadFile(c.AttachmentPaths[0])
+			return string(d), e
+		})
+		rid := tt.newRID()
+		otherDir := filepath.Join(tt.st.folders.forum, "other")
+		os.MkdirAll(otherDir, 0o755)
+		y := []byte("Y-CONTENT")
+		os.WriteFile(filepath.Join(otherDir, "y.txt"), y, 0o644)
+		reqDir := filepath.Join(tt.st.folders.forum, string(rid)+".req")
+		os.MkdirAll(reqDir, 0o755)
+		os.Symlink(filepath.Join(otherDir, "y.txt"), filepath.Join(reqDir, "x.txt"))
+		tt.start()
+		tt.writeRequestWithAttachments(t, rid, "echo", json.RawMessage(`{}`), []string{string(rid) + ".req/x.txt"})
+		b := tt.readResponse(t, rid)
+		if b.Error || tt.calls() != 1 {
+			t.Fatalf("want accepted with 1 call, got %+v and %d", b, tt.calls())
+		}
+		var result string
+		json.Unmarshal(b.Result, &result)
+		if result != string(y) {
+			t.Fatalf("want %q, got %q", y, result)
+		}
+		if d, e := os.ReadFile(outsideFile); e != nil || string(d) != "SECRET" {
+			t.Fatalf("outside.txt modified: %v %q", e, d)
+		}
+	})
+	// (e) forum itself is a symlink to a folder elsewhere, and <rid>.req/x.txt is a regular file
+	// inside it: accepted. The link is not the thing under judgment; where the name leads is.
+	t.Run("forum itself is a symlink", func(t *testing.T) {
+		tt := newRecvTest(t, 5*time.Second)
+		tt.registerCap(echoCap(), func(_ context.Context, _ json.RawMessage, c *CallContext) (any, error) {
+			if len(c.AttachmentPaths) != 1 {
+				return nil, fmt.Errorf("want 1 path, got %d", len(c.AttachmentPaths))
+			}
+			d, e := os.ReadFile(c.AttachmentPaths[0])
+			return string(d), e
+		})
+		rid := tt.newRID()
+		x := []byte("X-CONTENT")
+		realDir := filepath.Join(t.TempDir(), "realforum")
+		if err := os.MkdirAll(realDir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", realDir, err)
+		}
+		if err := os.RemoveAll(tt.st.folders.forum); err != nil {
+			t.Fatalf("clear %s: %v", tt.st.folders.forum, err)
+		}
+		if err := os.Symlink(realDir, tt.st.folders.forum); err != nil {
+			t.Fatalf("symlink %s: %v", tt.st.folders.forum, err)
+		}
+		reqDir := filepath.Join(realDir, string(rid)+".req")
+		if err := os.MkdirAll(reqDir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", reqDir, err)
+		}
+		if err := os.WriteFile(filepath.Join(reqDir, "x.txt"), x, 0o644); err != nil {
+			t.Fatalf("write x.txt: %v", err)
+		}
+		tt.start()
+		tt.writeRequestWithAttachments(t, rid, "echo", json.RawMessage(`{}`), []string{string(rid) + ".req/x.txt"})
+		b := tt.readResponse(t, rid)
+		if b.Error || tt.calls() != 1 {
+			t.Fatalf("want accepted with 1 call, got %+v and %d", b, tt.calls())
+		}
+		var result string
+		json.Unmarshal(b.Result, &result)
+		if result != string(x) {
+			t.Fatalf("want %q, got %q", x, result)
+		}
+		if _, err := os.ReadFile(filepath.Join(realDir, string(rid)+".req", "x.txt")); err != nil {
+			t.Fatalf("the file under the linked forum is gone: %v", err)
+		}
+	})
+}

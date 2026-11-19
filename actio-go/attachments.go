@@ -154,10 +154,12 @@ func writeRequestAttachments(st *agentState, ctx context.Context, rid RID, items
 }
 
 // attachmentsOutcome builds the outcome's attachments: are the response's attachments, never nil,
-// in order. Names that break the containment rule are left out of both the outcome and the callback, and each one is
-// logged once (rid + name). It returns the names (the outcome's Attachments) and the paths (for the
-// callback). The C1 check here is deliberate: these are peer names from the response, not items,
-// so attachmentNameOf does not apply — do not "tidy" this call away.
+// in order. Names that break the containment rule (C1, the name as written) or that resolve outside
+// `forum` or are a broken link (C4, where the name leads) are left out of both the outcome and the
+// callback, and each one is logged once (rid + name). It returns the names (the outcome's
+// Attachments) and the paths (for the callback). The C1 check here is deliberate: these are peer
+// names from the response, not items, so attachmentNameOf does not apply — do not "tidy" this call
+// away.
 func attachmentsOutcome(st *agentState, rid RID, body *ResponseBody) (names, paths []string) {
 	if body == nil {
 		return []string{}, nil
@@ -168,8 +170,13 @@ func attachmentsOutcome(st *agentState, rid RID, body *ResponseBody) (names, pat
 			st.logf("the response attachment %q of %s breaks the containment rule (C1); it is left out of the outcome and the callback", name, rid)
 			continue
 		}
+		joined := filepath.Join(st.folders.forum, filepath.FromSlash(name))
+		if !st.files.resolvedInside(st.folders.forum, joined) {
+			st.logf("the response attachment %q of %s resolves out of the forum, or is a broken link (C4); it is left out of the outcome and the callback", name, rid)
+			continue
+		}
 		names = append(names, name)
-		paths = append(paths, filepath.Join(st.folders.forum, filepath.FromSlash(name)))
+		paths = append(paths, joined)
 	}
 	return names, paths
 }

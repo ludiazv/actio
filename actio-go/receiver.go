@@ -777,14 +777,19 @@ func (r *receiver) accept(src AgentID, body *RequestBody) (entry *capabilityEntr
 		return nil, CodeRequestExpired, "request_expired: the timeout passed before acceptance"
 	}
 	// 109 (a required check): every listed request attachment must pass the containment rule and be an
-	// existing regular file (a directory does not count). The C1 check here is deliberate: these
-	// are peer names from the request, not items, so attachmentNameOf does not apply. The handler
-	// is never called; the same check runs for requests found pending at startup.
+	// existing regular file (a directory does not count), and the file the name resolves to must be
+	// inside forum (C4). The C1 check here is deliberate: these are peer names from the request, not
+	// items, so attachmentNameOf does not apply. The handler is never called; the same check runs for
+	// requests found pending at startup.
 	for _, name := range body.Attachments {
 		if !attachmentNameOk(name) {
 			return nil, CodeAttachmentUnavailable, "attachment_unavailable: " + name
 		}
-		if !r.st.files.isRegularFile(filepath.Join(r.st.folders.forum, filepath.FromSlash(name))) {
+		joined := filepath.Join(r.st.folders.forum, filepath.FromSlash(name))
+		if !r.st.files.resolvedInside(r.st.folders.forum, joined) {
+			return nil, CodeAttachmentUnavailable, "attachment_unavailable: " + name
+		}
+		if !r.st.files.isRegularFile(joined) {
 			return nil, CodeAttachmentUnavailable, "attachment_unavailable: " + name
 		}
 	}

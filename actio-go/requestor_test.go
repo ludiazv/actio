@@ -1699,3 +1699,51 @@ func TestRequestCallbackNotCalledWhenCancelled(t *testing.T) {
 		t.Fatal("the callback was called, want not called (the request was cancelled)")
 	}
 }
+
+// TestRequestCallbackSkipsSymlinkOutOfForum (T17d, D-25 revision 3, C4): a raw receiver lists
+// <rid>.res/z.txt (symlink to outside.txt) next to a regular <rid>.res/ok.txt. The callback gets
+// ok.txt only; one log event names the rid and z.txt. After the leg, outside.txt still exists.
+func TestRequestCallbackSkipsSymlinkOutOfForum(t *testing.T) {
+	x := newReqTest(t, "me", "peer", make(chan Event, 64))
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "outside.txt")
+	os.WriteFile(outsideFile, []byte("SECRET"), 0o644)
+	var mu sync.Mutex
+	var cbNames []string
+	done := runRequest(t, x.r, "peer", "cap", nil, RequestOptions{
+		OnAttachments: func(_ context.Context, _ RID, names, _ []string) error {
+			mu.Lock()
+			cbNames = append([]string{}, names...)
+			mu.Unlock()
+			return nil
+		},
+	})
+	rid := waitForRequest(t, x.inbox)
+	resDir := filepath.Join(x.root, FolderForum, string(rid)+".res")
+	os.MkdirAll(resDir, 0o755)
+	os.Symlink(outsideFile, filepath.Join(resDir, "z.txt"))
+	os.WriteFile(filepath.Join(resDir, "ok.txt"), []byte("OK"), 0o644)
+	x.answer(rid, ResponseBody{
+		TS: time.Now().Unix(), Nonce: newNonce(), Result: json.RawMessage(`{"ok":true}`),
+		Attachments: []string{string(rid) + ".res/z.txt", string(rid) + ".res/ok.txt"},
+	})
+	select {
+	case <-done:
+	case <-time.After(answerBound):
+		t.Fatalf("the exchange never came back within %s", answerBound)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(cbNames) != 1 || cbNames[0] != string(rid)+".res/ok.txt" {
+		t.Fatalf("callback got %v, want only %q", cbNames, string(rid)+".res/ok.txt")
+	}
+	if n := x.logs.count("z.txt"); n != 1 {
+		t.Fatalf("want 1 log naming z.txt, got %d", n)
+	}
+	if n := x.logs.count(string(rid)); n < 1 {
+		t.Fatalf("want log naming the rid, got %d", n)
+	}
+	if d, e := os.ReadFile(outsideFile); e != nil || string(d) != "SECRET" {
+		t.Fatalf("outside.txt modified: %v %q", e, d)
+	}
+}

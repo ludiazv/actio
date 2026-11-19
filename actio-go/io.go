@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -223,6 +224,31 @@ func (f *fileIO) removePath(target string) error {
 func (f *fileIO) isRegularFile(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && info.Mode().IsRegular()
+}
+
+// resolvedInside is C4: containment of the resolved file. C1 judges the name as written; C4 judges
+// where it leads. It resolves the symlinks of both forum and the joined path (filepath.EvalSymlinks),
+// and the resolved path must lie under the resolved forum (filepath.Rel with no leading .. segment).
+// A link anywhere along the name, the last segment or a folder such as <rid>.req itself, whose target
+// leaves forum fails. A link inside forum to a file inside forum passes, and forum itself may be a
+// link. A path that does not exist passes containment and is kept.
+func (f *fileIO) resolvedInside(forum, joined string) bool {
+	resolvedForum, err := filepath.EvalSymlinks(forum)
+	if err != nil {
+		return false // forum itself is unresolvable
+	}
+	if _, err := os.Lstat(joined); os.IsNotExist(err) {
+		return true // a missing path passes containment (the missing-file leg)
+	}
+	resolvedPath, err := filepath.EvalSymlinks(joined)
+	if err != nil {
+		return false // a broken symlink or other resolution failure
+	}
+	rel, err := filepath.Rel(resolvedForum, resolvedPath)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	return true
 }
 
 // exists reports whether the path exists (file or folder).
