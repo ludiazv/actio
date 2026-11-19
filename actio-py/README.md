@@ -221,6 +221,13 @@ that proves it.
   one thing that can still be armed after `stop()` returns.
 - **Two named thread pools:** asyncio's default executor, and `actio-io` (`_files.py`) for the file
   layer's reads and writes. The pool is the one piece of module state in the package.
+- **Two names the reference exports are private here, on purpose.** The deadline margin is
+  `_ATTACHMENTS_DEADLINE_MARGIN`: `D-25` A3's bound — the callback learns its deadline from the
+  response's timestamp and the confirmation timeout — a named module constant, not a knob a caller
+  should move. The restart ceiling is `RESTART_DELAY_MAX`: `D-10`'s refusal ceiling, one expression
+  inside `restart`, so there is no counterpart to the reference's `clampRestartDelay` to export. The
+  values are pinned by the exchange's deadline rows and by the clamp row; `copy_attachments_to`, the
+  one attachment name users call, is exported.
 
 ---
 
