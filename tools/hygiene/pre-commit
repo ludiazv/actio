@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Git hygiene, pre-commit: rejects process files and process ids in the staged diff.
+# Config lives in <repo>/tools/hygiene/ (patterns, scope). See install.sh.
+set -u
+top=$(git rev-parse --show-toplevel) || exit 0
+cfg="$top/tools/hygiene"
+cd "$top" || exit 0
+
+fail=0
+hint='a comment cites a spec section or a decision in internals.md; process ids belong in the gitignored orchestra/ folder'
+
+# Config readers: strip CR and trailing blanks, keep a last line without newline.
+load() { # $1 = file, $2 = array name; skips blank and '#' lines
+  local line
+  eval "$2=()"
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}; line=${line%"${line##*[![:space:]]}"}
+    case "$line" in ''|'#'*) continue ;; esac
+    eval "$2+=(\"\$line\")"
+  done < "$1"
+}
+
+have_cfg=1
+if [ ! -f "$cfg/patterns" ] || [ ! -f "$cfg/scope" ]; then
+  echo "hygiene: warning: $cfg/patterns or scope missing, content check skipped" >&2
+  have_cfg=0
+else
+  load "$cfg/patterns" patterns
+  load "$cfg/scope" prefixes
+fi
+
+in_scope() { # $1 = path
+  local p
+  for p in "${prefixes[@]}"; do
+    case "$p" in /) continue ;; esac
+    if [ "$p" = "./" ]; then
+      case "$1" in */*) ;; *) return 0 ;; esac
+    else
+      case "$1" in "$p"*) return 0 ;; esac
+    fi
+  done
+  return 1
+}
+
+skipped() { # $1 = path
+  case "$1" in tools/hygiene/*|.gitignore|*/.gitignore|*/scripts/pack-smoke.mjs) return 0 ;; esac
+  return 1
+}
+
+tmp=$(mktemp) || exit 0
+all=$(mktemp) || exit 0
+trap 'rm -f "$tmp" "$all"' EXIT
+if [ "$have_cfg" = 1 ]; then printf '%s\n' "${patterns[@]}" > "$all"; fi
+
+# Check the added lines of one path ($1 = new path, rest = pathspecs for the diff).
+# Options pin the diff format whatever the user's diff config says. The header lines are
+# skipped by position: everything before the first hunk header is header.
+check_content() {
+  local path=$1 pat n hit line h cur=0 hunk=0
+  shift
+  local nums=()
+  : > "$tmp"
+  while IFS= read -r line; do
+    case "$line" in
+      "@@ "*) hunk=1; h=${line#*+}; h=${h%% *}; cur=${h%%,*} ;;
+      +*) if [ "$hunk" = 1 ]; then
+            printf '%s\n' "${line:1}" >> "$tmp"; nums+=("$cur"); cur=$((cur+1))
+          fi ;;
+      ' '*) if [ "$hunk" = 1 ]; then cur=$((cur+1)); fi ;;  # context line (diff.interHunkContext, GIT_DIFF_OPTS)
+    esac
+  done < <(git --literal-pathspecs diff --cached -M -U0 --no-color --no-ext-diff --no-textconv \
+             --src-prefix=a/ --dst-prefix=b/ -- "$@")
+  [ ${#nums[@]} -gt 0 ] || return 0
+  grep -aqEf "$all" "$tmp" || return 0
+  for pat in "${patterns[@]}"; do
+    while IFS= read -r hit; do
+      n=${hit%%:*}; hit=${hit#*:}
+      hit=${hit#"${hit%%[![:space:]]*}"}
+      printf "hygiene: %s:%s: matches '%s': %s\n" "$path" "${nums[n-1]}" "$pat" "${hit:0:120}" >&2
+      fail=1
+    done < <(grep -anE -e "$pat" "$tmp")
+  done
+}
+
+path_re='(^|/)orchestra/|(^|/)change\.md$|(^|/)tasks/[0-9]+-[^/]*\.md$|\.brief\.md$'
+
+# Staged entries (A, C, M, R only): status, then one path (two for R and C: old, new).
+while IFS= read -r -d '' st; do
+  IFS= read -r -d '' p1
+  old=""; new=$p1
+  case "$st" in R*|C*) old=$p1; IFS= read -r -d '' new ;; esac
+  # 1. Process files and the orchestra/ folder: never added, copied, modified or renamed to.
+  if printf '%s\n' "$new" | grep -aEq -e "$path_re"; then
+    echo "hygiene: $new: process file or orchestra/ path must not be committed" >&2
+    fail=1
+  fi
+  # 2. Added lines of in-scope text files against the patterns.
+  if [ "$have_cfg" = 1 ] && in_scope "$new" && ! skipped "$new"; then
+    if [ -n "$old" ]; then check_content "$new" "$old" "$new"; else check_content "$new" "$new"; fi
+  fi
+done < <(git diff --cached --name-status -z -M --diff-filter=ACMR --no-ext-diff)
+
+if [ "$fail" != 0 ]; then
+  echo "hygiene: $hint" >&2
+  exit 1
+fi
+exit 0

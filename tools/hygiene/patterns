@@ -1,0 +1,24 @@
+# Process folder reference.
+orchestra/
+# Question ids (Q9, Q9-2).
+\bQ[0-9]+(-[0-9]+)?\b
+# Stop/step ids (S3-1).
+\bS[0-9]+-[0-9]+
+# Work package, review, milestone and verification-job ids.
+\b(WP|RV|MO|VJ)[0-9]+
+# Review ids (R3-1).
+\bR[0-9]+-[0-9]+\b
+# Task ids with a letter suffix (T12a).
+\bT[0-9]+[a-z]\b
+# Wave numbers.
+\b[Ww]ave[ -]?[0-9]+\b
+# Round numbers.
+\b[Rr]ound[ -]?[0-9]+\b
+# Task numbers.
+\b[Tt]ask [0-9]+\b
+# Plan references.
+\bplan (v[0-9]|§)
+# Mutant names.
+\bmutants?\b
+# Process file names.
+\b(master_plan|dashboard|change)\.md\b

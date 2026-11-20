@@ -226,8 +226,8 @@ func (f *fileIO) isRegularFile(path string) bool {
 	return err == nil && info.Mode().IsRegular()
 }
 
-// resolvedInside is C4: containment of the resolved file. C1 judges the name as written; C4 judges
-// where it leads. It resolves the symlinks of both forum and the joined path (filepath.EvalSymlinks),
+// resolvedInside is the containment of the resolved file. attachmentNameOk judges the name as written;
+// this judges where it leads. It resolves the symlinks of both forum and the joined path (filepath.EvalSymlinks),
 // and the resolved path must lie under the resolved forum (filepath.Rel with no leading .. segment).
 // A link anywhere along the name, the last segment or a folder such as <rid>.req itself, whose target
 // leaves forum fails. A link inside forum to a file inside forum passes, and forum itself may be a

@@ -1,5 +1,5 @@
 // Tests for the file primitives. The fake syncProvider records the order of its hook calls; it is
-// deliberately not the implementation of sync.go (that belongs to a separate task).
+// deliberately not the implementation of sync.go (sync_test.go covers that).
 package actio
 
 import (
@@ -243,7 +243,7 @@ func TestListDirOrderIsByteLexical(t *testing.T) {
 	}
 }
 
-// countingWriter records every Write it is given, whole: the oracle for the one-Write rule.
+// countingWriter records every Write it is given, whole: the witness for the one-Write rule.
 type countingWriter struct {
 	mu     sync.Mutex
 	writes [][]byte

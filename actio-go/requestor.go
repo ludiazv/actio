@@ -31,7 +31,7 @@ type requestor struct {
 
 	// The mutex of the outbound-exchange count (D-8). It also guards the two dedup sets, the
 	// stopped flag, and the live deadline signals; nothing else in this file takes a lock. It is
-	// taken after the publication mutex, never before it (plan §5.1).
+	// taken after the publication mutex, never before it (see "Runtime model" in internals.md).
 	mu      sync.Mutex
 	out     int
 	stopped bool
@@ -538,7 +538,7 @@ func (r *requestor) fireAfter(d time.Duration) (<-chan struct{}, *time.Timer) {
 	return fired, timer
 }
 
-// deleteAttachments is C2: B5 and the give-up path (B2, "abandoned") delete the request items and
+// deleteAttachments: B5 and the give-up path (B2, "abandoned") delete the request items and
 // then the <rid>.req/ folder. A file or folder that is already gone is not an error. A cancellation
 // (B4) deletes nothing: it is not called from B4.
 func (r *requestor) deleteAttachments(ex *outbound) error {

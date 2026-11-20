@@ -4,30 +4,30 @@ Format: keep-a-changelog style. The package implements **Actio protocol v0.1, co
 the protocol revision is fixed by the SHA-256 of the source schemas, listed per release (the full digests
 are in the header of `src/generated/schemas.ts`).
 
-## [Unreleased] — D-25 attachments round + upstream fixes
+## [Unreleased] — D-25 attachments + upstream fixes
 
 ### Added
 
-- **D-25 attachments** (the worker brief `orchestra/oracle/D25-attachments.md`):
+- **D-25 attachments**:
   - `request()` `attachments` now takes **items**: a bare local path, `{ path, name? }`, or
-    `{ name, data }` with `data` as bytes or a sync/async generator (I1). Items are written to
-    `forum/<rid>.req/<name>` *before* the request envelope, which lists those paths (I3); a refused item
+    `{ name, data }` with `data` as bytes or a sync/async generator. Items are written to
+    `forum/<rid>.req/<name>` *before* the request envelope, which lists those paths; a refused item
     (bad/duplicate name, missing file, failing generator) removes everything the call wrote and rejects
-    locally, before the envelope exists (I4). The containment rule (no `..`/`.`/empty segments, no
-    absolute, no `\`, no NUL) is one shared function (I2/C1).
+    locally, before the envelope exists. The containment rule (no `..`/`.`/empty segments, no
+    absolute, no `\`, no NUL) is one shared function.
   - The receiver answers a request whose listed attachments are not regular files in `forum` with the
-    error code **109** `attachment_unavailable` before any work starts (H1); the handler context gains
-    `attachmentPaths` (forum-resolved absolute paths, H2) and `publishAttachment(item)` (I5) writes to
+    error code **109** `attachment_unavailable` before any work starts; the handler context gains
+    `attachmentPaths` (forum-resolved absolute paths) and `publishAttachment(item)` writes to
     `forum/<rid>.res/<name>`, refusing containment-breaking and duplicate names; the archive deletes the
-    `<rid>.res/` folder with its files, also for cancelled and errored exchanges (C3); completion and
+    `<rid>.res/` folder with its files, also for cancelled and errored exchanges; completion and
     give-up delete the `<rid>.req/` folder with its files (B5/C2). Two concurrent publishes of the same
     name in one exchange: one wins, the other is refused (the name is reserved before the first await).
   - `request()` gains `onAttachments(paths, { rid, names, signal })`, awaited **strictly before** the
-    confirmation (A2): no cutoff, but `signal` fires at `response.ts + confirmTimeout − 15 s`
-    (`ATTACHMENTS_DEADLINE_MARGIN_MS`, a constant, A3) and a `stop()` fires it immediately (A6); a
-    failing callback is isolated in `outcome.attachmentsError` (A4); `outcome.attachments` lists what the
-    captured response listed (A7). `copyAttachmentsTo(dir)` is the ready callback (A8).
-  - `restart` delay is clamped to 0…60 s (B1, `clampRestartDelay` / `RESTART_DELAY_MAX_SECONDS`).
+    confirmation: no cutoff, but `signal` fires at `response.ts + confirmTimeout − 15 s`
+    (`ATTACHMENTS_DEADLINE_MARGIN_MS`, a constant) and a `stop()` fires it immediately; a
+    failing callback is isolated in `outcome.attachmentsError`; `outcome.attachments` lists what the
+    captured response listed. `copyAttachmentsTo(dir)` is the ready callback.
+  - `restart` delay is clamped to 0…60 s (`clampRestartDelay` / `RESTART_DELAY_MAX_SECONDS`).
   - New public exports: `AttachmentItem`, `AttachmentsCallback`, `AttachmentsInfo`,
     `copyAttachmentsTo`, `ATTACHMENTS_DEADLINE_MARGIN_MS`, `clampRestartDelay`,
     `RESTART_DELAY_MAX_SECONDS`.
@@ -40,9 +40,9 @@ are in the header of `src/generated/schemas.ts`).
   basenames in `forum`); `CapabilityContext` gains `attachmentPaths`; `RequestOutcome` gains
   `attachments` and `attachmentsError`; `ActioError` now requires an integer `code ≥ 1000` at
   construction (the old string-message form is a type error).
-- **Announce order (B2, workflow D2)**: the diarium `announce` line is appended **before** the announce
+- **Announce order (workflow D2)**: the diarium `announce` line is appended **before** the announce
   file (was after).
-- **`stop()` (A1/A2/A5, lane C)**: after the code-300 responses, the receiver waits at most one second
+- **`stop()` (lane C)**: after the code-300 responses, the receiver waits at most one second
   for the confirmation (or cancellation) of every answered exchange before archiving — a 300 confirmed in
   the window ends `confirmed`, not `completed`; every stop step is guarded (a failing step is logged, the
   rest still run, `inactive` is written whatever happened); the requestor's `stop()` fires a running
@@ -53,21 +53,18 @@ are in the header of `src/generated/schemas.ts`).
   `abandoned`, the C2 cleanup, NO confirmation, the call resolves `abandoned` keeping the captured
   response and attachments — then runs the committed-I/O wait, so a stopped agent writes nothing after
   `stop()` returns, and a callback that ignores its signal cannot make the stop wait past the bound (its
-  late return is ignored) (A6, R4-1, rework 2: the R4-9 double-record race and the R4-10
-  abandon-within-the-bound behaviour are closed; R4-11: the committed-I/O wait is now asserted by the
-  row that holds the diarium gate past the bound; R4-12: a response captured while an abandon is in
-  flight does not run the callback at all — the pre-callback `ex.done || ex.stoppedOut` check;
-  R4-13/R4-14: from step 4 of the stop on, the requestor refuses new `request()` calls with
+  late return is ignored). A response captured while an abandon is in
+  flight does not run the callback at all (the pre-callback `ex.done || ex.stoppedOut` check). From
+  step 4 of the stop on, the requestor refuses new `request()` calls with
   `ActioCallError` ("the agent is stopping") — before a byte is written — and a request whose items
   are still being written when the stop starts ends `abandoned` with no tracked exchange and no
-  watcher; a handler's request started during the grace (step 2) is confirmed as usual (the p6 shape
-  is closed, so the old Y1 mutant is unreachable); R4-16: commands are refused the same way from
-  step 4 on, and a command whose envelope write was already running keeps its envelope and its
-  `outreq` sent line).
-- **Strict UTF-8 (B4)**: protocol files are read with a fatal UTF-8 decoder (RFC 8259 §8.1); a `.json`
+  watcher; a handler's request started during the grace (step 2) is confirmed as usual. Commands are
+  refused the same way from step 4 on, and a command whose envelope write was already running keeps
+  its envelope and its `outreq` sent line.
+- **Strict UTF-8**: protocol files are read with a fatal UTF-8 decoder (RFC 8259 §8.1); a `.json`
   inbox file with an invalid byte is ignored (one log line, stays in the inbox) instead of being
   decoded-and-repaired by `readFile(…, "utf8")`.
-- **CLI entry point (A3)**: `src/cli.ts` resolves a symlinked `argv[1]` to its real path before the
+- **CLI entry point**: `src/cli.ts` resolves a symlinked `argv[1]` to its real path before the
   entry-point comparison — the CLI no longer exits 0 silently when started through a symlink.
 
 ### Fixed
@@ -79,8 +76,8 @@ are in the header of `src/generated/schemas.ts`).
 
 - New: `test/unit/attachments.test.ts` (11), `test/unit/requestor-attachments.test.ts` (12),
   `test/unit/receiver-attachments.test.ts` (10), `test/e2e/attachments.e2e.test.ts` (5, incl. the full
-  round trip, the D-17 109, the B4 malformed-UTF-8 inbox, the B1 clamp table, the A3 symlink). Existing
-  suites updated to the D-25 layout (E16, E9, E12, the receiver B5/A4 rows).
+  round trip, the D-25 109, the malformed-UTF-8 inbox, the restart-delay clamp table, the symlinked CLI). Existing
+  suites updated to the D-25 layout (E16, E9, E12, the receiver B5/A4 cases).
 - Known environment failure (not code): `unit:status` *a rejecting tick surfaces to the process* fails
   under this machine's bun node-compat (pending timers are dropped after an unhandled rejection); it
   passes on real Node.

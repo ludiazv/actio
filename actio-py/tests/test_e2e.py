@@ -2232,12 +2232,12 @@ class E2ETest(ActioTestCase):
             reqs[0]["attachments"],
             [f"{rid}.req/f1.bin", f"{rid}.req/f2.bin", f"{rid}.req/f3.bin"],
         )
-        # C2: the outcome resolved, and the removal with it — files and folder
+        # the outcome resolved, and the removal with it — files and folder
         self.assertFalse(req_dir.exists(), "the <rid>.req folder is removed at B5")
         self.assertTrue(src.exists(), "the source file is untouched by the copy")
 
     async def test_a_cancelled_handler_reads_its_attachments_and_b5_removes_them(self) -> None:
-        """D-25: C2's cancel leg — the handler parks on the peer's cancel flag, reads its
+        """D-25, the cancel leg of the request-item removal — the handler parks on the peer's cancel flag, reads its
         attachments at the moment of the cancellation (they must still be there: the removal is
         B5's, after the cancellation), and the files and the folder are gone once the `cancelled`
         outcome resolves."""
@@ -2321,9 +2321,9 @@ class E2ETest(ActioTestCase):
     async def test_a_published_attachment_of_a_cancelled_exchange_is_removed_at_the_archive(
         self,
     ) -> None:
-        """D-25: C3's cancel leg — the handler publishes `out/report.txt`, the call is
+        """D-25, the cancel leg of the archive — the handler publishes `out/report.txt`, the call is
         cancelled, the cancellation response lists `[]`, and the archive removes the published
-        file and `<rid>.res/` (C3 includes exchanges answered with a cancellation)."""
+        file and `<rid>.res/` (the archive covers exchanges answered with a cancellation)."""
         root = self.enterContext(actio_tree())
         park = asyncio.Event()
         handlers = {"pubatt": make_publisher(park)}
@@ -2338,7 +2338,7 @@ class E2ETest(ActioTestCase):
         rid = await self._rid_of(root, BETA, ATTACH_BOUND)
         res_dir = root / "forum" / f"{rid}.res"
         await until(
-            "the published file in the forum (I5)",
+            "the published file in the forum",
             lambda: (res_dir / "out" / "report.txt").exists(),
             ATTACH_BOUND,
         )
@@ -2350,9 +2350,9 @@ class E2ETest(ActioTestCase):
         body = cast("dict[str, Any]", out.response)
         self.assertIs(body["cancellation"], True)
         self.assertEqual(body["attachments"], [])
-        # C3: the archive takes the published file and the folder
+        # the archive takes the published file and the folder
         await until(
-            "the archive to remove the published folder (C3)", lambda: not res_dir.exists(), SETTLE
+            "the archive to remove the published folder", lambda: not res_dir.exists(), SETTLE
         )
         await self.assert_exchange(
             root,
@@ -2500,7 +2500,7 @@ class E2ETest(ActioTestCase):
         alpha, beta = await self.pair(root, handlers=handlers, caps={**STANDARD_CAPS, "pub2": PUB2})
         call1 = asyncio.ensure_future(alpha.request(BETA, "pub2", {}, on_attachments=cb))
         call2 = asyncio.ensure_future(alpha.request(BETA, "echo", {"text": "x"}))
-        await until("the first callback to start (A5)", lambda: started.is_set(), ATTACH_BOUND)
+        await until("the first callback to start", lambda: started.is_set(), ATTACH_BOUND)
         out2 = await bounded(
             call2, ATTACH_BOUND, "the other exchange's outcome while the callback runs"
         )

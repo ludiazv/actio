@@ -230,7 +230,7 @@ func e2eActioJsonLocations(t *testing.T, root string) []string {
 }
 
 // TestActioJsonIsNeverWritten: the protocol's line on actio.json — an agent must not write it
-// (actio_protocol.md:146, row 1.8). The scan already skips a file named actio.json (it is not an
+// (actio_protocol.md:146). The scan already skips a file named actio.json (it is not an
 // agent); this is the duty's other half: through a real exchange, the team's pre-existing
 // actio.json keeps its bytes, no actio.json appears anywhere else in the tree, and with none
 // present, none appears.
@@ -238,13 +238,12 @@ func TestActioJsonIsNeverWritten(t *testing.T) {
 	t.Run("a_preexisting_actio_json_keeps_its_bytes", func(t *testing.T) {
 		// The file the protocol means is the team's actio.json at the ROOT of the tree:
 		// actio_protocol.md:146 — "read-only for agents: agents MAY read it and MUST NOT write it",
-		// row 1.8 — an optional team-level file that sits beside the agent folders, not inside one.
-		// In this layout that root is the scan root: the scan half of row 1.8 seeds its own copy
+		// it is an optional team-level file that sits beside the agent folders, not inside one.
+		// In this layout that root is the scan root: the scan half of this rule seeds its own copy
 		// there (discovery_test.go) and Scan skips the file as not an agent (discovery.go), so both
-		// halves now speak about the same file at the same place. The seed used to sit in alpha's
-		// own folder — a place the protocol never defines — so an agent that overwrote the team's
-		// file passed every test, and so did the mutant that overwrites the team's file from the
-		// announce path — VJ2, named in CONFORMANCE.md row 1.8 and driven by orchestra/ctl-s16.py.
+		// halves speak about the same file at the same place. Seeding it at the root (not inside an
+		// agent's folder, a place the protocol never defines) is what makes an agent that overwrites
+		// the team's file fail this test, for instance from the announce path.
 		// The walk still holds the whole tree to the exact set, so an appearance anywhere else is
 		// still a failure.
 		//
@@ -287,7 +286,7 @@ func TestActioJsonIsNeverWritten(t *testing.T) {
 			t.Fatalf("the team's actio.json at the root is gone after the exchange: %v", err)
 		}
 		if !bytes.Equal(got, seed) {
-			t.Fatalf("the team's actio.json at the root was overwritten: got %s, want the seeded %s: agents MUST NOT write actio.json (actio_protocol.md:146, row 1.8)", got, seed)
+			t.Fatalf("the team's actio.json at the root was overwritten: got %s, want the seeded %s: agents MUST NOT write actio.json (actio_protocol.md:146)", got, seed)
 		}
 		if locs := e2eActioJsonLocations(t, root); len(locs) != 1 || locs[0] != path {
 			t.Fatalf("actio.json files in the tree: %v, want only the seeded %s", locs, path)

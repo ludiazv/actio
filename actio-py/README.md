@@ -5,15 +5,13 @@ announce capabilities in a shared folder tree and exchange JSON envelopes throug
 inboxes. There is no network layer and no daemon: an agent is a library object you run inside your
 own process, and the file system is the transport.
 
-The protocol itself lives outside this repository. `CONFORMANCE.md` cites it as `doc L…`, meaning the
-line number in `actio_protocol.md` beside the schemas (`../doc/actio_protocol.md` in the checkout that
-holds the reference implementations). Where a sentence here describes what the reference
+The protocol itself lives outside this repository: `actio_protocol.md` beside the schemas
+(`../doc/actio_protocol.md` in the checkout that holds the reference implementations). Where a sentence here describes what the reference
 implementation does, it names it: `actio-ts` is the TypeScript reference, `actio-go` the Go one.
 
 Out of scope, as the protocol defines them: the security profile (signing, `security_posture`
 beyond `trusted`, the zero-trust issuer rules), encrypted envelopes, and any transport other than
-the folder tree. Section 14 of `CONFORMANCE.md` marks the security features `n/a (security)`, and
-says what the core profile does instead where a rule still bites: a foreign `actio_version` fails the
+the folder tree. Where one of those rules still bites, the core profile does something else: a foreign `actio_version` fails the
 schema and is ignored rather than answered with 104, and a full queue is refused with 107 rather
 than queued.
 
@@ -198,8 +196,7 @@ choice is what the code is doing.
 ## Differences from `actio-ts`
 
 These are the places where reading the reference will not predict this implementation. Everything
-not listed here is "as `actio-ts`" at `11504dd`, and `CONFORMANCE.md` states each rule with the row
-that proves it.
+not listed here is "as `actio-ts`" at `11504dd`.
 
 - **The regex dialect and strict-mode limits.** Schema `pattern` keywords are evaluated by Python's
   `re`, not JavaScript's; a pattern using JS-only syntax is a registration error rather than a
@@ -226,7 +223,7 @@ that proves it.
   response's timestamp and the confirmation timeout — a named module constant, not a knob a caller
   should move. The restart ceiling is `RESTART_DELAY_MAX`: `D-10`'s refusal ceiling, one expression
   inside `restart`, so there is no counterpart to the reference's `clampRestartDelay` to export. The
-  values are pinned by the exchange's deadline rows and by the clamp row; `copy_attachments_to`, the
+  values are pinned by the exchange's deadline tests and by the clamp test; `copy_attachments_to`, the
   one attachment name users call, is exported.
 
 ---
@@ -245,13 +242,8 @@ Interpreter noise is a failure: a run whose summary says `OK` but which prints `
 
 `interop/` holds the cross-implementation suite: it runs this agent and the reference's example agent
 against the same tree and compares what each one leaves on disk. It needs the reference checkout and
-a Node runtime, and it runs once per milestone, not per commit:
+a Node runtime, and it is run on demand, not per commit:
 
 ```bash
 TMPDIR=/tmp PYTHONPATH="$PWD/src:$PWD/interop" uv run python -X dev -W error -m unittest discover -s interop
 ```
-
-`CONFORMANCE.md` is the matrix of protocol rules against this tree: every rule with the implementation
-symbol that enforces it and the test row that proves it, `doc L…` for the protocol line, and
-`no unit test` where no row reaches the rule. It is written from this repository; it is not a
-translation of the reference's matrix, and its test names do not match theirs.

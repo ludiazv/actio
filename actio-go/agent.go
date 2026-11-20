@@ -929,7 +929,7 @@ type agentShared struct {
 	cmds     map[string]CommandHandler
 
 	pubMu       sync.Mutex // 1: the publication of status, spec, the announce and the state's diarium
-	dispatchMu  sync.Mutex // 2: the OnEvent queue, never a callback (plan §5.1)
+	dispatchMu  sync.Mutex // 2: the OnEvent queue, never a callback (see "Runtime model" in internals.md)
 	listeners   []func(Event)
 	queue       []Event
 	dispatching bool

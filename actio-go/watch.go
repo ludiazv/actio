@@ -12,7 +12,7 @@ import (
 
 // watcher is a whole agent's watching: one fsnotify.Watcher (one inotify instance) and one
 // goroutine, however many folders it watches (D-23). An event only means "look at this folder
-// again"; the watcher does no file I/O, so it can't block on a consumer (plan §5.1).
+// again"; the watcher does no file I/O, so it can't block on a consumer (see "Runtime model" in internals.md).
 type watcher struct {
 	fsw     *fsnotify.Watcher
 	gone    chan struct{}

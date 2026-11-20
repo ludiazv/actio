@@ -2,7 +2,7 @@
 
 No generator and no marshalling layer: an envelope is a plain `dict`, and `json.load` of one *is* a value
 of these types. `tests/test_protocol_drift.py` compares every one of them against the schema node it
-mirrors — key sets, required keys, types, and every `enum` in the 11 schemas — and its mutation controls
+mirrors — key sets, required keys, types, and every `enum` in the 11 schemas — and its negative controls
 prove that comparison bites, so a type here cannot drift from a schema unnoticed.
 
 `from __future__ import annotations` is deliberately **not** used here: stringified annotations would

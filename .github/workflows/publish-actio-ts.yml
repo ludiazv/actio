@@ -22,8 +22,8 @@
 #
 # The repository stays public (provenance is verified against it), and GitHub-hosted runners only — npm does
 # not accept OIDC from self-hosted ones yet. The checkout is the whole monorepo on purpose: `gen:check` reads
-# `../doc/schemas`, outside actio-ts/. Not used here: `orchestra/env.sh`, which exists to dodge the Bun shims
-# on the build box; on CI the Node version comes from actions/setup-node.
+# `../doc/schemas`, outside actio-ts/. Nothing dodges the Bun shims of the build box here; on CI the
+# Node version comes from actions/setup-node.
 name: publish actio-ts
 
 on:

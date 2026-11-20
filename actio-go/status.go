@@ -135,7 +135,7 @@ func HealthOf(status Status, now time.Time) Health {
 type heartbeat struct {
 	interval time.Duration
 	tick     func() error
-	mu       sync.Mutex // a leaf lock: this heartbeat's start/stop flags (plan §5.1)
+	mu       sync.Mutex // a leaf lock: this heartbeat's start/stop flags (see "Runtime model" in internals.md)
 	started  bool       // start was called: one heartbeat, one goroutine, no second start
 	stopped  bool
 	stopCh   chan struct{} // closed by stop(): the heartbeat's own end, beside the agent's stop

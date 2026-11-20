@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Git hygiene, commit-msg: applies tools/hygiene/patterns to the commit message.
+# Config lives in <repo>/tools/hygiene/. See install.sh.
+set -u
+top=$(git rev-parse --show-toplevel) || exit 0
+cfg="$top/tools/hygiene"
+if [ ! -f "$cfg/patterns" ]; then
+  echo "hygiene: warning: $cfg/patterns missing, check skipped" >&2
+  exit 0
+fi
+
+# Strip CR and trailing blanks, keep a last line without newline; skip blank and '#' lines.
+patterns=()
+while IFS= read -r line || [ -n "$line" ]; do
+  line=${line%$'\r'}; line=${line%"${line##*[![:space:]]}"}
+  case "$line" in ''|'#'*) continue ;; esac
+  patterns+=("$line")
+done < "$cfg/patterns"
+
+fail=0; n=0
+while IFS= read -r line || [ -n "$line" ]; do
+  n=$((n+1))
+  # `git commit -v` appends a scissors line and the diff: stop there.
+  case "$line" in '# ------------------------ >8'*) break ;; '#'*) continue ;; esac
+  for pat in "${patterns[@]}"; do
+    if printf '%s\n' "$line" | grep -aEq -e "$pat"; then
+      t=${line#"${line%%[![:space:]]*}"}
+      printf "hygiene: commit message line %s: matches '%s': %s\n" "$n" "$pat" "${t:0:120}" >&2
+      fail=1
+    fi
+  done
+done < "$1"
+
+if [ "$fail" != 0 ]; then
+  echo "hygiene: a commit message describes the code change; process ids belong in the gitignored orchestra/ folder" >&2
+  exit 1
+fi
+exit 0

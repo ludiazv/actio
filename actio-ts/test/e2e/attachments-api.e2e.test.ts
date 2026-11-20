@@ -39,7 +39,7 @@ interface Harness {
 }
 
 async function harness(t: TestContext): Promise<Harness> {
-  const root = await fsp.mkdtemp(path.join(os.tmpdir(), ".actio-d25-api-"));
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), ".actio-attachments-api-"));
   const h: Harness = { root, agents: [] };
   t.after(async () => {
     for (const a of h.agents) await a.stop();
@@ -51,7 +51,7 @@ async function harness(t: TestContext): Promise<Harness> {
 function makeAgent(h: Harness, id: string, over: Partial<AgentOptions> = {}): ActioAgent {
   const a = new ActioAgent({
     id,
-    description: `${id} d25 api agent`,
+    description: `${id} attachments api agent`,
     acceptsCommandsFrom: [],
     ...over,
     config: fast(h.root),
@@ -74,7 +74,7 @@ const b64 = (u: Uint8Array): string => Buffer.from(u).toString("base64");
 
 // --- Three item kinds in one exchange; the handler reads them through its paths
 
-const T1_CAP: Capability = {
+const READ_REQ_CAP: Capability = {
   name: "read-req",
   description: "reads the request attachments through the handler paths",
   parameters: { type: "object", properties: {}, additionalProperties: false },
@@ -92,10 +92,10 @@ const T1_CAP: Capability = {
   },
 };
 
-test("T1: a bare path, a data item and an async generator item reach the handler's paths, and are gone after", opts, async (t) => {
+test("D-25: a bare path, a data item and an async generator item reach the handler's paths, and are gone after", opts, async (t) => {
   const h = await harness(t);
   const b = makeAgent(h, "beta");
-  b.capability(T1_CAP, async (_p, ctx: CapabilityContext) => {
+  b.capability(READ_REQ_CAP, async (_p, ctx: CapabilityContext) => {
     await new Promise((r) => setTimeout(r, 300)); // the files must survive the work
     const [p1, p2, p3] = ctx.attachmentPaths;
     const [f1, f2, f3] = await Promise.all([fsp.readFile(p1), fsp.readFile(p2), fsp.readFile(p3)]);
@@ -138,17 +138,17 @@ test("T1: a bare path, a data item and an async generator item reach the handler
 
 // --- The callback runs with the files present and the confirmation NOT written yet
 
-const T7_CAP: Capability = {
+const GIVE_CAP: Capability = {
   name: "give",
   description: "publishes a response attachment",
   parameters: { type: "object", properties: {}, additionalProperties: false },
   actio: { result: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] } },
 };
 
-test("T7: the callback sees the published file while no confirmation exists; the bytes survive the call", opts, async (t) => {
+test("D-25: the callback sees the published file while no confirmation exists; the bytes survive the call", opts, async (t) => {
   const h = await harness(t);
   const b = makeAgent(h, "beta");
-  b.capability(T7_CAP, async (_p, ctx: CapabilityContext) => {
+  b.capability(GIVE_CAP, async (_p, ctx: CapabilityContext) => {
     await ctx.publishAttachment({ name: "out/report.txt", data: enc.encode("the report body") });
     return { ok: true };
   });
@@ -174,7 +174,7 @@ test("T7: the callback sees the published file while no confirmation exists; the
   assert.equal(conExistedAtCallback, false, "the confirmation is NOT written yet (A2: the callback is strictly before it)");
   assert.equal(out.finalStatus, "confirmed");
   assert.equal(Buffer.from(saved!).toString("utf8"), "the report body", "the saved bytes are exact");
-  assert.deepEqual(out.attachments, [`${out.attachments[0].slice(0, out.attachments[0].indexOf(".res"))}.res/out/report.txt`], "A7: the outcome lists the published name");
+  assert.deepEqual(out.attachments, [`${out.attachments[0].slice(0, out.attachments[0].indexOf(".res"))}.res/out/report.txt`], "the outcome lists the published name");
   assert.match(out.attachments[0], /\.res\/out\/report\.txt$/, "the name carries the <rid>.res/ prefix");
   // within 10 s the <rid>.res/ folder is gone
   const rid = out.attachments[0].slice(0, out.attachments[0].indexOf(".res"));
@@ -187,17 +187,17 @@ test("T7: the callback sees the published file while no confirmation exists; the
 
 // --- copyAttachmentsTo — exact copies that outlive the forum, and one error naming the failures
 
-const T16_CAP: Capability = {
+const GIVE_TWO_CAP: Capability = {
   name: "give-two",
   description: "publishes two response attachments",
   parameters: { type: "object", properties: {}, additionalProperties: false },
   actio: { result: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] } },
 };
 
-test("T16: the helper copies with exact bytes, the copies outlive the forum, and a missing file is named in one error", opts, async (t) => {
+test("D-25: the helper copies with exact bytes, the copies outlive the forum, and a missing file is named in one error", opts, async (t) => {
   const h = await harness(t);
   const b = makeAgent(h, "beta");
-  b.capability(T16_CAP, async (_p, ctx: CapabilityContext) => {
+  b.capability(GIVE_TWO_CAP, async (_p, ctx: CapabilityContext) => {
     await ctx.publishAttachment({ name: "a.bin", data: enc.encode("alpha-bytes") });
     await ctx.publishAttachment({ name: "b.bin", data: enc.encode("beta-bytes") });
     return { ok: true };

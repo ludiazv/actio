@@ -37,9 +37,9 @@ def provider() -> SyncProvider:
     return create_sync_provider("none", spawn=spawn)
 
 
-class C1Test(ActioTestCase):
+class ContainmentRuleTest(ActioTestCase):
     def test_the_containment_rule_as_one_table(self) -> None:
-        # C1, one table: the four escape names, the segment and character refusals, and the
+        # The containment rule, one table: the four escape names, the segment and character refusals, and the
         # accepted names with subfolders.
         refused = [
             "../outside.txt",
@@ -172,7 +172,9 @@ class RefusalTest(ActioTestCase):
             await write_items(str(tree / "forum"), Rid_, items, provider())
         self.assertEqual(sorted(os.listdir(tree / "forum")), [])
 
-    async def test_a_name_that_breaks_c1_is_refused_and_leaves_nothing(self) -> None:
+    async def test_a_name_that_breaks_the_containment_rule_is_refused_and_leaves_nothing(
+        self,
+    ) -> None:
         with actio_tree() as root:
             os.makedirs(root / "forum")
             await self._refused([actio.Attachment(name="../outside.txt", data=b"x")], root)

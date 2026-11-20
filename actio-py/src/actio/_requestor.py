@@ -304,14 +304,12 @@ class Requestor:
         ctx = self._ctx
         path = os.path.join(ex.inbox, f"{ex.rid}.json")
         if self._refused(ex, cancel):
-            raise ValueError(
-                f"request {ex.rid} is refused: the caller cancelled before the items (I4)"
-            )
+            raise ValueError(f"request {ex.rid} is refused: the caller cancelled before the items")
         written = await self._items(ex, items, cancel)
         ex.attachments.extend(written)
         if self._refused(ex, cancel):
             raise ValueError(
-                f"request {ex.rid} is refused: the caller cancelled while the items were written (I4)"
+                f"request {ex.rid} is refused: the caller cancelled while the items were written"
             )
         try:
             req = self._envelope(ex.rid, ex.dst, name, params, timeout, written)
@@ -365,7 +363,7 @@ class Requestor:
             if ex.give_up:
                 raise asyncio.CancelledError()  # no refusal is owed to a caller that is gone
             raise ValueError(
-                f"request {ex.rid} is refused: the caller cancelled while the items were written (I4)"
+                f"request {ex.rid} is refused: the caller cancelled while the items were written"
             )
         finally:
             for task in waiters:
@@ -521,7 +519,7 @@ class Requestor:
             if (
                 contained_name(name) is None
             ):  # A1: a name that breaks the containment rule is left out, logged once
-                message = f"attachment of {ex.rid} leaves the forum (C1): {name!r}"
+                message = f"attachment of {ex.rid} leaves the forum: {name!r}"
                 self._ctx.emit(LogEvent(message=message))
                 await self._ctx.append_diarium(log_event(self._ctx.id, self._ctx.now(), message))
                 continue

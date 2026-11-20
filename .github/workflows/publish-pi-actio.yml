@@ -24,8 +24,7 @@
 #     token used for actio-ts is still live, it already covers this package.
 #
 # Public repository, GitHub-hosted runners only, npm >= 11.5.1 and Node >= 22.14 for trusted publishing.
-# `orchestra/env.sh` is not used: it exists to dodge the Bun shims on the build box, and CI gets Node from
-# actions/setup-node.
+# Nothing dodges the Bun shims of the build box here; CI gets Node from actions/setup-node.
 name: publish pi-actio
 
 on:

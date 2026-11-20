@@ -172,7 +172,7 @@ export class ActioAgent {
     this.receiver = new Receiver(this.context(), this.receiverHooks(), this.capabilities, this.commands);
     this.requestor = new Requestor(this.context(), this.requestorHooks());
     // Nuntium watch (D-17): every event schedules one debounced full scan; the first discovery of the
-    // workflow (row 4) runs now, not after the debounce.
+    // workflow (step 4, scan & discover) runs now, not after the debounce.
     this.nuntiumWatcher = watchDir(
       this.folders.nuntium,
       () => this.scheduleScan(),
@@ -389,7 +389,7 @@ export class ActioAgent {
     this.scanTimer.unref();
   }
 
-  /** Discovery (row 4): `scan` directly, so `duplicates` and `ignored` become events (D-3). */
+  /** Discovery (workflow step 4): `scan` directly, so `duplicates` and `ignored` become events (D-3). */
   private async rescan(): Promise<void> {
     if (!this.running) return;
     let found;

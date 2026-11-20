@@ -20,7 +20,6 @@ actio-go/
   internal/schema/      a byte-identical copy of ../doc/schemas, embedded (see D-20)
   e2e_a_test.go e2e_b_test.go   scenarios E1–E21, end to end
   interop_test.go       this implementation and actio-ts in one root (build tag `interop`)
-  CONFORMANCE.md        every MUST row of the protocol, with its Go code and its test
 ```
 
 ## Install
@@ -63,13 +62,13 @@ ACTIO_AGENT_ID=alpha ./echo &
 
 ```
 $ actio ls
-alpha  idle  healthy  2026-11-07T19:11:45Z  /tmp/wp10-bb/alpha
+alpha  idle  healthy  2026-11-07T19:11:45Z  /tmp/actio-demo/alpha
     echo
     sleep
     fail
     off [disabled]
     private [accepts_from: nobody]
-beta  idle  healthy  2026-11-07T19:11:45Z  /tmp/wp10-bb/beta
+beta  idle  healthy  2026-11-07T19:11:45Z  /tmp/actio-demo/beta
     echo
     sleep
     fail
@@ -96,16 +95,16 @@ $ echo $?
 0
 
 $ actio broadcast "hello from actio-go"
-wrote /tmp/wp10-bb/nuntium/nuntium.json
+wrote /tmp/actio-demo/nuntium/nuntium.json
 $ echo $?
 0
 
-$ actio validate /tmp/wp10-bb/beta/spec.json
+$ actio validate /tmp/actio-demo/beta/spec.json
 OK spec
 $ echo $?
 0
 
-$ actio validate /tmp/wp10-bb/beta/diarium.jsonl
+$ actio validate /tmp/actio-demo/beta/diarium.jsonl
 OK diarium (5 lines)
 $ echo $?
 0
@@ -167,7 +166,7 @@ the library writes what you hand it, and hands you absolute paths for what a pee
 location is private to the agent.
 
 ```go
-// In: three kinds of item (D-25 I1). Exactly one of Path, Data, Generate is set; a Path item's
+// In: three kinds of item (D-25). Exactly one of Path, Data, Generate is set; a Path item's
 // name defaults to its basename.
 out, err := a.Request(ctx, "beta", "summarise", params, actio.RequestOptions{
     Timeout:     30 * time.Second,
@@ -179,8 +178,8 @@ out, err := a.Request(ctx, "beta", "summarise", params, actio.RequestOptions{
         }),
     },
     // A1/A2: called with the response's attachments while they are still in forum, strictly before
-    // the outreq line and the .con.json write. The ctx is Done at the deadline (A3) or at Stop
-    // (A6); it is not the request's ctx. There is no cutoff: the library waits however long it takes.
+    // the outreq line and the .con.json write. The ctx is Done at the deadline (A3) or at Stop;
+    // it is not the request's ctx. There is no cutoff: the library waits however long it takes.
     OnAttachments: actio.CopyAttachmentsTo("/tmp/my-copies"), // the ready helper, or your own callback
 })
 out.Attachments       // []string: the forum-relative names the response listed, in order, never nil
@@ -227,7 +226,7 @@ environment names, their units (**seconds**) and their defaults are the referenc
 ## Implementation choices
 
 The protocol leaves real decisions open; the reference resolved them as D-1…D-23, and this port keeps those
-numbers so the matrices line up (`CONFORMANCE.md`). The rows that are *choices of this implementation*, with
+numbers so the two line up. The ones that are *choices of this implementation*, with
 their tests:
 
 - **D-20, no code generator.** `internal/schema/` is a committed byte-identical copy of `../doc/schemas`,
@@ -292,7 +291,7 @@ record. The protocol's own behaviour is not in this list.
 | **A stop or a start cancels a pending restart** (D-10). | Both implementations clamp the delay at 60 s. Here a stop or a start during the delay also cancels the restart, so the agent stays down when it was asked to stop. | `TestAgentClampedRestartDelay`, `TestAgentRestartFractionalDelayIsHonoured`, `TestAgentStopDuringRestartDelayLeavesDown` |
 | **A broken peer response is reported once per `(path, content hash)`, not `(path, mtime)`** (D-11). | A byte-identical rewrite is not new news. The key only limits repeated reports; nothing is skipped that was not already reported. | `TestRequestIgnoredRewriteReportedAgain`: one report through many looks, a second when the bytes change, still two when the same bytes are re-sent under a new mtime |
 | **Capability schemas are RE2.** No lookahead, no backreferences; Ajv's other strict checks (`strictTypes`, `strictRequired`) are not ported (D-19). | Go's `regexp` cannot express those constructs. An own schema using one is a registration error; a peer's schema that fails to compile skips the parameter checks and logs once — the same path Ajv's unknown-keyword failure takes. | `TestCompileCapability`, `TestBadSchemaFailsAtCompile`, `TestNilCapabilitySchemasSkipChecks` |
-| **Six exports D-25 added on top of the reference's surface, in Go shapes:** `Attachment`, `FileAttachment`, `DataAttachment`, `GeneratedAttachment`, `AttachmentsCallback`, `CopyAttachmentsTo`, plus the `Outcome`/`CallContext`/`RequestOptions` fields. | The reference (which has D-25 too) spells one item as a **union** — `string \| {path,name?} \| {name, data: bytes \| () => bytes}` — because a bare path must keep working in TypeScript. Go has tagged unions nowhere, so it is one struct with exactly one source set, checked at the call, and three constructors that say which. The callback is the same rule in Go's idiom: `(ctx, rid, names, paths) error` instead of `(paths, info) => Promise<void>`, with the deadline signal carried by the `ctx`. The reference also exports its containment helpers (`isSafeAttachmentName`, `resolveAttachment`); ours are internal, because nothing outside the module may resolve a forum path. | `TestRequestAttachmentRefusalLeavesNothing`, `TestRecvPublishAttachmentRules`, and the `D25` rows in `CONFORMANCE.md` |
+| **Six exports D-25 added on top of the reference's surface, in Go shapes:** `Attachment`, `FileAttachment`, `DataAttachment`, `GeneratedAttachment`, `AttachmentsCallback`, `CopyAttachmentsTo`, plus the `Outcome`/`CallContext`/`RequestOptions` fields. | The reference (which has D-25 too) spells one item as a **union** — `string \| {path,name?} \| {name, data: bytes \| () => bytes}` — because a bare path must keep working in TypeScript. Go has tagged unions nowhere, so it is one struct with exactly one source set, checked at the call, and three constructors that say which. The callback is the same rule in Go's idiom: `(ctx, rid, names, paths) error` instead of `(paths, info) => Promise<void>`, with the deadline signal carried by the `ctx`. The reference also exports its containment helpers (`isSafeAttachmentName`, `resolveAttachment`); ours are internal, because nothing outside the module may resolve a forum path. | `TestRequestAttachmentRefusalLeavesNothing`, `TestRecvPublishAttachmentRules` |
 | **Five exports the reference does not have:** `Call`, `SendCommand`, `Broadcast`, `Validate`, `KindOf`. | Go gives `cmd/actio` no way to reach package internals, and the reference's CLI reaches its own helpers. `KindOf` is the protocol's name→kind table in one place: two copies of that inference once disagreed, and both were wrong. | the CLI tests, and `TestKindOfRoundTripsTheNamesTheLibraryWrites` |
 | **`validate` without `--as` decides by the name, as the reference does; our library export decides name-then-bytes.** | The CLI's rule is the reference's, including its last line — `if (base.endsWith(".json")) return "request"` (`actio-ts/src/cli.ts:312`) — so a valid request file named `copy.json` is `OK request` (exit 0) in both, and a valid **response** file under that name is refused by both (the reference refuses it too, because it guesses `request`). `Validate(path, "")`, which TS has no counterpart for, still settles a nameless file by its bytes. | `TestValidateResolvesNameThenBytes`, the seven-row `validate` table in `cmd/actio/main_test.go` |
 | **A zero timer in an override means "not set" in Go and "zero" in the reference.** | Go's `Config` cannot distinguish an explicit zero from an unset field; that is accepted because no key needs an explicit zero — nothing in `actio-ts` passes one either. The environment path agrees on both sides (`ACTIO_*` must be a positive number of seconds). | `TestConfigZeroOverrideMeansNotSet`, `TestConfigSetButEmptyTimerIsNotAnOverride` |
@@ -322,8 +321,8 @@ The reference's independent black-box suite (`../actio-ts/test/blackbox/blackbox
 echo binary when its `startAgent` spawn line runs the built `examples/echo` instead of the TypeScript echo:
 envelopes written by hand, every produced file validated by that suite's own Ajv. 19/19, in 64 of 64 runs.
 
-Two rules hold every test honest. **A test whose control passes does not count:** for each rule a test is
-meant to hold, someone must break the rule in a scratch copy and name the test that fails. **No test may
+Two rules hold every test honest. **A test that passes without its rule proves nothing:** for each rule a test is
+meant to hold, breaking the rule in a scratch copy must turn that test red. **No test may
 depend on the scheduler:** every loop in a test has a named bound, and a wait must observe the condition the
 assertion checks, not an earlier side effect of the same operation.
 

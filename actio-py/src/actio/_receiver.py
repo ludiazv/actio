@@ -967,13 +967,13 @@ class Receiver:
         # Publish one response attachment to `forum/<rid>.res/<name>`, through the shared rules.
         # It fails — writing nothing — on a name that breaks the containment rule, a name already published in this
         # exchange, or a generator that raises or returns non-bytes. The generator runs inside the
-        # handler's own time: the call is not bounded by the library. The archive (C3) deletes it.
+        # handler's own time: the call is not bounded by the library. The archive (`A4`) deletes it.
         name = attachment_name(item)
         if contained_name(name) is None:
-            raise ValueError(f"attachment name leaves the forum (C1): {name!r}")
+            raise ValueError(f"attachment name leaves the forum: {name!r}")
         rel = f"{ex.rid}.res/{name}"
         if rel in ex.attachments:
-            raise ValueError(f"attachment {name!r} is already published in this exchange (I2)")
+            raise ValueError(f"attachment {name!r} is already published in this exchange")
         target = forum_path(self._forum, rel)
         folder = os.path.dirname(target)
         await make_dirs(folder)
@@ -988,7 +988,7 @@ class Receiver:
                 await copy_file(os.fspath(source), target, folder, self._ctx.sync)
             except OSError as err:
                 raise ValueError(
-                    f"attachment {name!r}: the path names no regular file (I1): {err}"
+                    f"attachment {name!r}: the path names no regular file: {err}"
                 ) from err
         ex.attachments.append(rel)
         return name

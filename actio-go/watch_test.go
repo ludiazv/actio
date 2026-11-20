@@ -424,8 +424,8 @@ func TestWatchRealOverflowWakesEverySubscriber(t *testing.T) {
 	}
 
 	// Every subscriber is woken: the other folder has no event of its own, so only the overflow's wake of
-	// everyone can reach it — the control that makes the overflow wake a folder nobody watches fails
-	// here and leaves the leg above standing. The overflow sits at the tail of the kernel's queue, so
+	// everyone can reach it — a wake that skipped the unwatched folder would fail here, while the
+	// leg above would still pass. The overflow sits at the tail of the kernel's queue, so
 	// this leg waits out the hand-off of what the queue kept: ~16 900 events of the 28 673 written, the
 	// rest dropped at the overflow, and no file I/O. Measured 58-67 ms.
 	select {

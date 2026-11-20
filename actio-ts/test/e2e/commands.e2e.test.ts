@@ -414,7 +414,7 @@ test("E12: stop with a request in flight — error 300, inreq archived before C1
   assert.equal(res300?.error, true);
   assert.equal(res300?.cancellation, false);
   assert.equal(res300?.result.code, 300);
-  assert.ok(sleepEx.con !== null, "A1: the stop waited for the confirmation of the 300 response");
+  assert.ok(sleepEx.con !== null, "the stop waited for the confirmation of the 300 response");
   // (d) no attachments were involved, so the forum is empty
   assert.deepEqual(await forumNames(h.root), []);
 });
