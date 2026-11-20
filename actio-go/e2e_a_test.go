@@ -9,10 +9,13 @@
 package actio
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"testing"
 	"time"
 )
@@ -206,6 +209,74 @@ func TestE1NormalRequest(t *testing.T) {
 	}
 	e2eDiariumClean(t, root, "alpha")
 	e2eDiariumClean(t, root, "beta")
+}
+
+// e2eActioJsonLocations walks the whole tree an exchange can write to — the agent folders, the
+// forum and both inboxes, under root — and returns every actio.json it finds, in stable order.
+func e2eActioJsonLocations(t *testing.T, root string) []string {
+	t.Helper()
+	var found []string
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil // a vanished temp is not a finding
+		}
+		if d.Name() == "actio.json" && !d.IsDir() {
+			found = append(found, p)
+		}
+		return nil
+	})
+	sort.Strings(found)
+	return found
+}
+
+// TestActioJsonIsNeverWritten: the protocol's line on actio.json — an agent must not write it. The
+// scan already skips a file named actio.json (it is not an agent); this is the duty's other half:
+// through a real exchange, a pre-existing actio.json keeps its bytes, no actio.json appears
+// anywhere else in the tree, and with none present, none appears.
+func TestActioJsonIsNeverWritten(t *testing.T) {
+	t.Run("a_preexisting_actio_json_keeps_its_bytes", func(t *testing.T) {
+		_, beta, root := e2ePair(t)
+		seed := []byte(`{"human":"bytes","n":7}`)
+		path := filepath.Join(root, "alpha", "actio.json")
+		if err := os.WriteFile(path, seed, 0o644); err != nil {
+			t.Fatalf("seed actio.json: %v", err)
+		}
+		out, err := beta.Request(startCtx(t), "alpha", "echo", map[string]any{"text": "hi"}, RequestOptions{Timeout: 5 * time.Second})
+		if err != nil {
+			t.Fatalf("Request: %v", err)
+		}
+		if out.FinalStatus != "confirmed" {
+			t.Fatalf("outcome: %+v", out)
+		}
+		e2eWaitInboxDrains(t, root, "alpha")
+		e2eWaitInboxDrains(t, root, "beta")
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("actio.json is gone after the exchange: %v", err)
+		}
+		if !bytes.Equal(got, seed) {
+			t.Fatalf("actio.json changed: %s, want the seeded %s: an agent must not write it", got, seed)
+		}
+		if locs := e2eActioJsonLocations(t, root); len(locs) != 1 || locs[0] != path {
+			t.Fatalf("actio.json files in the tree: %v, want only the seeded %s", locs, path)
+		}
+	})
+
+	t.Run("no_actio_json_appears", func(t *testing.T) {
+		_, beta, root := e2ePair(t)
+		out, err := beta.Request(startCtx(t), "alpha", "echo", map[string]any{"text": "hi"}, RequestOptions{Timeout: 5 * time.Second})
+		if err != nil {
+			t.Fatalf("Request: %v", err)
+		}
+		if out.FinalStatus != "confirmed" {
+			t.Fatalf("outcome: %+v", out)
+		}
+		e2eWaitInboxDrains(t, root, "alpha")
+		e2eWaitInboxDrains(t, root, "beta")
+		if locs := e2eActioJsonLocations(t, root); len(locs) != 0 {
+			t.Fatalf("actio.json appeared in the tree: %v: an agent must not write it", locs)
+		}
+	})
 }
 
 // TestE2UnknownCapability: an unknown capability is answered with code 101 and the exchange is

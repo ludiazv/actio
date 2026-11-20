@@ -192,6 +192,7 @@ func TestMutagenFlushRunsImmediately(t *testing.T) {
 // absorbed by it: it resolves only once a run that started after the call has finished, and that
 // follow-up run happens.
 func TestMutagenFlushMidRunNotSwallowed(t *testing.T) {
+	const flushBound = 30 * time.Second // the bound for a Flush to resolve: a run plus its follow-up
 	dir := t.TempDir()
 	counter := filepath.Join(dir, "runs")
 	t.Setenv("ACTIO_MUTAGEN_BIN", fakeMutagen(t, counter, "0.4", false))
@@ -224,7 +225,11 @@ func TestMutagenFlushMidRunNotSwallowed(t *testing.T) {
 		t.Fatal(err)
 	}
 	record()
-	<-first
+	select {
+	case <-first:
+	case <-time.After(flushBound):
+		t.Fatalf("the first Flush never resolved within %s", flushBound)
+	}
 
 	if n := countRuns(counter); n != 2 {
 		t.Fatalf("two Flushes, one mid-run, ran mutagen %d times, want 2 (the mid-run one is a follow-up, not a swallow)", n)

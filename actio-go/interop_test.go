@@ -210,6 +210,9 @@ func TestInterop(t *testing.T) {
 	// still recoverable: the receiver records the req envelope it read from the inbox in the diarium's
 	// inreq line, so captureCmd falls back to that (same bytes, read after the archive).
 	const envelopeBound = 5 * time.Second
+	// cliBound is the bound for waiting on the one-shot CLI process that sent the command: the
+	// process is finite, but it is external, so the wait on its exit is named, not bare.
+	const cliBound = 30 * time.Second
 	// diariumCmdFile reads the newest inreq line's req envelope from the agent's diarium and writes it
 	// to a temp file. The receiver records the exact bytes it read from the inbox, so this is the same
 	// file the inbox capture would have caught.
@@ -277,7 +280,11 @@ func TestInterop(t *testing.T) {
 					if data, rerr := os.ReadFile(filepath.Join(inbox, n)); rerr == nil {
 						tmp := filepath.Join(t.TempDir(), n)
 						if werr := os.WriteFile(tmp, data, 0o644); werr == nil {
-							<-sent
+							select {
+							case <-sent:
+							case <-time.After(cliBound):
+								t.Fatalf("the sending CLI never exited within %s", cliBound)
+							}
 							return tmp
 						}
 					}
@@ -285,7 +292,11 @@ func TestInterop(t *testing.T) {
 			}
 			time.Sleep(100 * time.Microsecond)
 		}
-		<-sent
+		select {
+		case <-sent:
+		case <-time.After(cliBound):
+			t.Fatalf("the sending CLI never exited within %s", cliBound)
+		}
 		if file := diariumCmdFile(t, dst); file != "" {
 			return file
 		}

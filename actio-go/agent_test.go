@@ -396,6 +396,7 @@ func TestAgentStartFailureArmsNothing(t *testing.T) {
 // TestAgentBusyWhileWorking: D-8 — while the capability runs, the status says busy; after the
 // answer, idle again.
 func TestAgentBusyWhileWorking(t *testing.T) {
+	const handlerEntryBound = 5 * time.Second // the bound for the wait on the handler's own entry
 	root := t.TempDir()
 	a := newTestAgent(t, root, "alpha", nil)
 	cap := echoCap()
@@ -419,6 +420,16 @@ func TestAgentBusyWhileWorking(t *testing.T) {
 	if err := b.Start(startCtx(t)); err != nil {
 		t.Fatalf("Start(beta): %v", err)
 	}
+	// A1 says the busy transition leaves the announce file alone (protocol line 869, row 11.7). The
+	// activation announce is on disk before the request starts — AnnounceDelay is 5 ms in these tests —
+	// so the compare after the busy wait is a compare of two reads, not of two failed ones.
+	announcePath := filepath.Join(root, "nuntium", "alpha.n.json")
+	var announceActive []byte
+	waitFor(t, 5*time.Second, "alpha's announce file to exist", func() bool {
+		var err error
+		announceActive, err = os.ReadFile(announcePath)
+		return err == nil && len(announceActive) > 0
+	})
 	outCtx, cancelOut := context.WithTimeout(startCtx(t), 10*time.Second)
 	defer cancelOut()
 	done := make(chan Outcome, 1)
@@ -429,7 +440,11 @@ func TestAgentBusyWhileWorking(t *testing.T) {
 		}
 		done <- out
 	}()
-	<-running
+	select {
+	case <-running:
+	case <-time.After(handlerEntryBound):
+		t.Fatalf("the handler never started within %s: the leg's own bound, not the scheduler", handlerEntryBound)
+	}
 	statusPath := filepath.Join(root, "alpha", "status.json")
 	waitFor(t, 5*time.Second, "the status to say busy", func() bool {
 		var s Status
@@ -438,6 +453,15 @@ func TestAgentBusyWhileWorking(t *testing.T) {
 		}
 		return s.Status == "busy"
 	})
+	// The status changed; the announce file did not. The handler is still inside, so this is the busy
+	// window itself, not the tail of the exchange.
+	announceBusy, err := os.ReadFile(announcePath)
+	if err != nil {
+		t.Fatalf("the announce file of the busy agent is gone: %v", err)
+	}
+	if !bytes.Equal(announceActive, announceBusy) {
+		t.Fatalf("the busy transition touched the announce file: %d bytes -> %d bytes", len(announceActive), len(announceBusy))
+	}
 	close(release)
 	var out Outcome
 	select {
