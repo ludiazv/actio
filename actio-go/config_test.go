@@ -100,13 +100,19 @@ func TestConfigPrecedenceDefaultEnvOverride(t *testing.T) {
 }
 
 // Claim 3: the five environment names, exactly. Setting all five must move all five results.
+//
+// The names are spelled as the user spells them — string literals, not the library's `Env*` constants. A test that
+// set the variables through the same constants the library reads would stay green when a name is renamed: the pair
+// moves together, and nothing but a literal ties the name to the one `README.md`'s table and the CLI document
+// (`ACTIO_DIR`, `ACTIO_SYNC`, …). Control: `orchestra/ctl-config-env.py` renames a name at the lookup site and, in
+// the second mutant, renames the constant's value; both turn this test red by name.
 func TestConfigAllFiveEnvNamesAreRead(t *testing.T) {
 	withCleanEnv(t)
-	t.Setenv(EnvRoot, "/x/actio-root")
-	t.Setenv(EnvSync, "delay:50")
-	t.Setenv(EnvHeartbeat, "11")
-	t.Setenv(EnvConfirmTimeout, "12")
-	t.Setenv(EnvCancelWait, "13")
+	t.Setenv("ACTIO_DIR", "/x/actio-root")
+	t.Setenv("ACTIO_SYNC", "delay:50")
+	t.Setenv("ACTIO_HEARTBEAT", "11")
+	t.Setenv("ACTIO_CONFIRM_TIMEOUT", "12")
+	t.Setenv("ACTIO_CANCEL_WAIT", "13")
 	cfg, err := LoadConfig(Config{})
 	if err != nil {
 		t.Fatal(err)
