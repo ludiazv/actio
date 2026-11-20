@@ -104,7 +104,7 @@ type mutagenRun struct {
 
 	done chan struct{}
 
-	mu   sync.Mutex
+	mu   sync.Mutex // a leaf lock: this run's process handle (plan §5.1)
 	proc *os.Process
 }
 
@@ -120,8 +120,8 @@ type mutagenProvider struct {
 	session string
 	onError func(error)
 
-	mu      sync.Mutex
-	closed  bool // Close won: a debounced run whose timer fires from then on must not start
+	mu      sync.Mutex // a leaf lock: closed, timer, running, pending (plan §5.1)
+	closed  bool       // Close won: a debounced run whose timer fires from then on must not start
 	timer   *time.Timer
 	running *mutagenRun
 	pending *mutagenRun // the single promised follow-up, never two

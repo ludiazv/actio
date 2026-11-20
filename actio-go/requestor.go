@@ -31,7 +31,7 @@ type requestor struct {
 
 	// The mutex of the outbound-exchange count (D-8). It also guards the two dedup sets, the
 	// stopped flag, and the live deadline signals; nothing else in this file takes a lock. It is
-	// taken after the publication mutex, never before it.
+	// taken after the publication mutex, never before it (plan §5.1).
 	mu      sync.Mutex
 	out     int
 	stopped bool

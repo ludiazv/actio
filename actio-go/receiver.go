@@ -817,7 +817,7 @@ func (r *receiver) startWork(ex *exchange, entry *capabilityEntry, body *Request
 		// writeAttachmentItem or across anything that runs user code or does file I/O: it is held only
 		// for the check-and-reserve, the release on a failed write, and the snapshot for the
 		// completion. Reserving the name before the write is what makes a concurrent publish of the
-		// same name refuse, not the mutex alone.
+		// same name refuse, not the mutex alone (plan §5.1's fifth place).
 		var attsMu sync.Mutex
 		func() {
 			defer func() {
