@@ -778,7 +778,7 @@ func (r *receiver) accept(src AgentID, body *RequestBody) (entry *capabilityEntr
 	}
 	// 109 (a required check): every listed request attachment must pass the containment rule and be an
 	// existing regular file (a directory does not count), and the file the name resolves to must be
-	// inside forum (C4). The C1 check here is deliberate: these are peer names from the request, not
+	// inside forum. The name check here is deliberate: these are peer names from the request, not
 	// items, so attachmentNameOf does not apply. The handler is never called; the same check runs for
 	// requests found pending at startup.
 	for _, name := range body.Attachments {
@@ -817,7 +817,7 @@ func (r *receiver) startWork(ex *exchange, entry *capabilityEntry, body *Request
 		// writeAttachmentItem or across anything that runs user code or does file I/O: it is held only
 		// for the check-and-reserve, the release on a failed write, and the snapshot for the
 		// completion. Reserving the name before the write is what makes a concurrent publish of the
-		// same name refuse, not the mutex alone (plan §5.1's fifth place).
+		// same name refuse, not the mutex alone (see the mutex table in internals.md).
 		var attsMu sync.Mutex
 		func() {
 			defer func() {

@@ -592,7 +592,7 @@ func TestRequestCallabilityRefusals(t *testing.T) {
 	}
 }
 
-// Row 6.4: the requestor validates its own file before it writes it. An outbound request
+// The requestor validates its own file before it writes it. An outbound request
 // whose built file would not conform to request.schema.json is refused — the error is ours, and
 // nothing is written: no <rid>.json in the destination inbox, no outreq diarium line. The
 // injection point is from the public surface: a capability name with a space, which the schema's
@@ -631,7 +631,7 @@ func TestRequestSelfValidationRefusesNonconformingFile(t *testing.T) {
 		}
 	}
 	// Make the request with the invalid name. The self-validation refuses it before the write.
-	// A bounded context: if the self-validation is skipped (the control's mutation), the request
+	// A bounded context: if the self-validation is skipped (the check is missing), the request
 	// would proceed to the B2 loop and wait for a response that never comes; the timeout ends it.
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -836,7 +836,7 @@ func TestCommandWritesEnvelopeAndReportsSent(t *testing.T) {
 	}
 	// A command carries no attachments, and the key is present as [] — never null, never absent.
 	if body.Attachments == nil || len(body.Attachments) != 0 {
-		t.Fatalf("the command's attachments list is not the empty list: %v (I6: a command carries no attachments, written as [])", body.Attachments)
+		t.Fatalf("the command's attachments list is not the empty list: %v (a command carries no attachments, written as [])", body.Attachments)
 	}
 	x.assertDiariumStatus(t, rid, FinalSent)
 	if got := inotifyCount(t); got != base {
@@ -1171,15 +1171,15 @@ func TestRequestD13ArchivedBeforeConfirm(t *testing.T) {
 // cancelled while a generator waits — each one leaves the peer's inbox without an envelope and the
 // forum without anything from that call.
 func TestRequestAttachmentRefusalLeavesNothing(t *testing.T) {
-	// L: a real directory that a FileAttachment names; the path branch must refuse it, not copy it.
+	// A real directory that a FileAttachment names; the path branch must refuse it, not copy it.
 	dirItem := t.TempDir()
-	// J and L: the names that break the containment rule and the directory item are refused
-	// before anything is written. The path-branch legs (the missing file, J, and L) run with a
-	// bounded ctx (jBound, named): if a mutant lets an item through, the request proceeds as a live
+	// The names that break the containment rule and the directory item are refused
+	// before anything is written. The path-branch legs (the missing file, the escaping names and the
+	// directory) run with a bounded ctx (refuseBound, named): if an item gets through, the request proceeds as a live
 	// call with no answerer, and the bound turns the hang into a fast, named failure.
-	jBound := 2 * time.Second
-	jCtx, jCancel := context.WithTimeout(context.Background(), jBound)
-	defer jCancel()
+	refuseBound := 2 * time.Second
+	refuseCtx, refuseCancel := context.WithTimeout(context.Background(), refuseBound)
+	defer refuseCancel()
 	for _, tc := range []struct {
 		name   string
 		items  []Attachment
@@ -1193,7 +1193,7 @@ func TestRequestAttachmentRefusalLeavesNothing(t *testing.T) {
 		{
 			name:  "a path that names no file",
 			items: []Attachment{FileAttachment("/tmp/does-not-exist-xyz.txt")},
-			ctx:   jCtx,
+			ctx:   refuseCtx,
 		},
 		{
 			name: "a generator that fails after a valid item",
@@ -1202,22 +1202,22 @@ func TestRequestAttachmentRefusalLeavesNothing(t *testing.T) {
 				GeneratedAttachment("fail.txt", func(ctx context.Context) ([]byte, error) { return nil, errors.New("the generator failed") }),
 			},
 		},
-		// J: names that break the containment rule are refused before anything is written.
+		// Names that break the containment rule are refused before anything is written.
 		{
 			name:  "a data item named ..",
 			items: []Attachment{DataAttachment("..", []byte("escape"))},
-			ctx:   jCtx,
+			ctx:   refuseCtx,
 		},
 		{
 			name:  "a data item named a/../../x",
 			items: []Attachment{DataAttachment("a/../../x", []byte("escape"))},
-			ctx:   jCtx,
+			ctx:   refuseCtx,
 		},
-		// L: a FileAttachment that names a directory is refused: a directory is not a regular file.
+		// A FileAttachment that names a directory is refused: a directory is not a regular file.
 		{
 			name:  "a file attachment naming a directory",
 			items: []Attachment{FileAttachment(dirItem)},
-			ctx:   jCtx,
+			ctx:   refuseCtx,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1234,7 +1234,7 @@ func TestRequestAttachmentRefusalLeavesNothing(t *testing.T) {
 					}
 				}
 			}
-			rc, rcCancel := context.WithTimeout(context.Background(), jBound) // every leg is bounded
+			rc, rcCancel := context.WithTimeout(context.Background(), refuseBound) // every leg is bounded
 			defer rcCancel()
 			if tc.ctx != nil {
 				rc = tc.ctx // the J/L legs' bounded ctx overrides the default
@@ -1447,11 +1447,11 @@ func TestRequestorCallbackStartsAfterStop(t *testing.T) {
 	})
 }
 
-// n1StopBound is the named bound on the stop() call in TestRequestorStopFiresAFullSignal: stop() must
+// fullSignalStopBound is the named bound on the stop() call in TestRequestorStopFiresAFullSignal: stop() must
 // not block on firing a full signal.
-const n1StopBound = 2 * time.Second
+const fullSignalStopBound = 2 * time.Second
 
-// TestRequestorStopFiresAFullSignal (N1): stop() fires a deadline signal that is already full.
+// TestRequestorStopFiresAFullSignal: stop() fires a deadline signal that is already full.
 // A callback ctx is registered with ConfirmTimeout 1.5 s (the deadline instant has passed, so the
 // signal is full at registration — a state callbackCtx must survive). That signal's
 // draining goroutine (the one callbackCtx starts to cancel the ctx) receives from the signal and
@@ -1488,7 +1488,7 @@ func TestRequestorStopFiresAFullSignal(t *testing.T) {
 	}()
 	select {
 	case <-stopCh:
-	case <-time.After(n1StopBound): // named bound
+	case <-time.After(fullSignalStopBound): // named bound
 		t.Fatal("stop() did not return within the named bound: it must not block on firing a full signal")
 	}
 	select {
@@ -1577,7 +1577,7 @@ func TestRequestDeadlineSignal(t *testing.T) {
 	t.Run("pushed clock: fires at once", func(t *testing.T) {
 		run(t, true, 5*time.Second) // the callback's bounded wait on the deadline signal
 	})
-	// N3: the timer arms and fires. TS = now and ConfirmTimeout = the margin + 2 s (the library
+	// The timer arms and fires. TS = now and ConfirmTimeout = the margin + 2 s (the library
 	// constant, not a hard-coded 15 s), so the deadline is ~2 s ahead: the timer — not the
 	// already-passed branch — is the one that must answer. These two legs are the only rows that arm
 	// deadlineSignal's timer; both earlier legs use ConfirmTimeout 1.5 s, below the margin, so the
@@ -1721,7 +1721,7 @@ func TestRequestCallbackNotCalledWhenCancelled(t *testing.T) {
 	}
 }
 
-// TestRequestCallbackSkipsSymlinkOutOfForum (T17d, D-25 revision 3, C4): a raw receiver lists
+// TestRequestCallbackSkipsSymlinkOutOfForum (D-25): a raw receiver lists
 // <rid>.res/z.txt (symlink to outside.txt) next to a regular <rid>.res/ok.txt. The callback gets
 // ok.txt only; one log event names the rid and z.txt. After the leg, outside.txt still exists.
 func TestRequestCallbackSkipsSymlinkOutOfForum(t *testing.T) {

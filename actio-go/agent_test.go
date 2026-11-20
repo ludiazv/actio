@@ -420,7 +420,7 @@ func TestAgentBusyWhileWorking(t *testing.T) {
 	if err := b.Start(startCtx(t)); err != nil {
 		t.Fatalf("Start(beta): %v", err)
 	}
-	// A1 says the busy transition leaves the announce file alone (protocol line 869, row 11.7). The
+	// A1 says the busy transition leaves the announce file alone (protocol line 869). The
 	// activation announce is on disk before the request starts — AnnounceDelay is 5 ms in these tests —
 	// so the compare after the busy wait is a compare of two reads, not of two failed ones.
 	announcePath := filepath.Join(root, "nuntium", "alpha.n.json")
@@ -1254,7 +1254,7 @@ func TestAgentRescanWithoutSpec(t *testing.T) {
 	a.rescan()                  // the guard must return before the callability rules touch the nil self
 }
 
-// Row 2.3 (a MUST): a change in nuntium triggers a scan. Alpha runs; beta starts
+// A change in nuntium triggers a scan. Alpha runs; beta starts
 // afterwards; without any Refresh call, alpha's Agmen() gains beta within the debounce plus a
 // margin. The neighbour TestAgentRescanWithoutSpec pins the nil-spec guard; this pins the watch —
 // the nuntium.changed() case of discoveryLoop schedules the debounced scan.
@@ -1960,8 +1960,7 @@ func TestAgentRetryAfterStatusWriteFailed(t *testing.T) {
 // TestAgentRetryWhileFirstDrains: a Stop whose ctx expires in the grace drain returns its ctx
 // error and keeps draining in the background; a Stop after the drain has settled takes the gate
 // and finishes the job. (The interleaving where the second Stop's receiver stop reads the inbox
-// while the first performStop is still writing it is a receiver race this round does not own: the
-// flag the receiver's author introduces removes the read.)
+// while the first performStop is still writing it is a receiver race this test does not cover.)
 func TestAgentRetryWhileFirstDrains(t *testing.T) {
 	root := t.TempDir()
 	a := newTestAgent(t, root, "alpha", nil)
@@ -2495,7 +2494,7 @@ func TestAgentE21OwnInboxLossFailsInOrder(t *testing.T) {
 	}
 }
 
-// TestAgentRestartPendingDuringOperatorStart pins matrix row 11.14: a `restart` with a delay that is
+// TestAgentRestartPendingDuringOperatorStart pins that a `restart` with a delay that is
 // pending (the agent is down, the delay is counting) meets an operator `Start` in the delay. After the
 // delay there must be exactly one live run, `Done` still open, and no error logged. Without
 // `startLocked` closing `restartAbort`, the delayed restart hits "already started" and then closes

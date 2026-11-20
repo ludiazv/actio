@@ -1,7 +1,7 @@
 // D-25 attachments: the shared machinery, one file owning the attachment rules. The item kinds,
 // the containment rule, the item writer (generator to atomic write), the request-item cleanup
-// (C2), the handler paths, and the copy helper. The requestor and the receiver hold only
-// the call sites and the per-exchange state.
+// (the refusal half and the call's end), the handler paths, and the copy helper. The requestor and
+// the receiver hold only the call sites and the per-exchange state.
 //
 // Envelope names are /-separated on every OS: they are built and compared with path, and converted
 // with filepath.FromSlash only when resolving on disk.
@@ -52,7 +52,7 @@ func attachmentNameOf(a Attachment) (string, error) {
 		set++
 	}
 	if set != 1 {
-		return "", fmt.Errorf("actio: an attachment item sets %d sources, want exactly one (I1)", set)
+		return "", fmt.Errorf("actio: an attachment item sets %d sources, want exactly one", set)
 	}
 	name := a.Name
 	if a.Path != "" && name == "" {
@@ -62,7 +62,7 @@ func attachmentNameOf(a Attachment) (string, error) {
 		return "", fmt.Errorf("actio: an attachment item needs a name (Data and Generate require it; Path defaults to the basename)")
 	}
 	if !attachmentNameOk(name) {
-		return "", fmt.Errorf("actio: the attachment name %q breaks the containment rule (C1)", name)
+		return "", fmt.Errorf("actio: the attachment name %q breaks the containment rule", name)
 	}
 	return name, nil
 }
@@ -103,7 +103,7 @@ func writeAttachmentItem(ctx context.Context, files *fileIO, forumDir, ridFolder
 	return rel, nil
 }
 
-// cleanupRequestItems is C2 (the refusal half): remove every file the call wrote and its
+// cleanupRequestItems is the refusal half of the request-item cleanup: remove every file the call wrote and its
 // <rid>.req/ folder. A file or folder that is already gone is not an error.
 func cleanupRequestItems(files *fileIO, forumDir string, rid RID, rel []string) {
 	for _, name := range rel {
@@ -140,7 +140,7 @@ func writeRequestAttachments(st *agentState, ctx context.Context, rid RID, items
 		}
 		if _, dup := seen[name]; dup {
 			cleanupRequestItems(st.files, st.folders.forum, rid, published)
-			return nil, fmt.Errorf("actio: the attachment name %q is not unique in this call (I2)", name)
+			return nil, fmt.Errorf("actio: the attachment name %q is not unique in this call", name)
 		}
 		seen[name] = struct{}{}
 		rel, err := writeAttachmentItem(ctx, st.files, st.folders.forum, reqDir, st.folders.agent, name, a)
@@ -154,10 +154,10 @@ func writeRequestAttachments(st *agentState, ctx context.Context, rid RID, items
 }
 
 // attachmentsOutcome builds the outcome's attachments: are the response's attachments, never nil,
-// in order. Names that break the containment rule (C1, the name as written) or that resolve outside
-// `forum` or are a broken link (C4, where the name leads) are left out of both the outcome and the
+// in order. Names that break the containment rule (judged on the name as written) or that resolve outside
+// `forum` or are a broken link (judged on where the name leads) are left out of both the outcome and the
 // callback, and each one is logged once (rid + name). It returns the names (the outcome's
-// Attachments) and the paths (for the callback). The C1 check here is deliberate: these are peer
+// Attachments) and the paths (for the callback). The name check here is deliberate: these are peer
 // names from the response, not items, so attachmentNameOf does not apply — do not "tidy" this call
 // away.
 func attachmentsOutcome(st *agentState, rid RID, body *ResponseBody) (names, paths []string) {
@@ -167,12 +167,12 @@ func attachmentsOutcome(st *agentState, rid RID, body *ResponseBody) (names, pat
 	names = []string{}
 	for _, name := range body.Attachments {
 		if !attachmentNameOk(name) {
-			st.logf("the response attachment %q of %s breaks the containment rule (C1); it is left out of the outcome and the callback", name, rid)
+			st.logf("the response attachment %q of %s breaks the containment rule; it is left out of the outcome and the callback", name, rid)
 			continue
 		}
 		joined := filepath.Join(st.folders.forum, filepath.FromSlash(name))
 		if !st.files.resolvedInside(st.folders.forum, joined) {
-			st.logf("the response attachment %q of %s resolves out of the forum, or is a broken link (C4); it is left out of the outcome and the callback", name, rid)
+			st.logf("the response attachment %q of %s resolves out of the forum, or is a broken link; it is left out of the outcome and the callback", name, rid)
 			continue
 		}
 		names = append(names, name)

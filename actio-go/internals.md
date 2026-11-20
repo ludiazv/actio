@@ -333,6 +333,8 @@ go test -race -count=1 ./...
 GOMAXPROCS=1 go test -race -count=1 ./...
 go test -tags interop -race -count=1 -run TestInterop .
 for p in 4 16 1; do GOMAXPROCS=$p go test -race -count=40 -run '^TestAgent' .; done   # lifecycle flakes
+scripts/stress.sh   # lifecycle, flake-prone and attachment groups repeated under -race at several GOMAXPROCS (long)
+scripts/flake-repro.sh [N]   # the flake-prone group at GOMAXPROCS=1, N times, logs kept
 ```
 
 Conventions:

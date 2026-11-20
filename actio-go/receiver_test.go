@@ -1648,7 +1648,7 @@ func TestRecvDeferredEnvelopeKeepsRaw(t *testing.T) {
 	}
 }
 
-// Row 15.4: a request file that is ignored (it fails the schema) drops the envelopes deferred
+// A request file that is ignored (it fails the schema) drops the envelopes deferred
 // for its rid (D-15). A deferred .can is parked before the malformed .json arrives; when the
 // .json is ignored, the deferred envelope is dropped — no working set, no answer written, a
 // diarium line naming the drop — and a later file for the same rid starts fresh (it does not
@@ -1938,8 +1938,8 @@ func TestRecvPublishAttachmentConcurrent(t *testing.T) {
 // (picking up the answer), then the inbox is touched again (a second file lands and the watcher scans),
 // then the confirmation arrives and the archive runs. None of those touches may change the bytes. The
 // assertion is on content (a hash), not mtime: mtime is a scheduler/OS detail, content is the protocol's
-// claim. Control: a mutant that rewrites the response path a second time with different bytes at the
-// archive is caught by name here.
+// claim. A second rewrite of the response path at the archive, with
+// different bytes, fails here.
 func TestRecvEnvelopeWrittenOnceNeverModified(t *testing.T) {
 	tt := newRecvTest(t, 5*time.Second)
 	tt.registerEcho()
@@ -1948,7 +1948,7 @@ func TestRecvEnvelopeWrittenOnceNeverModified(t *testing.T) {
 	tt.writeRequest(t, rid, "echo", json.RawMessage(`{"x":1}`), 0)
 
 	// The response is written: capture its bytes (the hash is the content's identity) and verify it
-	// is a valid response (the control's mutant writes non-response bytes, which this catches).
+	// is a valid response (a rewrite with non-response bytes would fail this check).
 	first := tt.waitForFile(t, tt.resPath(rid), 3*time.Second)
 	var firstRes ResponseFile
 	if err := json.Unmarshal(first, &firstRes); err != nil || firstRes.RID != rid {
@@ -2014,8 +2014,8 @@ func TestRecvEnvelopeWrittenOnceNeverModified(t *testing.T) {
 // sends one on its own (the stopping section). This row pins that a receiver which stops while a request
 // it accepted is still being worked answers with the 300 error (agent_stopping), and that no envelope with
 // "cancellation": true appears for that exchange (no .can.json was present). The absence is the rule: the
-// 300 presence alone does not carry it. Control: a mutant that makes the stop path emit a cancellation
-// response without a .can.json is caught by name here.
+// 300 presence alone does not carry it. A stop path that emitted a cancellation
+// response without a .can.json fails here.
 func TestRecvStopNeverSendsCancellationOnItsOwn(t *testing.T) {
 	tt := newRecvTest(t, 5*time.Second)
 	tt.registerCap(echoCap(), func(ctx context.Context, params json.RawMessage, call *CallContext) (any, error) {
@@ -2065,14 +2065,13 @@ func TestRecvStopNeverSendsCancellationOnItsOwn(t *testing.T) {
 	}
 }
 
-// TestRecvCode109SymlinkEscapesForum (T17, D-25 revision 3, C4): a symlink inside forum that points
+// TestRecvCode109SymlinkEscapesForum (D-25): a symlink inside forum that points
 // outside forum is refused with 109. (a) leaf link out, (b) <rid>.req folder link out, (c) link
 // inside forum (accepted), (e) `forum` itself is a symlink and a regular file under it is accepted:
 // containment is measured against the resolved forum, not against the root. (d), the requestor's
 // callback half, is TestRequestCallbackSkipsSymlinkOutOfForum. After every leg of (a)-(c),
-// outside.txt still exists with SECRET. Controls: C-absent (the rule removed) reddens (a), (b) and
-// (d) and leaves (c) and (e) green; M13 (a symlink refused at the leaf, the folders above never
-// resolved) reddens (b) and (c) alone; M14 (`resolvedForum := forum`) reddens (e) alone.
+// outside.txt still exists with SECRET. Legs (a), (b) and (d) need the containment check at all; (b) and
+// (c) need links in the path to be resolved, not refused; (e) needs the forum itself to be resolved.
 func TestRecvCode109SymlinkEscapesForum(t *testing.T) {
 	outsideDir := t.TempDir()
 	outsideFile := filepath.Join(outsideDir, "outside.txt")

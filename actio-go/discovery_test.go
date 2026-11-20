@@ -298,7 +298,7 @@ func TestScanReservedAndHiddenExcluded(t *testing.T) {
 	}
 }
 
-// Row 1.8: a regular *file* named actio.json at the root is not an agent folder. Scan skips
+// A regular *file* named actio.json at the root is not an agent folder. Scan skips
 // non-directory entries silently (the !info.IsDir() continue) — no agent, no error out of Scan,
 // no ignored entry. A file is not a folder, and the scan does not report it as one.
 func TestScanFileNamedActioJsonIsNotAnAgent(t *testing.T) {
