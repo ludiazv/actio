@@ -140,8 +140,8 @@ class BaseClassTest(unittest.TestCase):
         class LeavesIt(helpers.ActioTestCase):
             async def test_one_agent(self) -> None:
                 # On `self`, not a local: a real agent is kept alive by the cleanup that stops it, and a
-                # task with no strong reference can vanish before the check sees it (that is the trap the
-                # plan's hygiene grep exists for, and it showed up as a difference between 3.13 and 3.14).
+                # task with no strong reference can vanish before the check sees it (that is the trap this
+                # check exists for, and it showed up as a difference between 3.13 and 3.14).
                 self.agent = _FakeAgent()
                 await self.agent.start()
 

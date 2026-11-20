@@ -2,8 +2,8 @@
 
 The agent runs on a real `Watcher`, a real diarium and a real inbox in a temporary tree; the clock is
 fake and injected through `ActioConfig`, so a test decides when a "fresh datetime" is. Timeouts are
-generous on purpose: watchdog timing varies under load, and the suite runs eight times at once at each
-milestone, where a flake is a failure.
+generous on purpose: watchdog timing varies under load, and the suite is also run eight times at
+once, where a flake is a failure.
 
 Named by the rules they pin: *Workflow* steps 1-5 and C1, D-9 (`stop`), D-10 (`restart`), D-17
 (`nuntium`), D-18 (the self-call), D-19 (registration), D-22 (a lost own inbox).
@@ -1621,7 +1621,7 @@ class ScanTest(AgentTest):
     async def test_the_view_gains_a_later_peer_without_refresh(self) -> None:
         """D-17: "alpha runs, beta starts afterwards, and with no `refresh()` anywhere `alpha.agmen()`
         gains beta within the debounce plus a named margin." The assertion is that the view gains beta
-        with **no call** at all; a mutant that drops the scan's scheduling fails it. The margin is a
+        with **no call** at all; dropping the scan's scheduling fails it. The margin is a
         bound on the wait, not a sleep: the fact asserted is the gain, and it must come for free."""
         async with self.tree() as root:
             agent, _ = await self.boot(root, nuntium_debounce=0.2)
@@ -2379,7 +2379,7 @@ class TwoAgentTest(AgentTest):
                 await self._cancelled_caller_round(offset)
 
     async def _cancelled_caller_round(self, offset: float | None) -> None:
-        """One round of the row above: the caller of one exchange is cancelled `offset` into the request's
+        """One run of the row above: the caller of one exchange is cancelled `offset` into the request's
         write, or after the answer for `None`."""
         import actio._files as files_mod
         import actio._requestor as requestor_mod
@@ -2622,7 +2622,7 @@ class TwoAgentTest(AgentTest):
         await self._stop_past_a_handler_that_will_not_stop(force=True)
 
     async def test_the_handler_bound_is_D9_s_own_second_not_the_constant_in_the_code(self) -> None:
-        """D-9's phase (3) allows *at most* `HANDLER_CANCEL_WAIT` for a cancelled handler, and the plan fixes
+        """D-9's phase (3) allows *at most* `HANDLER_CANCEL_WAIT` for a cancelled handler, and D-9 fixes
         that bound at one second: `stop()` is a call its caller makes while it waits for the agent to be
         down, and a lane may not lengthen that wait by editing its own constant. The two rows above measure
         `stop()` against the constant the code reads, which would let a 30-second constant agree with

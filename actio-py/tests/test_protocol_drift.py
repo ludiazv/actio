@@ -1,11 +1,11 @@
-"""D-20's drift test: `schemas/` and `_protocol.py` must say the same thing, and D-20's mutations prove
-that the comparison is sharp.
+"""D-20's drift test: `schemas/` and `_protocol.py` must say the same thing, and D-20's negative
+controls prove that the comparison is sharp.
 
 Three rules, per pinned pair of schema node and `TypedDict`: every schema property has a key with that
 name and vice versa; `__required_keys__` matches `required`; and the property's type matches its
 annotation (`integer`↔`int`, `number`↔`int | float`, `boolean`↔`bool`, a nullable ↔ `| None`). Every
-`enum` in the schemas matches a `Literal` in `_protocol.py` by value. Both directions of mutation are
-tested: the protocol lying about the schema, and the schema lying about the protocol.
+`enum` in the schemas matches a `Literal` in `_protocol.py` by value. The controls go in both
+directions: the protocol lying about the schema, and the schema lying about the protocol.
 """
 
 from __future__ import annotations
@@ -366,7 +366,7 @@ class DriftTest(unittest.TestCase):
             self.assertIn(token(values), literals, where)
 
 
-class MutationTest(unittest.TestCase):
+class NegativeControlTest(unittest.TestCase):
     """D-20's negative controls: each one must make the drift test fail."""
 
     def setUp(self) -> None:
@@ -394,7 +394,7 @@ class MutationTest(unittest.TestCase):
         return out
 
     def rebuilt(self, td: type, fields: dict[str, Any]) -> type:
-        """The functional form of `TypedDict`, so a mutation can rebuild one with different fields."""
+        """The functional form of `TypedDict`, so a control can rebuild one with different fields."""
         make = cast("Callable[[str, dict[str, Any]], type]", typing.TypedDict)
         return make(td.__name__, fields)
 

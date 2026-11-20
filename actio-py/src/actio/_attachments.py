@@ -4,8 +4,9 @@ items, the forum removal, and the copy helper.
 Both sides of an exchange use these — the requestor writes and deletes the request items, the
 receiver publishes and deletes the response items — so the rule lives here, once, and the lane
 modules keep only their call sites. The file I/O goes through the file layer, including the
-empty-folder removal (`remove_empty_dir`), which C2 and C3 lean on: it removes only an empty folder,
-which is exactly what makes a recursive delete of a foreign tree impossible.
+empty-folder removal (`remove_empty_dir`), which the removal of request items and of response
+attachments leans on: it removes only an empty folder, which is exactly what makes a recursive
+delete of a foreign tree impossible.
 """
 
 from __future__ import annotations
@@ -34,9 +35,9 @@ class Attachment:
 
     def __post_init__(self) -> None:
         if (self.path is None) == (self.data is None):
-            raise ValueError("an attachment names exactly one of path and data (I1)")
+            raise ValueError("an attachment names exactly one of path and data")
         if self.data is not None and self.name is None:
-            raise ValueError("a data attachment needs a name (I1)")
+            raise ValueError("a data attachment needs a name")
 
 
 # A bare path is a local file.
@@ -49,7 +50,7 @@ def attachment_name(item: AttachmentItem) -> str:
     if isinstance(item, Attachment):
         if item.data is not None:
             if item.name is None:
-                raise ValueError("a data attachment needs a name (I1)")
+                raise ValueError("a data attachment needs a name")
             return item.name
         if item.name is not None:
             return item.name
@@ -71,7 +72,7 @@ def contained_name(name: str) -> str | None:
 
 
 def forum_path(forum: str, name: str) -> str:
-    """C1's join: an accepted name with its `/` turned into the OS separator."""
+    """The containment rule's join: an accepted name with its `/` turned into the OS separator."""
     return os.path.join(forum, *name.split("/"))
 
 
@@ -96,9 +97,9 @@ async def _generated_data(data: Any, name: str) -> bytes:
     except ValueError:
         raise
     except Exception as err:
-        raise ValueError(f"attachment {name!r}: the generator raised (I1)") from err
+        raise ValueError(f"attachment {name!r}: the generator raised") from err
     if not isinstance(value, bytes):
-        raise ValueError(f"attachment {name!r}: the generator did not return bytes (I1)")
+        raise ValueError(f"attachment {name!r}: the generator did not return bytes")
     return value
 
 
@@ -117,10 +118,10 @@ async def write_items(
     names = [attachment_name(item) for item in items]
     for name in names:
         if contained_name(name) is None:
-            raise ValueError(f"attachment name leaves the forum (C1): {name!r}")
+            raise ValueError(f"attachment name leaves the forum: {name!r}")
     if len(set(names)) != len(names):
         dup = next(n for n in names if names.count(n) > 1)
-        raise ValueError(f"two attachments share a name (I2): {dup!r}")
+        raise ValueError(f"two attachments share a name: {dup!r}")
     written: list[str] = []
     created: set[str] = set()
     try:
@@ -144,7 +145,7 @@ async def write_items(
                 except OSError as err:
                     # names no file (missing), or a file that is not a regular one (a directory)
                     raise ValueError(
-                        f"attachment {name!r}: the path names no regular file (I1): {err}"
+                        f"attachment {name!r}: the path names no regular file: {err}"
                     ) from err
             written.append(f"{rid}.req/{name}")
     except BaseException:
@@ -159,7 +160,7 @@ async def write_items(
 
 
 async def remove_names(forum: str, names: Sequence[str]) -> None:
-    """C2, C3: remove the listed files, then the folders that held them, deepest first.
+    """Remove the listed files, then the folders that held them, deepest first.
 
     A missing file or folder is not an error. A folder is removed with `remove_empty_dir`, which
     only takes an empty folder, so a folder that still holds a file this call did not list — another

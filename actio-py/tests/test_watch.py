@@ -1,7 +1,7 @@
 """`_watch.py`: one observer, events that mean only "look again", the audit, and `scan_folder`.
 
-Timeouts are generous on purpose: watchdog timing varies under load, and the suite runs eight times
-at once at each milestone, where a flake is a failure.
+Timeouts are generous on purpose: watchdog timing varies under load, and the suite is also run
+eight times at once, where a flake is a failure.
 """
 
 from __future__ import annotations

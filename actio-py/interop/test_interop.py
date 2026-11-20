@@ -372,7 +372,7 @@ class InteropTest(unittest.TestCase):
                 self.fail(f"{agent}: no {event} record reading {want!r} within {bound}s: {found}")
             time.sleep(0.05)
 
-    # -- row 1-4: the reference CLI calls this side's agent ------------------
+    # -- the reference CLI calls this side's agent ------------------
 
     def test_01_ts_cli_py_echo(self) -> None:
         r = self.cli("ts", "call", TS_CLI_ID, PY_AGENT, "echo", '{"text":"hello from ts"}')
@@ -424,7 +424,7 @@ class InteropTest(unittest.TestCase):
         self.assertEqual(after.returncode, 0, after.stderr)
         self.assertIn("finalStatus: confirmed", after.stdout)
 
-    # -- row 5: this side's CLI calls the reference agent (the same four) ----
+    # -- this side's CLI calls the reference agent (the same four) ----
 
     def test_05_py_cli_ts_echo(self) -> None:
         r = self.cli("py", "call", PY_CLI, TS_AGENT, "echo", '{"text":"hello from py"}')
@@ -467,7 +467,7 @@ class InteropTest(unittest.TestCase):
         self.assertEqual(after.returncode, 0, after.stderr)
         self.assertIn("finalStatus: confirmed", after.stdout)
 
-    # -- row 6: validate, both ways ------------------------------------------
+    # -- validate, both ways ------------------------------------------
 
     def _exchange_envelopes(
         self, dst: str, caller: str, caller_id: str
@@ -550,7 +550,7 @@ class InteropTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, f"{side} validate broadcast: {r.stderr}")
             self.assertTrue(r.stdout.strip().startswith("OK announce"), r.stdout)
 
-    # -- row 7: ls, both ways ------------------------------------------------
+    # -- ls, both ways ------------------------------------------------
 
     def test_10_ls_both_ways(self) -> None:
         # The two `ignored` lists are compared and must agree: a folder that has not published
@@ -595,7 +595,7 @@ class InteropTest(unittest.TestCase):
         for i in ts["ignored"]:
             print(f"interop ls ignored (ts): {i['path']}: {i['reason']}")
 
-    # -- row 8: the diarium, both ways ---------------------------------------
+    # -- the diarium, both ways ---------------------------------------
 
     def test_11_diarium_both_ways(self) -> None:
         # an exchange each way, so each diarium has a fresh inreq to read back
@@ -620,7 +620,7 @@ class InteropTest(unittest.TestCase):
         self.wait_for_record(TS_AGENT, "inreq", "confirmed")
         self.wait_for_record(PY_AGENT, "inreq", "confirmed")
 
-    # -- row 9: the sync providers, E1 under each (E20) -----------------------
+    # -- the sync providers, E1 under each (E20) -----------------------
 
     def _sync_pair(self, provider: str, mutagen_bin: dict[str, Path] | None = None) -> None:
         """One Python and one TS agent in the sync root, with ``ACTIO_SYNC=<provider>`` in the

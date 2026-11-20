@@ -1095,7 +1095,7 @@ class AttachmentsCallbackTest(RequestorTestCase):
 
 
 class D16Test(RequestorTestCase):
-    """D-16, C2: the removal is by name, never a listing of the forum. A file this exchange did not
+    """D-16: the removal is by name, never a listing of the forum. A file this exchange did not
     publish survives whatever its exchange does. Several exchanges share one peer inbox here, so the
     rid is found as the new request file, not by counting all of them."""
 

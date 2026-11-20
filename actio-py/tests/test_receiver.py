@@ -2,7 +2,7 @@
 
 A fake context (fake clock, in-memory events, a real diarium in a temporary tree) feeds a real
 `Receiver` on a real `Watcher`. Timeouts are generous on purpose: watchdog timing varies under
-load, and the suite runs eight times at once at each milestone, where a flake is a failure.
+load, and the suite is also run eight times at once, where a flake is a failure.
 
 The late-cancellation expectations follow the protocol's *Envelope lifecycle* paths table and
 *Sync and Race Conditions* (a `can` after the response archives the exchange as `cancelled`, the
@@ -600,7 +600,7 @@ class LaneATest(ReceiverTest):
             res_folder = agent_dir(root) / "forum" / f"{r}.res"
             await wait_for("the attachment folder deleted", lambda: not res_folder.exists())
             self.assertFalse(forum_file.exists())
-            # C3 removes the whole `<rid>.res/` folder, not just the file.
+            # the archive (`A4`) removes the whole `<rid>.res/` folder, not just the file.
             self.assertFalse(res_folder.exists())
 
     async def test_the_published_items_signal_sync_before_the_response_that_lists_them(
@@ -902,7 +902,7 @@ class AcceptanceTest(ReceiverTest):
 
     async def test_a_linked_req_folder_that_leads_out_is_109(self) -> None:
         # Leg (b): `<rid>.req` itself is a link to an outside folder that holds a real file. The
-        # name is contained by C1, but the resolved path leaves `forum`: 109, and the handler is never
+        # name is contained by the containment rule, but the resolved path leaves `forum`: 109, and the handler is never
         # called.
         calls: list[int] = []
 
