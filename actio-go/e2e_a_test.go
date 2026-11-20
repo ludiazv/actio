@@ -229,18 +229,48 @@ func e2eActioJsonLocations(t *testing.T, root string) []string {
 	return found
 }
 
-// TestActioJsonIsNeverWritten: the protocol's line on actio.json — an agent must not write it. The
-// scan already skips a file named actio.json (it is not an agent); this is the duty's other half:
-// through a real exchange, a pre-existing actio.json keeps its bytes, no actio.json appears
-// anywhere else in the tree, and with none present, none appears.
+// TestActioJsonIsNeverWritten: the protocol's line on actio.json — an agent must not write it
+// (actio_protocol.md:146, row 1.8). The scan already skips a file named actio.json (it is not an
+// agent); this is the duty's other half: through a real exchange, the team's pre-existing
+// actio.json keeps its bytes, no actio.json appears anywhere else in the tree, and with none
+// present, none appears.
 func TestActioJsonIsNeverWritten(t *testing.T) {
 	t.Run("a_preexisting_actio_json_keeps_its_bytes", func(t *testing.T) {
-		_, beta, root := e2ePair(t)
+		// The file the protocol means is the team's actio.json at the ROOT of the tree:
+		// actio_protocol.md:146 — "read-only for agents: agents MAY read it and MUST NOT write it",
+		// row 1.8 — an optional team-level file that sits beside the agent folders, not inside one.
+		// In this layout that root is the scan root: the scan half of row 1.8 seeds its own copy
+		// there (discovery_test.go) and Scan skips the file as not an agent (discovery.go), so both
+		// halves now speak about the same file at the same place. The seed used to sit in alpha's
+		// own folder — a place the protocol never defines — so an agent that overwrote the team's
+		// file passed every test (oracle S16-1, mutant VJ2). The walk still holds the whole tree to
+		// the exact set, so an appearance anywhere else is still a failure.
+		//
+		// The seed lands before either agent starts: an announce is where a write of this file
+		// would happen, so the file must already be there for the announce to have something to
+		// overwrite. This is e2ePair's own steps, inlined for that ordering.
+		root := t.TempDir()
 		seed := []byte(`{"human":"bytes","n":7}`)
-		path := filepath.Join(root, "alpha", "actio.json")
+		path := filepath.Join(root, "actio.json")
 		if err := os.WriteFile(path, seed, 0o644); err != nil {
-			t.Fatalf("seed actio.json: %v", err)
+			t.Fatalf("seed the team's actio.json at the root, before the agents start: %v", err)
 		}
+		alpha := newE2EAgent(t, root, "alpha", nil)
+		if err := alpha.Capability(e2eEchoCap(), e2eEchoHandler); err != nil {
+			t.Fatalf("Capability(echo): %v", err)
+		}
+		beta := newE2EAgent(t, root, "beta", nil)
+		if err := beta.Capability(e2eEchoCap(), e2eEchoHandler); err != nil {
+			t.Fatalf("Capability(echo): %v", err)
+		}
+		if err := alpha.Start(startCtx(t)); err != nil {
+			t.Fatalf("Start(alpha): %v", err)
+		}
+		if err := beta.Start(startCtx(t)); err != nil {
+			t.Fatalf("Start(beta): %v", err)
+		}
+		e2eSee(t, alpha, "alpha", "beta")
+		e2eSee(t, beta, "beta", "alpha")
 		out, err := beta.Request(startCtx(t), "alpha", "echo", map[string]any{"text": "hi"}, RequestOptions{Timeout: 5 * time.Second})
 		if err != nil {
 			t.Fatalf("Request: %v", err)
@@ -252,10 +282,10 @@ func TestActioJsonIsNeverWritten(t *testing.T) {
 		e2eWaitInboxDrains(t, root, "beta")
 		got, err := os.ReadFile(path)
 		if err != nil {
-			t.Fatalf("actio.json is gone after the exchange: %v", err)
+			t.Fatalf("the team's actio.json at the root is gone after the exchange: %v", err)
 		}
 		if !bytes.Equal(got, seed) {
-			t.Fatalf("actio.json changed: %s, want the seeded %s: an agent must not write it", got, seed)
+			t.Fatalf("the team's actio.json at the root was overwritten: got %s, want the seeded %s: agents MUST NOT write actio.json (actio_protocol.md:146, row 1.8)", got, seed)
 		}
 		if locs := e2eActioJsonLocations(t, root); len(locs) != 1 || locs[0] != path {
 			t.Fatalf("actio.json files in the tree: %v, want only the seeded %s", locs, path)

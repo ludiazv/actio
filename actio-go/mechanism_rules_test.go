@@ -75,6 +75,13 @@ func TestRecvAnswerNotWrittenLeftUnsettled(t *testing.T) {
 // and no decode re-codes a number to a float64.
 func TestHandlerSeesBigNumbersByteExact(t *testing.T) {
 	tt := newRecvTest(t, 5*time.Second)
+	// The failure path stops the agent too: this cleanup is registered when the receiver is
+	// created, so a t.Fatalf in the select's bound below runs it as well. It stops with force and
+	// no grace — nothing this test's failure leaves behind is work worth draining — and the
+	// harness's own cleanup (a stop with a 2 s grace and the 5 s done wait) stays as the backstop.
+	// The forum and the watcher are the harness's handles: newRecvTest closes tt.watch in its own
+	// cleanup, and this test holds no other handle into either.
+	t.Cleanup(func() { _ = tt.r.stop(true, 0) })
 	got := make(chan json.RawMessage, 1)
 	tt.registerCap(echoCap(), func(ctx context.Context, params json.RawMessage, call *CallContext) (any, error) {
 		got <- append(json.RawMessage(nil), params...)
