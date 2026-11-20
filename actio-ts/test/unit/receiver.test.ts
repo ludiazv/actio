@@ -666,13 +666,13 @@ test("response attachments: published to the forum, listed in the response, dele
   const res = await readRes(env.inbox, rid);
   assert.ok(res);
   assert.deepEqual(seen, { rid, src: "beta", attachments: ["in/a.bin"] }, "the handler ctx contract");
-  assert.deepEqual(res.response.attachments, [`${rid}.res/art/payload.bin`], "D-25 I3: the <rid>.res/ layout");
+  assert.deepEqual(res.response.attachments, [`${rid}.res/art/payload.bin`], "D-25: the <rid>.res/ layout");
   const forumFile = path.join(env.forum, `${rid}.res`, "art", "payload.bin");
   assert.equal(await fsp.readFile(forumFile, "utf8"), "binary payload");
   await writeJson(env.inbox, `${rid}.con.json`, makeConfirmation(req));
   await waitFor(() => inboxNames(env.inbox).then((n) => n.length === 0), 3_000);
   await assert.rejects(fsp.access(forumFile), "response attachments are deleted at A4");
-  await assert.rejects(fsp.access(path.join(env.forum, `${rid}.res`)), "the <rid>.res/ folder is removed with them (C3)");
+  await assert.rejects(fsp.access(path.join(env.forum, `${rid}.res`)), "the <rid>.res/ folder is removed with them");
 });
 
 test("stop(): a request in work → code 300 + `inreq completed` + inbox deleted, ALL before stop() resolves", async (t) => {
@@ -1210,7 +1210,7 @@ test("one archive per exchange: a confirmation landing mid-archive adds no secon
 
 // --- the archive order, the unserializable result, and the ActioError gate ---
 
-test("C1: the inreq line is appended BEFORE the deletions (swapping the two steps fails this test)", async (t) => {
+test("the inreq line is appended BEFORE the deletions (swapping the two steps fails this test)", async (t) => {
   let open!: () => void;
   const gate = new Promise<void>((resolve) => {
     open = resolve;
@@ -1234,7 +1234,7 @@ test("C1: the inreq line is appended BEFORE the deletions (swapping the two step
   await waitFor(() => inboxNames(env.inbox).then((n) => n.length === 0), 3_000);
 });
 
-test("C2: an unserializable result is answered as an error with msg and no code (the exchange is not left unanswered)", async (t) => {
+test("an unserializable result is answered as an error with msg and no code (the exchange is not left unanswered)", async (t) => {
   const env = await makeEnv(t, {
     entries: [makeEntry("echo", async () => ({ n: 1n }))], // a BigInt has no JSON representation
   });
@@ -1252,7 +1252,7 @@ test("C2: an unserializable result is answered as an error with msg and no code 
   await waitFor(() => inboxNames(env.inbox).then((n) => n.length === 0), 3_000);
 });
 
-test("B3: ActioError refuses the protocol-owned codes (1-999) and non-integers; a handler's 1001 lands as the response code", async (t) => {
+test("ActioError refuses the protocol-owned codes (1-999) and non-integers; a handler's 1001 lands as the response code", async (t) => {
   const { ActioError } = await import("../../src/types.js");
   assert.throws(() => new ActioError(103, "poses as an acceptance error"), /integer >= 1000/);
   assert.throws(() => new ActioError(999, "the last protocol-owned code"), /integer >= 1000/);

@@ -151,7 +151,7 @@ async function makeEnv(t: TestContext, entries: CapabilityEntry[]): Promise<Env>
 
 // --- The availability check (109) before any work ---------------------------------------------
 
-test("H1: a listed attachment that is missing is answered 109, no work starts", async (t) => {
+test("D-25: a listed attachment that is missing is answered 109, no work starts", async (t) => {
   let ran = 0;
   const env = await makeEnv(t, [makeEntry("echo", async () => { ran += 1; return { ok: true }; })]);
   const rid = ulid();
@@ -166,7 +166,7 @@ test("H1: a listed attachment that is missing is answered 109, no work starts", 
   assert.equal(ran, 0, "the handler never ran");
 });
 
-test("H1: a listed attachment that is a DIRECTORY is answered 109", async (t) => {
+test("D-25: a listed attachment that is a DIRECTORY is answered 109", async (t) => {
   let ran = 0;
   const env = await makeEnv(t, [makeEntry("echo", async () => { ran += 1; return { ok: true }; })]);
   await fsp.mkdir(path.join(env.forum, "adir"), { recursive: true });
@@ -179,7 +179,7 @@ test("H1: a listed attachment that is a DIRECTORY is answered 109", async (t) =>
   assert.equal(ran, 0);
 });
 
-test("H1: a listed attachment with a bad name is answered 109", async (t) => {
+test("D-25: a listed attachment with a bad name is answered 109", async (t) => {
   const env = await makeEnv(t, [makeEntry("echo", async () => ({ ok: true }))]);
   const rid = ulid();
   await writeJson(env.inbox, `${rid}.json`, makeRequest(rid, { attachments: ["../escape.bin"] }));
@@ -190,7 +190,7 @@ test("H1: a listed attachment with a bad name is answered 109", async (t) => {
   assert.match(String((res.response.result as { msg: string }).msg), /attachment_unavailable: \.\.\/escape\.bin/);
 });
 
-test("T4: every escape shape gets 109; the handler is not called; nothing outside the forum is read or deleted", async (t) => {
+test("D-25: every escape shape gets 109; the handler is not called; nothing outside the forum is read or deleted", async (t) => {
   const escapes = ["../outside.txt", "a/../../x", "a//b", "a\\b"];
   let calls = 0;
   const env = await makeEnv(t, [makeEntry("echo", async () => { calls += 1; return { ok: true }; })]);
@@ -209,7 +209,7 @@ test("T4: every escape shape gets 109; the handler is not called; nothing outsid
     assert.equal(res.response.error, true, name);
     assert.equal((res.response.result as { code: number }).code, 109, name);
     assert.match(String((res.response.result as { msg: string }).msg), new RegExp(`attachment_unavailable: ${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`), name);
-    // the exchange still confirms (C4): confirmation → archive, inbox empty
+    // the exchange still confirms: confirmation → archive, inbox empty
     await writeJson(env.inbox, `${rid}.con.json`, makeConfirmation(req));
     await waitFor(() => io.listDir(env.inbox).then((n) => n.length === 0), 3_000);
   }
@@ -218,7 +218,7 @@ test("T4: every escape shape gets 109; the handler is not called; nothing outsid
   assert.equal(await fsp.readFile(outside2, "utf8"), "outside2");
 });
 
-test("T4: a listed attachment that is a directory in the forum gets 109 (a directory is not a file)", async (t) => {
+test("D-25: a listed attachment that is a directory in the forum gets 109 (a directory is not a file)", async (t) => {
   let calls = 0;
   const env = await makeEnv(t, [makeEntry("echo", async () => { calls += 1; return { ok: true }; })]);
   await io.makeDir(path.join(env.forum, "adir"));
@@ -231,7 +231,7 @@ test("T4: a listed attachment that is a directory in the forum gets 109 (a direc
   assert.equal(calls, 0);
 });
 
-test("H1: a request whose attachments ARE available proceeds to the work", async (t) => {
+test("D-25: a request whose attachments ARE available proceeds to the work", async (t) => {
   const env = await makeEnv(t, [makeEntry("echo", async (_p, ctx) => ({ ok: true, saw: ctx.attachments }))]);
   await io.makeDir(path.join(env.forum, "in"));
   await fsp.writeFile(path.join(env.forum, "in", "a.bin"), "present");
@@ -246,7 +246,7 @@ test("H1: a request whose attachments ARE available proceeds to the work", async
 
 // --- The resolved attachmentPaths --------------------------------------------------------------
 
-test("H2: attachmentPaths are forum-resolved absolute paths, in list order", async (t) => {
+test("D-25: attachmentPaths are forum-resolved absolute paths, in list order", async (t) => {
   const seen: string[] = [];
   const env = await makeEnv(t, [
     makeEntry("echo", async (_p, ctx) => {
@@ -266,7 +266,7 @@ test("H2: attachmentPaths are forum-resolved absolute paths, in list order", asy
 
 // --- The publishAttachment contract -------------------------------------------------------------
 
-test("I5: publishAttachment writes to <rid>.res/<name> and returns the forum-relative name", async (t) => {
+test("D-25: publishAttachment writes to <rid>.res/<name> and returns the forum-relative name", async (t) => {
   const published: string[] = [];
   const env = await makeEnv(t, [
     makeEntry("echo", async (_p, ctx) => {
@@ -285,7 +285,7 @@ test("I5: publishAttachment writes to <rid>.res/<name> and returns the forum-rel
   assert.equal(await fsp.readFile(path.join(env.forum, `${rid}.res`, "art", "out.bin"), "utf8"), "body");
 });
 
-test("I5: a name that breaks the containment rule fails, writing nothing", async (t) => {
+test("D-25: a name that breaks the containment rule fails, writing nothing", async (t) => {
   const env = await makeEnv(t, [
     makeEntry("echo", async (_p, ctx) => ctx.publishAttachment({ name: "../evil.bin", data: new TextEncoder().encode("x") })),
   ]);
@@ -300,7 +300,7 @@ test("I5: a name that breaks the containment rule fails, writing nothing", async
   assert.deepEqual(await io.listDir(env.forum), [], "nothing was written to the forum");
 });
 
-test("I5: a local-file item publishes its bytes (I1 on the response side)", async (t) => {
+test("D-25: a local-file item publishes its bytes (as on the request side)", async (t) => {
   let published: string | undefined;
   const env = await makeEnv(t, [
     makeEntry("echo", async (_p, ctx) => {
@@ -319,7 +319,7 @@ test("I5: a local-file item publishes its bytes (I1 on the response side)", asyn
   assert.equal(await fsp.readFile(path.join(env.forum, `${rid}.res`, "copy.bin"), "utf8"), "local bytes");
 });
 
-test("I5: a duplicate name in the same exchange fails, writing nothing the second time", async (t) => {
+test("D-25: a duplicate name in the same exchange fails, writing nothing the second time", async (t) => {
   const env = await makeEnv(t, [
     makeEntry("echo", async (_p, ctx) => {
       await ctx.publishAttachment({ name: "same.bin", data: new TextEncoder().encode("one") });
@@ -337,7 +337,7 @@ test("I5: a duplicate name in the same exchange fails, writing nothing the secon
   assert.deepEqual(res.response.attachments, [`${rid}.res/same.bin`]);
 });
 
-test("I5: two concurrent publishes of the same name — one wins, the other is refused (no silent overwrite)", async (t) => {
+test("D-25: two concurrent publishes of the same name — one wins, the other is refused (no silent overwrite)", async (t) => {
   const env = await makeEnv(t, [
     makeEntry("echo", async (_p, ctx) => {
       const slow = (bytes: Uint8Array): (() => Promise<Uint8Array>) => async () => {
@@ -366,7 +366,7 @@ test("I5: two concurrent publishes of the same name — one wins, the other is r
   assert.equal(await fsp.readFile(path.join(env.forum, `${rid}.res`, "race.bin"), "utf8"), "first", "no silent overwrite");
 });
 
-test("I5: a failing generator writes nothing and the exchange answers an error", async (t) => {
+test("D-25: a failing generator writes nothing and the exchange answers an error", async (t) => {
   const env = await makeEnv(t, [
     makeEntry("echo", async (_p, ctx) =>
       ctx.publishAttachment({
@@ -390,7 +390,7 @@ test("I5: a failing generator writes nothing and the exchange answers an error",
 
 // --- The <rid>.res/ folder is removed with its files at the archive ------------------------------
 
-test("C3: the <rid>.res/ folder is removed at the archive, files first", async (t) => {
+test("D-25: the <rid>.res/ folder is removed at the archive, files first", async (t) => {
   const env = await makeEnv(t, [
     makeEntry("echo", async (_p, ctx) => {
       await ctx.publishAttachment({ name: "f1.bin", data: new TextEncoder().encode("1") });

@@ -499,7 +499,7 @@ test("E3: requests rejected 100, 102, 103, 105, 106, 107, 108 — matching code 
   assert.equal(codeOf(rid108), 108);
   // the direct-write rids carry their codes and archive as `completed`: they are A.0-answered
   // rows with no requestor, so no confirmation ever arrives (protocol table: `confirmed`
-  // (`completed` on timeout)) — exactly like the 108 row above
+  // (`completed` on timeout)) — exactly like the 108 case above
   assert.equal(codeOf(rid101d), 101);
   assert.equal(finalOf(rid101d), "completed");
   assert.equal(codeOf(rid102d), 102);

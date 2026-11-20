@@ -78,12 +78,12 @@ interface Outbound {
    * of the callback is ignored (no diarium line, no confirmation). Set by the stop paths BEFORE
    * their first await, so a callback that returns while the abandon is in flight sees it. */
   stoppedOut: boolean;
-  /** Rework-2: `complete()` passed its post-callback check and owns the exchange to the end
+  /** `complete()` passed its post-callback check and owns the exchange to the end
    * (the D-13 guard, the `outreq` line, the confirmation, the C2 cleanup, and `finish()` with its
    * own final status). Set synchronously, in the same tick as the check; the stop never takes an
    * exchange that is `committed`. */
   committed: boolean;
-  /** Rework-2: the in-flight `complete()` promise (kept so `stop()` can await committed
+  /** The in-flight `complete()` promise (kept so `stop()` can await committed
    * completions). */
   completing: Promise<void> | undefined;
 }

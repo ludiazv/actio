@@ -618,7 +618,7 @@ test("E16: two request attachments and one response attachment: the forum ends e
     published: `${ridBase}.res/out.bin`,
   });
   assert.deepEqual(out.response?.attachments, [`${ridBase}.res/out.bin`], "the response names the attachment it published");
-  assert.deepEqual(out.attachments, [`${ridBase}.res/out.bin`], "the outcome lists them (A7)");
+  assert.deepEqual(out.attachments, [`${ridBase}.res/out.bin`], "the outcome lists them");
 
   await waitFor(() => inboxNames(h.root, "beta").then((n) => n.length === 0), 6_000);
   rec.stop();

@@ -150,7 +150,7 @@ where `<name>` is the forum-relative name as listed — including its `<rid>.res
 published `report.bin` lands at `<dir>/<rid>/<rid>.res/report.bin` (creating folders); it tries every
 file, then throws one error naming the ones it could not copy; the library never deletes the copies.
 
-One caution (C4): the protocol guarantees nothing about the response attachments **after** the
+One caution: the protocol guarantees nothing about the response attachments **after** the
 confirmation — by the protocol's own order the receiver deletes them (A4) before the requestor
 consumes the result (B5 after B3), and in practice the caller only wins that race. The callback is
 the way to consume them while they exist; `outcome.attachments` is a record of what was listed, not

@@ -1,7 +1,7 @@
 // D-25 e2e: the full attachment lifecycle on real files — the <rid>.req/ and <rid>.res/ layout,
 // the response-attachments callback with the ready `copyAttachmentsTo` helper, the 109 after
-// the requestor gave up (D-17), the B4 strict-UTF-8 inbox rule, the B1 restart-delay clamp, and
-// the A3 CLI-through-a-symlink entry point.
+// the requestor gave up (D-25, D-4), the strict-UTF-8 inbox rule (D-15), the restart-delay clamp, and
+// the CLI-through-a-symlink entry point.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fsp from "node:fs/promises";
@@ -56,7 +56,7 @@ const ECHO_ATT: Capability = {
   actio: { result: { type: "object", properties: { content: { type: "string" } }, required: ["content"] } },
 };
 
-/** Issues an outbound request and reports its result (the p8 grace shape). */
+/** Issues an outbound request and reports its result (the grace shape). */
 const TRIGGER: Capability = {
   name: "trigger",
   description: "issues an outbound request and reports its result",
@@ -90,7 +90,7 @@ function makeAgent(
   const events: ActioEvent[] = [];
   const a = new ActioAgent({
     id,
-    description: `${id} d25 e2e agent`,
+    description: `${id} attachments e2e agent`,
     acceptsCommandsFrom: [],
     ...over,
     config: { ...fastConfig(h.root, Date.now), ...timers },
@@ -101,7 +101,7 @@ function makeAgent(
 }
 
 async function harness(t: TestContext): Promise<Harness> {
-  const root = await fsp.mkdtemp(path.join(os.tmpdir(), ".actio-d25-"));
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), ".actio-attachments-"));
   const h: Harness = { root, agents: [] };
   t.after(async () => {
     for (const a of h.agents) await a.stop();
@@ -149,7 +149,7 @@ test("the full D-25 round trip: <rid>.req/ in, <rid>.res/ out, copyAttachmentsTo
   assert.equal(out.response?.error, false);
   const { published } = out.response!.result as { published: string };
   assert.match(published, /\.res\/out\/report\.bin$/);
-  assert.deepEqual(out.attachments, [published], "A7: the outcome lists them");
+  assert.deepEqual(out.attachments, [published], "the outcome lists them");
 
   // the ready callback kept its copies, under <dir>/<rid>/<forum-relative name> (the name itself
   // carries the <rid>.res/ prefix: the rid appears twice, spec-literal)
@@ -171,14 +171,14 @@ test("the full D-25 round trip: <rid>.req/ in, <rid>.res/ out, copyAttachmentsTo
   assert.equal(bLines.filter((l) => l.event === "inreq").length, 1);
 });
 
-// --- D-17: the requestor's files are gone by the time the receiver starts (crash, no can) -----
+// --- D-25, D-4: the requestor's files are gone by the time the receiver starts (crash, no can) --
 
-test("a receiver that starts after the requestor's files are gone answers 109 (H1, D-17)", opts, async (t) => {
+test("a receiver that starts after the requestor's files are gone answers 109 (D-25, D-4)", opts, async (t) => {
   const h = await harness(t);
   // beta is NOT started: its inbox will hold a pending request when it starts (D-4). Simulate a
   // requestor that wrote the envelope and its <rid>.req/ items and then died (or gave up) WITHOUT
   // a cancellation: the items are gone, the envelope is not. No requestor is involved, so the
-  // envelope is written directly (the E3-108 idiom).
+  // envelope is written directly (the idiom of E3's 108 case).
   const rid = ulid();
   const forum = path.join(h.root, "forum");
   await fsp.mkdir(path.join(forum, `${rid}.req`), { recursive: true });
@@ -222,9 +222,9 @@ test("a receiver that starts after the requestor's files are gone answers 109 (H
   assert.deepEqual(await forumNames(h.root), []);
 });
 
-// --- B4: a malformed (non-UTF-8) inbox file is ignored, not a crash ----------------------------------
+// --- a malformed (non-UTF-8) inbox file is ignored, not a crash (D-15) ----------------------------------
 
-test("B4: a .json inbox file with invalid UTF-8 is ignored once, stays in the inbox, no crash", opts, async (t) => {
+test("D-15: a .json inbox file with invalid UTF-8 is ignored once, stays in the inbox, no crash", opts, async (t) => {
   const h = await harness(t);
   const { agent: b } = makeAgent(h, "beta");
   b.capability(ECHO, echoHandler);
@@ -248,9 +248,9 @@ test("B4: a .json inbox file with invalid UTF-8 is ignored once, stays in the in
   assert.equal(ignores.length, 1, `the malformed file is ignored exactly once, got: ${bLines.filter((l) => l.event === "log").map((l) => String(l.event_data)).join(" | ")}`);
 });
 
-// --- B1: the restart delay is clamped -----------------------------------------------------------------
+// --- the restart delay is clamped (D-10) -----------------------------------------------------------------
 
-test("B1: the restart delay is clamped to 0..60 seconds", () => {
+test("D-10: the restart delay is clamped to 0..60 seconds", () => {
   assert.equal(clampRestartDelay(-5), 0);
   assert.equal(clampRestartDelay(0), 0);
   assert.equal(clampRestartDelay(1.5), 1.5);
@@ -260,10 +260,10 @@ test("B1: the restart delay is clamped to 0..60 seconds", () => {
   assert.equal(clampRestartDelay(Number.POSITIVE_INFINITY), RESTART_DELAY_MAX_SECONDS);
 });
 
-// --- A3: the CLI entry point works through a symlink ----------------------------------------------------
+// --- the CLI entry point works through a symlink ----------------------------------------------------
 
-test("A3: the CLI entry point runs through a symlink (no silent exit 0)", opts, async (t) => {
-  const root = await fsp.mkdtemp(path.join(os.tmpdir(), ".actio-d25-cli-"));
+test("the CLI entry point runs through a symlink (no silent exit 0)", opts, async (t) => {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), ".actio-attachments-cli-"));
   t.after(() => fsp.rm(root, { recursive: true, force: true }));
   const cli = path.join(projectRoot, "src", "cli.ts");
   const link = path.join(root, "actio-cli.mjs");
@@ -279,9 +279,9 @@ test("A3: the CLI entry point runs through a symlink (no silent exit 0)", opts, 
   assert.match(r.stderr, /usage: actio/);
 });
 
-// --- A cancelled exchange keeps its request attachments until the end (C2-cancel) -----------------
+// --- A cancelled exchange keeps its request attachments until the end -----------------
 
-test("T2: a cancelled exchange keeps the request attachments for the handler, and deletes them at the end", opts, async (t) => {
+test("D-25: a cancelled exchange keeps the request attachments for the handler, and deletes them at the end", opts, async (t) => {
   const h = await harness(t);
   const { agent: b } = makeAgent(h, "beta");
   let sawAfterCancel: boolean | undefined;
@@ -308,13 +308,13 @@ test("T2: a cancelled exchange keeps the request attachments for the handler, an
   const out = await p;
   assert.equal(out.finalStatus, "cancelled");
   assert.equal(sawAfterCancel, true, "the attachments were still there when the handler woke from the cancel");
-  // after the exchange ends: the files and the <rid>.req/ folder are gone (B4 deletes nothing; the end does)
+  // after the exchange ends: the files and the <rid>.req/ folder are gone (writing the cancellation deletes nothing; the end of the exchange does)
   await waitFor(() => fsp.readdir(path.join(h.root, "forum")).then((n) => n.length === 0), 8_000);
 });
 
 // --- Two concurrent requestors attaching the same name --------------------------------------------
 
-test("T5: two concurrent requestors attaching data.bin each get their own content back", opts, async (t) => {
+test("D-25: two concurrent requestors attaching data.bin each get their own content back", opts, async (t) => {
   const h = await harness(t);
   const { agent: b } = makeAgent(h, "beta");
   b.capability(ECHO_ATT, async (_p, ctx: CapabilityContext) => ({ content: await fsp.readFile(ctx.attachmentPaths[0]!, "utf8") }));
@@ -339,7 +339,7 @@ test("T5: two concurrent requestors attaching data.bin each get their own conten
 
 // --- The same exchange without a callback -----------------------------------------------------
 
-test("T8: without a callback the outcome lists the attachments, and nothing is created outside the root", opts, async (t) => {
+test("D-25: without a callback the outcome lists the attachments, and nothing is created outside the root", opts, async (t) => {
   const h = await harness(t);
   const { agent: b } = makeAgent(h, "beta");
   b.capability(GIVE, async (_p, ctx) => {
@@ -361,9 +361,9 @@ test("T8: without a callback the outcome lists the attachments, and nothing is c
   assert.deepEqual(await fsp.readdir(path.join(h.root, "beta", "inbox")).catch(() => []), []);
 });
 
-// --- A cancelled exchange deletes the published response attachments too (C3-cancel) --------------
+// --- A cancelled exchange deletes the published response attachments too ---------------
 
-test("T12: a cancelled exchange deletes the published response attachments; the cancellation response lists []", opts, async (t) => {
+test("D-25: a cancelled exchange deletes the published response attachments; the cancellation response lists []", opts, async (t) => {
   const h = await harness(t);
   const { agent: b } = makeAgent(h, "beta");
   b.capability(PUB_WAIT, async (_p, ctx: CapabilityContext) => {
@@ -392,7 +392,7 @@ test("T12: a cancelled exchange deletes the published response attachments; the 
 });
 // --- A callback that ignores the signal — the stop's bound is the stop's bound -------------
 
-test("T15b: a callback that ignores the signal — stop() returns at the bound, the exchange ends abandoned, the late return writes nothing", { timeout: 15_000 }, async (t) => {
+test("D-25: a callback that ignores the signal — stop() returns at the bound, the exchange ends abandoned, the late return writes nothing", { timeout: 15_000 }, async (t) => {
   const h = await harness(t);
   const { agent: b } = makeAgent(h, "beta");
   b.capability(WAIT, async (_p, ctx: CapabilityContext) => {
@@ -478,7 +478,7 @@ test("T15b: a callback that ignores the signal — stop() returns at the bound, 
 
 // --- A callback that returns when its signal fires confirms within the bound ---------------------
 
-test("T15: a callback that returns when its signal fires confirms — one outreq, the receiver confirms too", { timeout: 10_000 }, async (t) => {
+test("D-25: a callback that returns when its signal fires confirms — one outreq, the receiver confirms too", { timeout: 10_000 }, async (t) => {
   const h = await harness(t);
   const { agent: b } = makeAgent(h, "beta");
   b.capability(
@@ -565,7 +565,7 @@ test("T15: a callback that returns when its signal fires confirms — one outreq
 
 // --- The stop race — the callback schedules stop() with setImmediate and returns ---------
 
-test("T15d: the stop race — stop() starts a tick after the callback returns; one record, both diarios agree (20 runs)", { timeout: 10_000 }, async (t) => {
+test("D-25: the stop race — stop() starts a tick after the callback returns; one record, both diarios agree (20 runs)", { timeout: 10_000 }, async (t) => {
   for (let i = 0; i < 20; i++) {
     const h = await harness(t);
     const { agent: b } = makeAgent(h, "beta");
@@ -588,7 +588,7 @@ test("T15d: the stop race — stop() starts a tick after the callback returns; o
     let stopP: Promise<void> | undefined;
     const p = a.request("beta", "wait", {}, {
       onAttachments: async () => {
-        // the p5 race: the stop starts on the next check-phase turn, after the callback returned
+        // the race: the stop starts on the next check-phase turn, after the callback returned
         setImmediate(() => {
           stopP = a.stop();
         });
@@ -645,9 +645,9 @@ test("T15d: the stop race — stop() starts a tick after the callback returns; o
   }
 });
 
-// --- A request made during the stop's bound is refused (the p6 shape) -------------------------
+// --- A request made during the stop's bound is refused -------------------------
 
-test("R4-13: a request made during the stop's bound is refused — the p6 shape is closed (Y1 is unreachable)", { timeout: 10_000 }, async (t) => {
+test("D-9: a request made during the stop's bound is refused", { timeout: 10_000 }, async (t) => {
   const h = await harness(t);
   const { agent: b } = makeAgent(h, "beta");
   b.capability(ECHO, echoHandler);
@@ -711,7 +711,7 @@ test("R4-13: a request made during the stop's bound is refused — the p6 shape 
   const stopP = a.stop();
   // 300 ms into the stop: the requestor's bound is running
   await sleep(300);
-  // the p6 shape: a request made during the stop (the bound is inside step 4, where the requestor
+  // a request made during the stop (the bound is inside step 4, where the requestor
   // is stopped) is refused by the REQUESTOR with "the agent is stopping" — beta serves echo, so
   // without the refusal the request would go out
   await assert.rejects(a.request("beta", "echo", { text: "x" }), /the agent is stopping/, "a request during the stop's bound is refused by the requestor");
@@ -726,9 +726,9 @@ test("R4-13: a request made during the stop's bound is refused — the p6 shape 
   }
 });
 
-// --- A request made while the agent is stopping is refused (the p7 shape) ---------------------
+// --- A request made while the agent is stopping is refused ---------------------
 
-test("R4-14: a request made while the agent is stopping is refused — no outreq line after inactive (the p7 shape)", { timeout: 10_000 }, async (t) => {
+test("D-9: a request made while the agent is stopping is refused — no outreq line after inactive", { timeout: 10_000 }, async (t) => {
   const h = await harness(t);
   const { agent: b } = makeAgent(h, "beta");
   b.capability(ECHO, echoHandler);
@@ -806,7 +806,7 @@ test("R4-14: a request made while the agent is stopping is refused — no outreq
   assert.equal(
     lines.slice(inactiveIdx + 1).filter((l) => l.event === "outreq").length,
     0,
-    "no outreq line after inactive (the p7 defect is closed)",
+    "no outreq line after inactive",
   );
   // and every outreq line in the diarium belongs to the held exchange
   for (const l of lines.filter((l) => l.event === "outreq")) {
@@ -816,7 +816,7 @@ test("R4-14: a request made while the agent is stopping is refused — no outreq
 
 // --- A handler's request started during the grace is confirmed ------------------
 
-test("R4-14 (p8): a handler's request started during the grace is confirmed — the client gets the result", { timeout: 15_000 }, async (t) => {
+test("D-9: a handler's request started during the grace is confirmed — the client gets the result", { timeout: 15_000 }, async (t) => {
   const h = await harness(t);
   const { agent: b } = makeAgent(h, "beta");
   b.capability(ECHO, echoHandler);
@@ -872,7 +872,7 @@ test("R4-14 (p8): a handler's request started during the grace is confirmed — 
 
 // --- A command issued after the stop is refused ---------------------------------
 
-test("R4-16 (p9): a command issued while the agent is in C1 is refused — no outreq line after inactive", { timeout: 10_000 }, async (t) => {
+test("D-9: a command issued while the agent is in C1 is refused — no outreq line after inactive", { timeout: 10_000 }, async (t) => {
   const h = await harness(t);
   let marked = false;
   const { agent: b } = makeAgent(h, "beta", { acceptsCommandsFrom: ["alpha"] });
@@ -908,7 +908,7 @@ test("R4-16 (p9): a command issued while the agent is in C1 is refused — no ou
   assert.equal(
     lines.slice(inactiveIdx + 1).filter((l) => l.event === "outreq").length,
     0,
-    "no outreq line after inactive (the p9 defect is closed)",
+    "no outreq line after inactive",
   );
   assert.deepEqual(await fsp.readdir(path.join(h.root, "beta", "inbox")), [], "no command envelope reached the peer");
   assert.equal(marked, false, "the command handler never ran");
@@ -916,7 +916,7 @@ test("R4-16 (p9): a command issued while the agent is in C1 is refused — no ou
 
 // --- D-9 step 2: a command sent during the grace still goes out -------------------------------
 
-test("R4-16: a command sent during the grace (step 2) goes out — outreq sent, the peer processes it", { timeout: 15_000 }, async (t) => {
+test("D-9: a command sent during the grace (step 2) goes out — outreq sent, the peer processes it", { timeout: 15_000 }, async (t) => {
   const h = await harness(t);
   let marked = 0;
   const { agent: b } = makeAgent(h, "beta", { acceptsCommandsFrom: ["alpha"] });

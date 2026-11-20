@@ -318,7 +318,7 @@ async function main() {
     await emptyInbox("echo");
     return `inactive→idle gap ${gap} ms`;
   });
-  // B5: a scenario (not a bare line), so a failed E17 skips it with a FAIL row that names the
+  // A scenario (not a bare line), so a failed E17 skips it with a FAIL row that names the
   // cause, and the rows after it still run.
   await scenario("SIGTERM → graceful lane C, exit 0", async () => {
     const c = globalThis.echo2;

@@ -628,7 +628,7 @@ export class Receiver {
       }
     }
     if (ex.canSeen) {
-      // A cancellation is already present: no work is started, a cancellation response (A0 row).
+      // A cancellation is already present: no work is started, a cancellation response (protocol, Cancellation: before accepting, `A0`).
       await this.respond(ex, { cancellation: true, error: false, result: null, attachments: [] });
       return;
     }
@@ -815,7 +815,7 @@ export class Receiver {
       attachments: options.attachments,
     };
     if (options.workTime !== undefined) body.work_time = options.workTime;
-    // `type` is "req" for every tracked exchange (commands are round B): the literal narrows the header.
+    // `type` is "req" for every tracked exchange (commands are lane D): the literal narrows the header.
     const file: ResponseFile = { ...ex.header, type: "req", datetime: toIso(now), response: body };
     const checked = validateResponse(file);
     if (!checked.ok) {

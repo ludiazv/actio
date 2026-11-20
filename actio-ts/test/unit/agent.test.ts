@@ -295,7 +295,7 @@ test("a deleted own inbox is a watch error: log event, status error, announce (D
   assert.equal((await statusOf(h.root, "alpha")).status, "error", "error has no recovery transition");
 });
 
-test("A2: a lost own inbox mid-stop does not reject stop(); inactive is written and the rid is logged", opts, async (t) => {
+test("D-9, D-22: a lost own inbox mid-stop does not reject stop(); inactive is written and the rid is logged", opts, async (t) => {
   const h = await harness(t);
   const { agent: a, events } = agent(h, "alpha");
   a.capability(SLOW, slowHandler);
@@ -713,7 +713,7 @@ test("a graceful stop lets a delegating handler finish inside stopGrace (D-9 ord
   await waitFor(async () => (await statusOf(h.root, "alpha")).status === "busy", 6_000);
   await a.stop(); // force=false: the grace (3 s) is longer than the work (0.4 s)
   const out = await pending;
-  assert.equal(out.response?.error, false, "the in-flight work finished inside the grace (probe P2)");
+  assert.equal(out.response?.error, false, "the in-flight work finished inside the grace");
   assert.deepEqual(out.response?.result, { slept: 0.4 }, "the client got the result, not code 300");
   assert.equal(innerFinal, "confirmed", "and its inner request got its answer, the requestor stayed alive");
   assert.deepEqual(finalsOf(await diaryOf(h.root, "alpha"), "outreq"), ["confirmed"], "alpha confirmed itself");
@@ -752,7 +752,7 @@ test("force=true skips the wait: the client gets 300, the inner request is aband
 test("a stop command pending at start ends with the agent inactive and nothing armed", opts, async (t) => {
   const h = await harness(t);
   const timers = { heartbeatInterval: 100, nuntiumDebounce: 10_000 };
-  // beta starts first so alpha's own initial scan (row 4) discovers it: the long debounce would
+  // beta starts first so alpha's own initial scan (workflow step 4) discovers it: the long debounce would
   // otherwise hide it for the whole test (D-17).
   const b = agent(h, "beta", { acceptsCommandsFrom: ["alpha"] }, timers);
   const a = agent(h, "alpha", { acceptsCommandsFrom: [] }, timers);
@@ -762,7 +762,7 @@ test("a stop command pending at start ends with the agent inactive and nothing a
   await b.agent.stop();
   await a.agent.command("beta", "stop", { force: false }); // it waits in beta's inbox for the next start (D-4)
   assert.equal((await inboxOf(h.root, "beta")).length, 1, "one pending envelope");
-  await b.agent.start(); // its initial scan delivers the pending stop: probe P3
+  await b.agent.start(); // its initial scan delivers the pending stop (D-4)
   await waitFor(async () => (await statusOf(h.root, "beta")).status === "inactive", 6_000);
   assert.equal((await announceOf(h.root, "beta")).nuntium, "agent beta is inactive", "C1 of the pending stop");
   const file = path.join(h.root, "beta", "status.json");
@@ -784,7 +784,7 @@ test("a stop command pending at start ends with the agent inactive and nothing a
 test("a restart command pending at start leaves exactly one instance running", opts, async (t) => {
   const h = await harness(t);
   const timers = { heartbeatInterval: 150, nuntiumDebounce: 10_000 };
-  // beta starts first so alpha's own initial scan (row 4) discovers it: the long debounce would
+  // beta starts first so alpha's own initial scan (workflow step 4) discovers it: the long debounce would
   // otherwise hide it for the whole test (D-17).
   const b = agent(h, "beta", { acceptsCommandsFrom: ["alpha"] }, timers);
   const a = agent(h, "alpha", { acceptsCommandsFrom: [] }, timers);
@@ -831,7 +831,7 @@ test("a discovered peer with no shared namespace is answered 106 (A0, D-7)", opt
   await b.agent.start();
   assert.equal(b.agent.agmen().has("delta"), false, "callability rule 2 keeps it out of the Agmen view");
   // delta's own agent cannot send this: request() refuses a peer that is not in the view. The envelope
-  // arrives the way any peer's would, and beta's A0 judges it from the spec its scan DISCOVERED: probe P5.
+  // arrives the way any peer's would, and beta's A0 judges it from the spec its scan DISCOVERED.
   const rid = ulid();
   const target = path.join(h.root, "beta", "inbox", `${rid}.json`);
   const tmp = path.join(h.root, "delta");
