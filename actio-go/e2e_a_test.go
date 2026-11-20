@@ -243,8 +243,10 @@ func TestActioJsonIsNeverWritten(t *testing.T) {
 		// there (discovery_test.go) and Scan skips the file as not an agent (discovery.go), so both
 		// halves now speak about the same file at the same place. The seed used to sit in alpha's
 		// own folder — a place the protocol never defines — so an agent that overwrote the team's
-		// file passed every test (oracle S16-1, mutant VJ2). The walk still holds the whole tree to
-		// the exact set, so an appearance anywhere else is still a failure.
+		// file passed every test, and so did the mutant that overwrites the team's file from the
+		// announce path — VJ2, named in CONFORMANCE.md row 1.8 and driven by orchestra/ctl-s16.py.
+		// The walk still holds the whole tree to the exact set, so an appearance anywhere else is
+		// still a failure.
 		//
 		// The seed lands before either agent starts: an announce is where a write of this file
 		// would happen, so the file must already be there for the announce to have something to
