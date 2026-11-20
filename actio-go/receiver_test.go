@@ -1084,7 +1084,11 @@ func TestRecvBusyAndCapabilityStatusConcurrent(t *testing.T) {
 	tt.start()
 	rid := tt.newRID()
 	tt.writeRequest(t, rid, "echo", json.RawMessage(`{}`), 0)
-	<-started
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the handler never started within 5s (bound: the test's own cooperation)")
+	}
 	// Read busy() and capabilityStatus() from this goroutine while the loop runs the work.
 	var wg sync.WaitGroup
 	for i := 0; i < 20; i++ {
@@ -2189,6 +2193,41 @@ func TestRecvCode109SymlinkEscapesForum(t *testing.T) {
 		}
 		if _, err := os.ReadFile(filepath.Join(realDir, string(rid)+".req", "x.txt")); err != nil {
 			t.Fatalf("the file under the linked forum is gone: %v", err)
+		}
+	})
+	// (g) link to a sibling forum folder: <root>/forumX/secret exists, and <rid>.req/x.txt links to
+	// it. This is the difference between filepath.Rel and a string prefix: <root>/forumX starts with
+	// <root>/forum, so a HasPrefix check would pass it, but filepath.Rel says it is outside.
+	t.Run("link_to_sibling_forum_folder", func(t *testing.T) {
+		tt := newRecvTest(t, 5*time.Second)
+		tt.registerEcho()
+		rid := tt.newRID()
+		// Build the sibling shape: forum is <root>/forum; create <root>/forumX/secret.
+		root := tt.st.folders.root
+		siblingDir := filepath.Join(root, "forumX")
+		os.MkdirAll(siblingDir, 0o755)
+		secretBytes := []byte("SIBLING-SECRET")
+		os.WriteFile(filepath.Join(siblingDir, "secret"), secretBytes, 0o644)
+		// <rid>.req/x.txt is a symlink to <root>/forumX/secret.
+		reqDir := filepath.Join(tt.st.folders.forum, string(rid)+".req")
+		os.MkdirAll(reqDir, 0o755)
+		os.Symlink(filepath.Join(siblingDir, "secret"), filepath.Join(reqDir, "x.txt"))
+		tt.start()
+		tt.writeRequestWithAttachments(t, rid, "echo", json.RawMessage(`{}`), []string{string(rid) + ".req/x.txt"})
+		b := tt.readResponse(t, rid)
+		er := tt.errorResult(t, b)
+		if !b.Error || er.Code == nil || *er.Code != CodeAttachmentUnavailable {
+			t.Fatalf("want 109 (filepath.Rel, not string prefix), got %+v", er)
+		}
+		if !strings.Contains(er.Msg, "x.txt") {
+			t.Fatalf("want msg naming x.txt, got %q", er.Msg)
+		}
+		if tt.calls() != 0 {
+			t.Fatalf("the handler ran %d times, want 0 (filepath.Rel says outside, HasPrefix would say inside)", tt.calls())
+		}
+		// <root>/forumX/secret survives byte-exact (the refused file is not the receiver's to delete).
+		if d, e := os.ReadFile(filepath.Join(siblingDir, "secret")); e != nil || !bytes.Equal(d, secretBytes) {
+			t.Fatalf("forumX/secret modified: %v %q", e, d)
 		}
 	})
 }

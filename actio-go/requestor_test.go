@@ -1,6 +1,7 @@
 package actio
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -414,7 +415,11 @@ func TestRequestTimeoutAbandons(t *testing.T) {
 	done := runRequest(t, x.r, "peer", "cap", nil, RequestOptions{Timeout: 400 * time.Millisecond})
 	rid := waitForRequest(t, x.inbox)
 	waitForFile(t, filepath.Join(x.inbox, string(rid)+".can.json"))
-	<-done
+	select {
+	case <-done:
+	case <-time.After(answerBound):
+		t.Fatalf("the exchange never came back within %s (bound: answerBound)", answerBound)
+	}
 	if _, err := os.Stat(filepath.Join(x.inbox, string(rid)+".con.json")); err == nil {
 		t.Fatal("a confirmation was written for an abandoned exchange")
 	}
@@ -437,7 +442,11 @@ func TestRequestCancelWaitsForConfirmation(t *testing.T) {
 	cancel()
 	waitForFile(t, filepath.Join(x.inbox, string(rid)+".can.json"))
 	x.answer(rid, cancelBody())
-	<-done
+	select {
+	case <-done:
+	case <-time.After(answerBound):
+		t.Fatalf("the exchange never came back within %s (bound: answerBound)", answerBound)
+	}
 	if _, err := os.Stat(filepath.Join(x.inbox, string(rid)+".con.json")); err != nil {
 		t.Fatalf("no confirmation after the cancellation response: %v", err)
 	}
@@ -460,7 +469,11 @@ func TestRequestCancelWaitsThenTimesOut(t *testing.T) {
 	rid := waitForRequest(t, x.inbox)
 	cancel()
 	waitForFile(t, filepath.Join(x.inbox, string(rid)+".can.json"))
-	<-done
+	select {
+	case <-done:
+	case <-time.After(answerBound):
+		t.Fatalf("the exchange never came back within %s (bound: answerBound)", answerBound)
+	}
 	if _, err := os.Stat(filepath.Join(x.inbox, string(rid)+".con.json")); err == nil {
 		t.Fatal("a confirmation was written for an abandoned exchange")
 	}
@@ -913,7 +926,11 @@ func TestRequestMalformedResponseIgnoredUntilTimeout(t *testing.T) {
 	done := runRequest(t, x.r, "peer", "cap", nil, RequestOptions{Timeout: 400 * time.Millisecond})
 	rid := waitForRequest(t, x.inbox)
 	writeFileAtomic(t, filepath.Join(x.inbox, string(rid)+".res.json"), []byte("not json"))
-	<-done
+	select {
+	case <-done:
+	case <-time.After(answerBound):
+		t.Fatalf("the exchange never came back within %s (bound: answerBound)", answerBound)
+	}
 	if _, err := os.Stat(filepath.Join(x.inbox, string(rid)+".con.json")); err == nil {
 		t.Fatal("a malformed response was confirmed")
 	}
@@ -934,7 +951,11 @@ func TestRequestMalformedResponseThenValidIsConfirmed(t *testing.T) {
 	// answer for real.
 	time.Sleep(150 * time.Millisecond)
 	x.answer(rid, okBody())
-	<-done
+	select {
+	case <-done:
+	case <-time.After(answerBound):
+		t.Fatalf("the exchange never came back within %s (bound: answerBound)", answerBound)
+	}
 	x.assertDiariumStatus(t, rid, FinalConfirmed)
 	if _, err := os.Stat(filepath.Join(x.inbox, string(rid)+".con.json")); err != nil {
 		t.Fatalf("the confirmation file is missing: %v", err)
@@ -1704,46 +1725,99 @@ func TestRequestCallbackNotCalledWhenCancelled(t *testing.T) {
 // <rid>.res/z.txt (symlink to outside.txt) next to a regular <rid>.res/ok.txt. The callback gets
 // ok.txt only; one log event names the rid and z.txt. After the leg, outside.txt still exists.
 func TestRequestCallbackSkipsSymlinkOutOfForum(t *testing.T) {
-	x := newReqTest(t, "me", "peer", make(chan Event, 64))
-	outsideDir := t.TempDir()
-	outsideFile := filepath.Join(outsideDir, "outside.txt")
-	os.WriteFile(outsideFile, []byte("SECRET"), 0o644)
-	var mu sync.Mutex
-	var cbNames []string
-	done := runRequest(t, x.r, "peer", "cap", nil, RequestOptions{
-		OnAttachments: func(_ context.Context, _ RID, names, _ []string) error {
-			mu.Lock()
-			cbNames = append([]string{}, names...)
-			mu.Unlock()
-			return nil
-		},
+	// (d) a symlink to outside.txt next to a regular ok.txt: the callback gets ok.txt only.
+	t.Run("symlink_out_of_forum", func(t *testing.T) {
+		x := newReqTest(t, "me", "peer", make(chan Event, 64))
+		outsideDir := t.TempDir()
+		outsideFile := filepath.Join(outsideDir, "outside.txt")
+		os.WriteFile(outsideFile, []byte("SECRET"), 0o644)
+		var mu sync.Mutex
+		var cbNames []string
+		done := runRequest(t, x.r, "peer", "cap", nil, RequestOptions{
+			OnAttachments: func(_ context.Context, _ RID, names, _ []string) error {
+				mu.Lock()
+				cbNames = append([]string{}, names...)
+				mu.Unlock()
+				return nil
+			},
+		})
+		rid := waitForRequest(t, x.inbox)
+		resDir := filepath.Join(x.root, FolderForum, string(rid)+".res")
+		os.MkdirAll(resDir, 0o755)
+		os.Symlink(outsideFile, filepath.Join(resDir, "z.txt"))
+		os.WriteFile(filepath.Join(resDir, "ok.txt"), []byte("OK"), 0o644)
+		x.answer(rid, ResponseBody{
+			TS: time.Now().Unix(), Nonce: newNonce(), Result: json.RawMessage(`{"ok":true}`),
+			Attachments: []string{string(rid) + ".res/z.txt", string(rid) + ".res/ok.txt"},
+		})
+		select {
+		case <-done:
+		case <-time.After(answerBound):
+			t.Fatalf("the exchange never came back within %s", answerBound)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(cbNames) != 1 || cbNames[0] != string(rid)+".res/ok.txt" {
+			t.Fatalf("callback got %v, want only %q", cbNames, string(rid)+".res/ok.txt")
+		}
+		if n := x.logs.count("z.txt"); n != 1 {
+			t.Fatalf("want 1 log naming z.txt, got %d", n)
+		}
+		if n := x.logs.count(string(rid)); n < 1 {
+			t.Fatalf("want log naming the rid, got %d", n)
+		}
+		if d, e := os.ReadFile(outsideFile); e != nil || string(d) != "SECRET" {
+			t.Fatalf("outside.txt modified: %v %q", e, d)
+		}
 	})
-	rid := waitForRequest(t, x.inbox)
-	resDir := filepath.Join(x.root, FolderForum, string(rid)+".res")
-	os.MkdirAll(resDir, 0o755)
-	os.Symlink(outsideFile, filepath.Join(resDir, "z.txt"))
-	os.WriteFile(filepath.Join(resDir, "ok.txt"), []byte("OK"), 0o644)
-	x.answer(rid, ResponseBody{
-		TS: time.Now().Unix(), Nonce: newNonce(), Result: json.RawMessage(`{"ok":true}`),
-		Attachments: []string{string(rid) + ".res/z.txt", string(rid) + ".res/ok.txt"},
+	// (f) a broken link (dangling) next to a regular ok.txt: the exchange confirms, the callback
+	// gets ok.txt only, and exactly one log event names dangling (the A1 skip line).
+	t.Run("broken_link_in_response", func(t *testing.T) {
+		x := newReqTest(t, "me", "peer", make(chan Event, 64))
+		var mu sync.Mutex
+		var cbNames []string
+		var cbPaths []string
+		done := runRequest(t, x.r, "peer", "cap", nil, RequestOptions{
+			OnAttachments: func(_ context.Context, _ RID, names, paths []string) error {
+				mu.Lock()
+				cbNames = append([]string{}, names...)
+				cbPaths = append([]string{}, paths...)
+				mu.Unlock()
+				return nil
+			},
+		})
+		rid := waitForRequest(t, x.inbox)
+		resDir := filepath.Join(x.root, FolderForum, string(rid)+".res")
+		os.MkdirAll(resDir, 0o755)
+		okBytes := []byte("OK-BYTES")
+		os.WriteFile(filepath.Join(resDir, "ok.txt"), okBytes, 0o644)
+		// dangling: a symlink to a path that does not exist.
+		os.Symlink(filepath.Join(t.TempDir(), "no-such-file"), filepath.Join(resDir, "dangling"))
+		x.answer(rid, ResponseBody{
+			TS: time.Now().Unix(), Nonce: newNonce(), Result: json.RawMessage(`{"ok":true}`),
+			Attachments: []string{string(rid) + ".res/dangling", string(rid) + ".res/ok.txt"},
+		})
+		select {
+		case <-done:
+		case <-time.After(answerBound):
+			t.Fatalf("the exchange never came back within %s (A4: a skipped attachment never stops the protocol)", answerBound)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		// The callback is called once, gets ok.txt only (dangling is absent).
+		if len(cbNames) != 1 || cbNames[0] != string(rid)+".res/ok.txt" {
+			t.Fatalf("callback got %v, want only %q", cbNames, string(rid)+".res/ok.txt")
+		}
+		// The callback's path for ok.txt has the exact bytes.
+		if len(cbPaths) != 1 {
+			t.Fatalf("callback got %d paths, want 1", len(cbPaths))
+		}
+		if d, e := os.ReadFile(cbPaths[0]); e != nil || !bytes.Equal(d, okBytes) {
+			t.Fatalf("ok.txt bytes wrong: %v %q", e, d)
+		}
+		// Exactly one log event names dangling (the A1 skip line).
+		if n := x.logs.count("dangling"); n != 1 {
+			t.Fatalf("want exactly 1 log naming dangling, got %d", n)
+		}
 	})
-	select {
-	case <-done:
-	case <-time.After(answerBound):
-		t.Fatalf("the exchange never came back within %s", answerBound)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(cbNames) != 1 || cbNames[0] != string(rid)+".res/ok.txt" {
-		t.Fatalf("callback got %v, want only %q", cbNames, string(rid)+".res/ok.txt")
-	}
-	if n := x.logs.count("z.txt"); n != 1 {
-		t.Fatalf("want 1 log naming z.txt, got %d", n)
-	}
-	if n := x.logs.count(string(rid)); n < 1 {
-		t.Fatalf("want log naming the rid, got %d", n)
-	}
-	if d, e := os.ReadFile(outsideFile); e != nil || string(d) != "SECRET" {
-		t.Fatalf("outside.txt modified: %v %q", e, d)
-	}
 }
