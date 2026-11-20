@@ -12,7 +12,7 @@ import (
 
 // watcher is a whole agent's watching: one fsnotify.Watcher (one inotify instance) and one
 // goroutine, however many folders it watches (D-23). An event only means "look at this folder
-// again"; the watcher does no file I/O, so it can't block on a consumer.
+// again"; the watcher does no file I/O, so it can't block on a consumer (plan §5.1).
 type watcher struct {
 	fsw     *fsnotify.Watcher
 	gone    chan struct{}
@@ -47,7 +47,8 @@ func (w *watcher) close() {
 }
 
 // subscribe arms dir if nobody watches it yet and returns the subscription. The path is cleaned so
-// an event's folder matches the table (D-23); a subscriber looks first, so nothing is missed (D-18).
+// an event's folder matches the table (D-23); it is the arm of the arm-then-look order (T-12): arm the
+// watch, then look, so a file created between the two is not missed.
 func (w *watcher) subscribe(dir string) (*folderWatch, error) {
 	dir = filepath.Clean(dir)
 	w.mu.Lock()
@@ -156,8 +157,9 @@ func (s *folderWatch) changed() <-chan struct{} { return s.wakeCh } // capacity 
 func (s *folderWatch) lost() <-chan error       { return s.lostCh } // capacity 1, once, then silent (D-22)
 
 // scanFolder is the Go form of TS's diffMarkers (D-23): the names that are new or changed, in
-// lexical order, and the markers to keep. It has no lock: its caller is the folder's owner, on its
-// own goroutine, after a wake-up. It skips dot files and non-regular files.
+// lexical order, and the markers to keep. It is the look of the arm-then-look order (T-12): the owner's
+// watch is already armed, so a file created since is not missed. It has no lock: its caller is the
+// folder's owner, on its own goroutine, after a wake-up. It skips dot files and non-regular files.
 func scanFolder(dir string, prev map[string]string) ([]string, map[string]string, error) {
 	dirents, err := os.ReadDir(dir)
 	if err != nil {
