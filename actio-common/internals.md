@@ -10,8 +10,8 @@ How this folder is organised and the rules to keep when changing it. `README.md`
 | `adapters/<impl>.json` | How to build and start one implementation's echo agent and CLI. |
 | `scenarios/<name>.yaml` | One scenario each, as data, with comments. |
 | `vectors/<kind>/{valid,invalid}/` | The conformance vectors. The only copy in the repository. |
-| `tools/check-vectors.mjs` | Checks the vectors against `../doc/schemas`. (Added by a later task.) |
-| `tools/sync-schemas.mjs` | Refreshes every implementation's schema copy from `../doc/schemas`. (Added by a later task.) |
+| `tools/check-vectors.mjs` | Checks every conformance vector against `../doc/schemas`. |
+| `tools/sync-schemas.mjs` | Refreshes every implementation's schema copy from `../doc/schemas`. |
 
 ## Schemas: one source, checked copies
 
@@ -20,10 +20,13 @@ implementation keeps its own copy because it needs one at run time:
 
 - `actio-go/internal/schema/` is embedded with `go:embed`, which refuses symbolic links, so it must be a
   real copy.
-- `actio-py/src/actio/schemas/` is package data, read through `importlib.resources`.
+- `actio-py/src/actio/schemas/` is package data, read through `importlib.resources`. A symbolic link would
+  work for the wheel (tested: `uv_build` packs the target's content), but the copy is kept so a checkout
+  without symbolic-link support (Windows with `core.symlinks=false`) still builds and tests, as with the
+  vectors (each runner reads `../actio-common/vectors` by path, not through a link).
 - `actio-ts/src/generated/` is generated from the schemas by `npm run gen`.
 
-`tools/sync-schemas.mjs` (added by a later task) refreshes all three. Each implementation's own drift check fails when its
+`tools/sync-schemas.mjs` refreshes all three. Each implementation's own drift check fails when its
 copy differs from `../doc/schemas`, so the copies stay identical.
 
 ## Adapter contract
