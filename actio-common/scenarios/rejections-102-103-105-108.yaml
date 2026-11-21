@@ -1,0 +1,58 @@
+# rejections-102-103-105-108: four requests the echo agent must refuse, each with its own error code:
+# 102 (capability disabled: the `off` capability), 103 (accepts_from does not list the source: the
+# `private` capability), 105 (parameters do not match the schema: an extra field) and 108 (request
+# expired: its `ts` is 100 s old and its timeout is 5 s). Each refusal is a normal exchange, so each
+# is confirmed and the inbox ends empty.
+# Ports the black box's rejection checks for 102, 103, 105 and 108.
+#
+# Kind "receiver": the driver is the requestor. One cell per implementation (3 cells).
+name: rejections-102-103-105-108
+about: The echo agent refuses a disabled capability (102), a source it does not accept (103), wrong parameters (105) and an expired request (108).
+kind: receiver
+
+agents:
+  echo:
+    commanders: [driver]
+
+steps:
+  # 102: `off` is disabled in the spec, so every call to it is refused.
+  - exchange:
+      rid: a
+      to: echo
+      name: off
+      params: {}
+      expect: {response.error: true, response.result.code: 102}
+
+  # 103: `private` accepts requests only from the source "nobody". The driver's source is "driver".
+  - exchange:
+      rid: b
+      to: echo
+      name: private
+      params: {}
+      expect: {response.error: true, response.result.code: 103}
+
+  # 105: `echo` takes only `text`; the extra field `wrong` breaks its parameters schema.
+  - exchange:
+      rid: c
+      to: echo
+      name: echo
+      params: {wrong: 1}
+      expect: {response.error: true, response.result.code: 105}
+
+  # 108: the request's ts is 100 s before now, and its timeout is 5 s, so it expired long ago.
+  # tsOffset moves the ts into the past; the timeout stays at 5 s (not 1 s, which the protocol
+  # timestamps may reject for a different reason).
+  - exchange:
+      rid: d
+      to: echo
+      name: echo
+      params: {text: x}
+      tsOffset: -100
+      timeout: 5
+      expect: {response.error: true, response.result.code: 108}
+
+  # All four exchanges were confirmed, so the receiver has archived them and the inbox is empty.
+  - files:
+      dir: echo/inbox
+      equals: []
+      within: 6

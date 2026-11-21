@@ -1,4 +1,4 @@
-// echo: the conformance target agent — the black-box harness and the interop suite drive
+// echo: the conformance target agent — the scenarios in ../actio-common drive
 // it the same way they drive the reference. It answers echo, sleeps, fails, and refuses.
 //
 // Env: ACTIO_AGENT_ID (default "echo"), ACTIO_COMMANDERS (comma list), ACTIO_NAMESPACES (comma
@@ -94,19 +94,21 @@ func main() {
 	if err := agent.OnCommand("noop", noopHandler); err != nil {
 		fatalf("actio echo: OnCommand(noop): %v", err)
 	}
+	// The library never installs signal handlers; the example does, before Start (as the py example
+	// does): SIGINT/SIGTERM stop the agent gracefully. A signal that arrives during Start waits in
+	// the channel until Start returns. A stop command stops it too; when it is stopped, exit 0.
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	if err := agent.Start(context.Background()); err != nil {
 		fatalf("actio echo: Start: %v", err)
 	}
-	// The library never installs signal handlers; the example does (echo-agent.ts): SIGINT/SIGTERM
-	// stop the agent gracefully. A stop command stops it too; when it is stopped, exit 0.
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-	go func() {
-		<-sig
+	select {
+	case <-sig:
 		if err := agent.Stop(context.Background(), actio.StopOptions{}); err != nil {
 			fatalf("actio echo: Stop: %v", err)
 		}
-	}()
+	case <-agent.Done():
+	}
 	<-agent.Done()
 	os.Exit(0)
 }

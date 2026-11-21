@@ -1,0 +1,58 @@
+# call-echo: the requestor's CLI calls the receiver's `echo` capability, the exchange ends
+# `confirmed`, both sides archive it, and every file produced validates against the schemas.
+#
+# Kind "pair": the driver runs this once for every (requestor, receiver) pair of implementations,
+# 9 cells with py, ts and go. $requestor supplies the CLI, $receiver supplies the echo agent.
+name: call-echo
+about: The requestor's CLI calls the receiver's echo capability; finalStatus is confirmed and both diaria archive it as confirmed.
+kind: pair
+
+# Agents that run for the whole scenario. The key ("rx") is the agent id and its folder name.
+# Without `impl` an agent is the echo example of $receiver. The driver starts it first and waits
+# until its status.json says "idle".
+agents:
+  rx: {}
+
+steps:
+  # The CLI call. "cli" is the requestor's source id: the CLI writes its own diarium in
+  # <root>/cli/. `--json` makes the output the same shape in all three CLIs for the fields below
+  # (go prints only finalStatus and response; ts prints more; those two always exist).
+  - cli:
+      args: [--json, call, cli, rx, echo, '{"text":"hi"}', --timeout, "10"]
+      exit: 0
+      json:
+        finalStatus: confirmed
+        response.error: false
+        response.result: {text: hi}
+      within: 30
+
+  # The text output prints the same status line and the compact result line in all three CLIs. A new call, so a new rid.
+  - cli:
+      args: [call, cli, rx, echo, '{"text":"again"}', --timeout, "10"]
+      stdout: ["finalStatus: confirmed", 'result: {"text":"again"}']
+
+  # The requestor archives an `outreq` and the receiver an `inreq` event; both end `confirmed`.
+  # The receiver archives only after it sees the confirmation, so the step polls up to its bound.
+  # With no `count`, a step passes when at least one line matches.
+  - diarium:
+      agent: cli
+      match:
+        event: outreq
+        event_data.final_status: confirmed
+        event_data.req.request.parameters: {text: hi}
+      within: 10
+  - diarium:
+      agent: rx
+      match:
+        event: inreq
+        event_data.final_status: confirmed
+        event_data.req.request.parameters: {text: hi}
+      within: 10
+
+  # The receiver's inbox is empty once it archived the exchange (the archive deletes the files).
+  - files:
+      dir: rx/inbox
+      equals: []
+
+  # Every protocol file under the root (spec, status, announce, each diarium line) validates.
+  - validateTree: {}

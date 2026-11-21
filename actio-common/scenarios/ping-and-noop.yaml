@@ -1,0 +1,66 @@
+# ping-and-noop: the ping command refreshes spec.json (a newer datetime) and announces again, and the
+# custom noop command is accepted and archived as completed. Both commands are archived, and the
+# produced files stay valid.
+# Ports the black box's ping and noop check (completed, ping re-announces, spec datetime refreshed).
+# This scenario tests ping and noop only; the enable toggle lives in disabled-100-then-enable.yaml.
+#
+# Kind "receiver": the driver is the requestor. One cell per implementation (3 cells).
+name: ping-and-noop
+about: A ping command refreshes the spec and re-announces, a noop command is accepted, and both are archived as completed.
+kind: receiver
+
+agents:
+  echo:
+    commanders: [driver]
+
+steps:
+  # The agent is up and announced; the announce is valid before anything changes.
+  - json:
+      file: nuntium/echo.n.json
+      valid: announce
+      within: 10
+
+  # Datetimes have one-second resolution: wait so the refreshed datetime is strictly later.
+  - sleep:
+      seconds: 1.1
+      reason: datetimes have one-second resolution, so a refresh is only visible after a second
+
+  # Keep the datetimes before the ping, to compare after it.
+  - save: {file: echo/spec.json, path: datetime, as: specBefore}
+  - save: {file: nuntium/echo.n.json, path: datetime, as: annBefore}
+
+  # The ping (no parameters) and the custom noop command (any parameters), written by hand.
+  - request: {rid: p1, to: echo, name: ping, params: null, type: cmd}
+  - request: {rid: n1, to: echo, name: noop, params: {a: 1}, type: cmd}
+
+  # Both commands are archived; the inbox empties.
+  - files:
+      dir: echo/inbox
+      equals: []
+      within: 6
+
+  # The ping re-announces: the announce datetime moves forward, and the file is still valid.
+  - json:
+      file: nuntium/echo.n.json
+      expect: {datetime: {$gt: "{annBefore}"}}
+      valid: announce
+      within: 3
+
+  # The ping refreshes spec.json: its datetime moves forward, and the file is still valid.
+  - json:
+      file: echo/spec.json
+      expect: {datetime: {$gt: "{specBefore}"}}
+      valid: spec
+      within: 3
+
+  # Both commands are archived as completed.
+  - diarium:
+      agent: echo
+      match: {event: inreq, event_data.req.rid: "{p1}", event_data.final_status: completed}
+      count: 1
+  - diarium:
+      agent: echo
+      match: {event: inreq, event_data.req.rid: "{n1}", event_data.final_status: completed}
+      count: 1
+
+  - validateTree: {}

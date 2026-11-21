@@ -1,7 +1,6 @@
 // The end-to-end suite, part 1: scenarios E1–E13 (requests and commands) through the public API,
 // on t.TempDir() roots, with the protocol's timers shrunk. The robustness scenarios E14–E21 are in
-// e2e_b_test.go. The interop half (Go against the TypeScript reference) is in interop_test.go,
-// behind the interop build tag.
+// e2e_b_test.go. Runs against the other implementations live in ../actio-common.
 //
 // Every scenario asserts the observable protocol: the files in the inboxes, the diarium's final
 // statuses, the stream events, and the answer codes. No test depends on the scheduler: a bound is a

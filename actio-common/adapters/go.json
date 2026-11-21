@@ -1,0 +1,11 @@
+{
+  "impl": "go",
+  "dir": "../actio-go",
+  "build": [
+    ["go", "build", "-o", "{bin}/actio", "./cmd/actio"],
+    ["go", "build", "-o", "{bin}/echo", "./examples/echo"]
+  ],
+  "echo": { "cwd": "{dir}", "argv": ["{bin}/echo"] },
+  "cli": { "cwd": "{dir}", "argv": ["{bin}/actio"] },
+  "env": {}
+}

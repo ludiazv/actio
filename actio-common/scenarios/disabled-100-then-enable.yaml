@@ -1,0 +1,88 @@
+# disabled-100-then-enable: an `enable {enabled: false}` command disables the whole agent. Its spec
+# says so, its announce text changes, and a call to the enabled `echo` capability is refused with 100
+# (agent disabled). An `enable {enabled: true}` command then brings it back, and calls work again.
+# Ports the black box's agent-disabled check (100) and its enable/disable commands (spec toggled,
+# re-announced, archived as completed).
+#
+# Kind "receiver": the driver is the requestor. One cell per implementation (3 cells).
+name: disabled-100-then-enable
+about: Disabling the agent refuses echo with 100 and changes the announce; enabling it again makes echo work and both commands are archived as completed.
+kind: receiver
+
+agents:
+  echo:
+    # The driver is a commander, so its enable commands are accepted.
+    commanders: [driver]
+
+steps:
+  # The announce file exists once the agent is up. Keep its text to compare after the disable.
+  - json:
+      file: nuntium/echo.n.json
+      valid: announce
+      within: 10
+  - save:
+      file: nuntium/echo.n.json
+      path: nuntium
+      as: annBefore
+
+  # The disable command. Commands are never answered; the driver only writes the file.
+  - request:
+      rid: c1
+      to: echo
+      name: enable
+      params: {enabled: false}
+      type: cmd
+
+  # The agent writes `disabled: true` into its spec, then announces again (the text changes).
+  - json:
+      file: echo/spec.json
+      expect: {disabled: true}
+      within: 5
+  - json:
+      file: nuntium/echo.n.json
+      expect: {nuntium: {$not: "{annBefore}"}}
+      valid: announce
+      within: 5
+  - validateTree: {}
+
+  # A call to echo while the whole agent is disabled is refused with 100 (agent_disabled).
+  - exchange:
+      rid: r1
+      to: echo
+      name: echo
+      params: {text: x}
+      expect: {response.error: true, response.result.code: 100}
+
+  # The enable command brings the agent back.
+  - request:
+      rid: c2
+      to: echo
+      name: enable
+      params: {enabled: true}
+      type: cmd
+  - json:
+      file: echo/spec.json
+      expect: {disabled: false}
+      within: 5
+
+  # Both commands and the refused exchange are archived; the inbox empties.
+  - files:
+      dir: echo/inbox
+      equals: []
+      within: 6
+  - diarium:
+      agent: echo
+      match: {event: inreq, event_data.req.rid: "{c1}", event_data.final_status: completed}
+      count: 1
+
+  # After the enable, echo works again.
+  - exchange:
+      rid: r2
+      to: echo
+      name: echo
+      params: {text: back}
+      expect: {response.error: false, response.result: {text: back}}
+  - files:
+      dir: echo/inbox
+      equals: []
+      within: 6

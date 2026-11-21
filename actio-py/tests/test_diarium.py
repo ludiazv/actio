@@ -31,7 +31,14 @@ TS = 1_792_836_000.0  # 2026-10-24T10:00:00Z
 
 def exchange_from_vector() -> ExchangeRecord:
     """The four envelopes of one real exchange, as the conformance vectors store them."""
-    path = Path(__file__).parent / "vectors" / "diarium" / "valid" / "07-a1-inreq-confirmed.json"
+    path = (
+        Path(__file__).resolve().parents[2]
+        / "actio-common"
+        / "vectors"
+        / "diarium"
+        / "valid"
+        / "07-a1-inreq-confirmed.json"
+    )
     line = json.loads(path.read_text(encoding="utf-8"))
     return cast(ExchangeRecord, line["event_data"])
 

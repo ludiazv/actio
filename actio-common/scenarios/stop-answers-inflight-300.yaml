@@ -1,0 +1,98 @@
+# stop-answers-inflight-300: a `stop` command with force true arrives while a request is being served.
+# The agent answers the in-flight request with error 300 (agent_stopping), archives both the request
+# and the stop command as completed, goes inactive and exits 0. The inbox is empty and the announce
+# says inactive.
+# Ports the black box's stop check (300 archived before the agent goes inactive, exit 0, inactive
+# status and announce). The 300 is read from the archived request in the diarium, because the
+# response file does not survive a forced stop.
+#
+# Kind "receiver": the driver is the requestor. One cell per implementation (3 cells).
+name: stop-answers-inflight-300
+about: An in-flight request is answered with 300 when the agent is stopped by a force-stop command, then the process exits 0 and the status and announce say inactive.
+kind: receiver
+
+agents:
+  echo:
+    # "driver" is listed, so its stop command is accepted.
+    commanders: [driver]
+
+steps:
+  # A request that takes long (30 s) with a 60 s timeout, written by hand: no response yet.
+  - request:
+      rid: r1
+      to: echo
+      name: sleep
+      params: {seconds: 30}
+      timeout: 60
+
+  # Wait until the agent is really serving it: the sleep slot (max_parallel 1) is taken.
+  - json:
+      file: echo/status.json
+      expect: {"capability_status[name=sleep].running": 1}
+      within: 5
+
+  # The command. Never answered. `force: true` answers the in-flight request at once with 300;
+  # with `force: false` the agent would wait for the 30 s sleep instead.
+  - request:
+      rid: c1
+      to: echo
+      name: stop
+      params: {force: true}
+      type: cmd
+
+  # The process exits with code 0 (the stop was graceful).
+  - waitExit:
+      agent: echo
+      code: 0
+      within: 10
+
+  # The response file does not survive the stop (the request is archived at once), so the 300 is
+  # read from the archived request: the in-flight request is archived as completed with error 300.
+  - diarium:
+      agent: echo
+      match:
+        event: inreq
+        event_data.req.rid: "{r1}"
+        event_data.final_status: completed
+        event_data.res.response.error: true
+        event_data.res.response.result.code: 300
+      count: 1
+
+  # The stop command itself is archived as completed, once.
+  - diarium:
+      agent: echo
+      match: {event: inreq, event_data.req.rid: "{c1}", event_data.final_status: completed}
+      count: 1
+
+  # Order: the in-flight request is archived before the agent goes inactive.
+  - diarium:
+      agent: echo
+      order:
+        - {event: inreq, event_data.req.rid: "{r1}"}
+        - {event: status, event_data: inactive}
+
+  # Order: the stop command itself is archived before the agent goes inactive.
+  - diarium:
+      agent: echo
+      order:
+        - {event: inreq, event_data.req.rid: "{c1}"}
+        - {event: status, event_data: inactive}
+
+  # The status and the announce both say inactive.
+  - json:
+      file: echo/status.json
+      expect: {status: inactive}
+      valid: status
+      within: 5
+  - json:
+      file: nuntium/echo.n.json
+      expect: {nuntium: {$contains: inactive}}
+      valid: announce
+      within: 5
+
+  # Nothing is left in the inbox, and every file under the root validates.
+  - files:
+      dir: echo/inbox
+      equals: []
+      within: 6
+  - validateTree: {}

@@ -1,0 +1,54 @@
+# cancelled-before-accept: a cancellation that reaches the receiver before the request is accepted
+# is answered at once with a cancellation response (cancellation true, no result, no error), and the
+# sleep never runs. The archive says `cancelled`.
+# Ports the black box's cancel-before-acceptance check (cancellation answer within 2.5 s, cancelled).
+#
+# Kind "receiver": the driver is the requestor. One cell per implementation (3 cells).
+name: cancelled-before-accept
+about: A request cancelled before it is accepted gets a cancellation response at once, and is archived as cancelled.
+kind: receiver
+
+agents:
+  echo:
+    commanders: [driver]
+
+steps:
+  # Define the request without writing it: its cancellation must reach the receiver first.
+  - request:
+      rid: r1
+      to: echo
+      name: sleep
+      params: {seconds: 3}
+      write: false
+
+  # The cancellation file arrives before the request itself.
+  - cancel: {rid: r1}
+
+  # Now the request itself is written; the receiver finds the cancellation already there.
+  - request: {rid: r1}
+
+  # The answer is a cancellation response within 2.5 s. A 3 s sleep that ran would answer later,
+  # so the bound tells "refused before work" from "ran the work".
+  - json:
+      file: "echo/inbox/{r1}.res.json"
+      valid: response
+      expect:
+        response.error: false
+        response.cancellation: true
+        response.result: null
+      within: 2.5
+
+  # Confirm the cancellation answer; the receiver archives the exchange and the inbox empties.
+  - confirm: {rid: r1}
+  - files:
+      dir: echo/inbox
+      equals: []
+      within: 6
+
+  - diarium:
+      agent: echo
+      match:
+        event: inreq
+        event_data.req.rid: "{r1}"
+        event_data.final_status: cancelled
+      count: 1

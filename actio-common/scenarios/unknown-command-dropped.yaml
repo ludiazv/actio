@@ -1,0 +1,58 @@
+# unknown-command-dropped: a command with an unknown name, and a command from a source that is not
+# in the commanders list, are both dropped. Dropping changes nothing else: the spec and the announce
+# keep the same content, no new status line is written and the agent stays idle.
+# Ports the black box's dropped-command check (dropped, dropped, nothing else changes).
+#
+# Kind "receiver": the driver is the requestor. One cell per implementation (3 cells).
+name: unknown-command-dropped
+about: An unknown command and a command from an unlisted source are archived as dropped and change neither the spec, the announce nor the status.
+kind: receiver
+
+agents:
+  echo:
+    # Only "driver" may send commands to this agent. "stranger" is not listed.
+    commanders: [driver]
+
+steps:
+  # Wait for the announce, then give the startup writes a moment to settle before the snapshots.
+  - json:
+      file: nuntium/echo.n.json
+      valid: announce
+      within: 10
+  - sleep:
+      seconds: 0.3
+      reason: let the startup writes settle before taking the snapshots to compare with
+
+  # Snapshots of what must not change: the spec, the announce and the number of status lines.
+  - save: {file: echo/spec.json, as: specBefore}
+  - save: {file: nuntium/echo.n.json, as: annBefore}
+  - diarium: {agent: echo, match: {event: status}, count: any, as: statusBefore}
+
+  # An unknown command from the commander "driver", and a known command from a stranger.
+  - request: {rid: u1, to: echo, name: bogus, params: null, type: cmd}
+  - request: {rid: s1, to: echo, name: noop, params: null, type: cmd, src: stranger}
+
+  # Both are removed from the inbox (archived), with no response for either.
+  - files:
+      dir: echo/inbox
+      equals: []
+      within: 6
+
+  # Both archive lines say dropped.
+  - diarium:
+      agent: echo
+      match: {event: inreq, event_data.req.rid: "{u1}", event_data.final_status: dropped}
+      count: 1
+  - diarium:
+      agent: echo
+      match: {event: inreq, event_data.req.rid: "{s1}", event_data.final_status: dropped}
+      count: 1
+
+  # Nothing else changed: the spec and the announce are byte-for-byte the same documents, no new
+  # status line was written, and the agent is still idle.
+  - json: {file: echo/spec.json, expect: {".": "{specBefore}"}}
+  - json: {file: nuntium/echo.n.json, expect: {".": "{annBefore}"}}
+  - diarium: {agent: echo, match: {event: status}, count: "{statusBefore}"}
+  - json:
+      file: echo/status.json
+      expect: {status: idle}

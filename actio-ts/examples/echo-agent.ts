@@ -100,16 +100,18 @@ agent.capability(OFF, async () => ({}));
 agent.capability(PRIVATE, async () => ({}));
 agent.onCommand("noop", async () => undefined);
 
-await agent.start();
-
-// The library never installs signal handlers; the example does: SIGINT/SIGTERM → graceful
-// lane C, then exit 0. (A `stop` command stops the agent too; with every watcher closed,
-// the process then exits 0 on its own.)
+// The library never installs signal handlers; the example does, before start: SIGINT/SIGTERM →
+// graceful lane C, then exit 0. A signal that arrives during start waits for start to settle.
+// (A `stop` command stops the agent too; with every watcher closed, the process then exits 0
+// on its own.)
 const stop = () => {
-  void agent
-    .stop()
+  void started
+    .then(() => agent.stop())
     .then(() => process.exit(0))
     .catch(() => process.exit(1));
 };
 process.on("SIGINT", stop);
 process.on("SIGTERM", stop);
+
+const started = agent.start();
+await started;

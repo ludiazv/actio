@@ -1,0 +1,16 @@
+# validate-rejects-bad-file: each CLI rejects a spec.json whose content is not JSON, with exit 1. Only the
+# exit code is asserted: the wording of the reason differs between the three implementations.
+#
+# Kind "files": no agent is needed; the file is written by the driver. The nine cells check that every
+# requestor's CLI rejects the file.
+# Replaces the Go suite's two negative validate rows (the Go CLI and the TS CLI on a garbage spec.json,
+# which must not exit 0).
+name: validate-rejects-bad-file
+about: Each CLI exits 1 on a spec.json whose content is not JSON.
+kind: files
+
+steps:
+  - writeFile: {path: garbage/spec.json, text: "{ not json "}
+  - cli:
+      args: [validate, "{root}/garbage/spec.json"]
+      exit: 1

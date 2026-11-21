@@ -1,4 +1,4 @@
-"""The copied conformance vectors: every `valid` case validates, every `invalid` case fails, and
+"""The shared conformance vectors (`../actio-common/vectors`): every `valid` case validates, every `invalid` case fails, and
 every rejection reason is one line of at most `LIMIT` characters, with no trailing period, and it
 quotes none of the offending values (D-15).
 
@@ -15,7 +15,7 @@ from pathlib import Path
 
 from actio._validate import LIMIT, SchemaKind, _validator, validate
 
-VECTORS = Path(__file__).resolve().parents[1] / "tests" / "vectors"
+VECTORS = Path(__file__).resolve().parents[2] / "actio-common" / "vectors"
 KINDS: tuple[SchemaKind, ...] = (
     "actio",
     "announce",

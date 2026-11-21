@@ -1,6 +1,6 @@
-// The pins: the schemas and the test vectors inside this module must be byte-identical to the
-// sources they were copied from. They are committed copies, not generated ones, so this test is what
-// keeps them honest; if the protocol changes, the copy changes with it in the same commit.
+// The pin: the schemas embedded in this module must be byte-identical to ../doc/schemas, the source
+// they are copied from (see ../actio-common/internals.md). The copy is committed, not generated, so
+// this test is what keeps it honest; if the protocol changes, the copy changes with it in the same commit.
 package actio
 
 import (
@@ -12,11 +12,8 @@ import (
 	"actio-go/internal/schema"
 )
 
-// The sources of the copies, relative to this module. Both are in the same repository.
-const (
-	upstreamSchemas = "../doc/schemas"
-	upstreamVectors = "../actio-ts/test/vectors"
-)
+// The source of the copy, relative to this module, in the same repository.
+const upstreamSchemas = "../doc/schemas"
 
 func TestEmbeddedSchemasAreTheProtocolSchemas(t *testing.T) {
 	upstream := readTree(t, upstreamSchemas)
@@ -46,33 +43,6 @@ func TestEmbeddedSchemasAreTheProtocolSchemas(t *testing.T) {
 	for _, entry := range embedded {
 		if _, ok := upstream[entry.Name()]; !ok {
 			t.Errorf("embedded %s has no counterpart in %s", entry.Name(), upstreamSchemas)
-		}
-	}
-}
-
-func TestVectorCopiesAreTheReferenceVectors(t *testing.T) {
-	upstream := readTree(t, upstreamVectors)
-	if len(upstream) != 111 {
-		t.Fatalf("%s holds %d files, want 111", upstreamVectors, len(upstream))
-	}
-
-	copied := readTree(t, filepath.Join("testdata", "vectors"))
-	if len(copied) != len(upstream) {
-		t.Fatalf("testdata/vectors holds %d files, want %d", len(copied), len(upstream))
-	}
-	for name, want := range upstream {
-		got, ok := copied[name]
-		if !ok {
-			t.Errorf("testdata/vectors/%s is missing", name)
-			continue
-		}
-		if !bytes.Equal(got, want) {
-			t.Errorf("testdata/vectors/%s differs from the reference vector", name)
-		}
-	}
-	for name := range copied {
-		if _, ok := upstream[name]; !ok {
-			t.Errorf("testdata/vectors/%s has no counterpart in %s", name, upstreamVectors)
 		}
 	}
 }

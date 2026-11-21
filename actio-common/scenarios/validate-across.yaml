@@ -1,0 +1,82 @@
+# validate-across: every file kind an echo agent publishes validates with the requestor's CLI and with
+# the receiver's CLI: spec, status, announce, the diarium, the four envelopes of an exchange (request,
+# response, cancellation, confirmation) and a command envelope, and the broadcast file. The envelopes come from a parked agent
+# that is never started, so its inbox keeps every file the driver writes (nothing archives them).
+#
+# Kind "files": the receiver's echo agent writes the publication; the requestor's CLI validates it.
+# The command envelope is written by the requestor's CLI itself (the `cmd` subcommand).
+# Replaces the Python suite's validate-both-ways check (its four envelopes, the spec, status, announce,
+# diarium and the broadcast, each validated by each CLI) and the Go suite's validate rows (spec, status,
+# announce, the broadcast in both directions, the diarium, and a command envelope).
+name: validate-across
+about: Every CLI validates the spec, status, announce, diarium, broadcast, request, response, cancellation and confirmation files written by each implementation.
+kind: files
+
+agents:
+  rx: {commanders: [cli]}
+  # Never started: the envelopes the driver writes into its inbox stay there for the validators.
+  parked: {autostart: false}
+
+steps:
+  # `idle` comes before the announce file: wait for the announce before validating it.
+  - json: {file: nuntium/rx.n.json, valid: announce}
+
+  # One exchange, so the receiver's diarium has an archived line.
+  - cli:
+      args: [call, cli, rx, echo, '{"text":"x"}', --timeout, "10"]
+      exit: 0
+      stdout: ["finalStatus: confirmed"]
+  - diarium: {agent: rx, match: {event: inreq, event_data.final_status: confirmed}}
+
+  # The files the receiver's implementation wrote, validated by the requestor's CLI.
+  - cli: {args: [validate, "{root}/rx/spec.json"], exit: 0, stdout: ["OK spec"]}
+  - cli: {args: [validate, "{root}/rx/status.json"], exit: 0, stdout: ["OK status"]}
+  - cli: {args: [validate, "{root}/nuntium/rx.n.json"], exit: 0, stdout: ["OK announce"]}
+  - cli: {args: [validate, "{root}/rx/diarium.jsonl"], exit: 0, stdout: ["OK diarium ("]}
+
+  # The requestor's own diarium, written by the requestor's implementation.
+  - cli: {args: [validate, "{root}/cli/diarium.jsonl"], exit: 0, stdout: ["OK diarium ("]}
+
+  # The four envelopes of one exchange. The parked agent never answers, so its inbox keeps the request,
+  # then the driver writes the cancellation and the confirmation next to it.
+  - request: {rid: k1, to: parked, name: echo, params: {text: envelopes}, timeout: 10}
+  - cancel: {rid: k1}
+  - confirm: {rid: k1}
+  - cli: {args: [validate, "{root}/parked/inbox/{k1}.json"], exit: 0, stdout: ["OK request"]}
+  - cli: {args: [validate, "{root}/parked/inbox/{k1}.can.json"], exit: 0, stdout: ["OK cancellation"]}
+  - cli: {args: [validate, "{root}/parked/inbox/{k1}.con.json"], exit: 0, stdout: ["OK confirmation"]}
+
+  # A command envelope written by the requestor's own CLI: `cmd` writes it into the parked inbox and
+  # prints its rid, which is captured and names the file to validate.
+  - cli:
+      args: [cmd, cli, parked, ping]
+      exit: 0
+      stdout: ["rid: "]
+      capture: {cmdRid: 'rid: (\S+)'}
+  - cli: {args: [validate, "{root}/parked/inbox/{cmdRid}.json"], exit: 0, stdout: ["OK request"]}
+
+  # A response: the receiver's answer to an echo that is not confirmed, so its response file is kept
+  # until the receiver archives it. The answer is copied into a file of its own before that happens.
+  - exchange: {rid: e1, to: rx, name: echo, params: {text: x}, confirm: false, expect: {response.error: false}}
+  - writeFile: {path: "handmade/{e1}.res.json", json: "{e1.res}"}
+  - cli: {args: [validate, "{root}/handmade/{e1}.res.json"], exit: 0, stdout: ["OK response"]}
+
+  # A cancellation response (cancellation true, result null), written by the receiver's implementation:
+  # a sleep is cancelled while it runs; the response file is saved before the receiver archives it.
+  - request: {rid: s1, to: rx, name: sleep, params: {seconds: 20}, timeout: 30}
+  - json: {file: rx/status.json, expect: {"capability_status[name=sleep].running": 1}, within: 5}
+  - cancel: {rid: s1}
+  - save: {file: "rx/inbox/{s1}.res.json", as: cres, within: 5}
+  - writeFile: {path: "handmade/{s1}.res.json", json: "{cres}"}
+  - json: {file: "handmade/{s1}.res.json", expect: {response.cancellation: true, response.result: null}}
+  - cli: {args: [validate, "{root}/handmade/{s1}.res.json"], exit: 0, stdout: ["OK response"]}
+  - confirm: {rid: s1}
+
+  # The broadcast file, written by the requestor's CLI, validated by the requestor's CLI and by the
+  # receiver's CLI.
+  - cli: {args: [broadcast, "hello everybody"], exit: 0, stdout: ["wrote "]}
+  - cli: {args: [validate, "{root}/nuntium/nuntium.json"], exit: 0, stdout: ["OK announce"]}
+  - cli: {args: [validate, "{root}/nuntium/nuntium.json"], impl: $receiver, exit: 0, stdout: ["OK announce"]}
+
+  # The receiver's CLI validates the receiver's own spec, and the requestor's diarium.
+  - cli: {args: [validate, "{root}/rx/spec.json"], impl: $receiver, exit: 0, stdout: ["OK spec"]}

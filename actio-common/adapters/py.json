@@ -1,0 +1,10 @@
+{
+  "impl": "py",
+  "dir": "../actio-py",
+  "build": [
+    ["uv", "run", "--frozen", "--project", "{dir}", "python", "-c", "import actio"]
+  ],
+  "echo": { "cwd": "{dir}", "argv": ["uv", "run", "--frozen", "--project", "{dir}", "python", "-X", "dev", "-W", "error", "examples/echo_agent.py"] },
+  "cli": { "cwd": "{dir}", "argv": ["uv", "run", "--frozen", "--project", "{dir}", "python", "-X", "dev", "-W", "error", "-m", "actio"] },
+  "env": {}
+}

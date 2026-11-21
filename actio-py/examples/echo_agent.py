@@ -1,8 +1,8 @@
 """The echo agent: the black-box conformance target — its behaviour is fixed.
 
 The environment, the five capabilities and the `noop` command match `../actio-ts/examples/echo-agent.ts`
-field by field, because the interop suite drives both through the same scenarios. It runs until
-`stop` (a command) or SIGINT/SIGTERM (graceful), then exits 0.
+field by field, because the scenarios in ../actio-common drive all three through the same steps. It
+runs until `stop` (a command) or SIGINT/SIGTERM (graceful), then exits 0.
 """
 
 from __future__ import annotations

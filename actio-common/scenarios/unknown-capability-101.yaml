@@ -1,0 +1,42 @@
+# unknown-capability-101: a request for a capability the echo agent does not have is answered with
+# error 101 (unknown capability). The driver confirms the exchange, and the receiver archives it as
+# confirmed, together with the request it received.
+# Ports the black box's unknown-capability check (error 101, then confirmed).
+#
+# Kind "receiver": the driver is the requestor. One cell per implementation (3 cells).
+name: unknown-capability-101
+about: A request for an unknown capability is answered with error 101, then confirmed and archived as confirmed.
+kind: receiver
+
+agents:
+  echo:
+    # Commanders are needed only for commands; this scenario sends requests only.
+    commanders: [driver]
+
+steps:
+  # One whole exchange by hand: the request for capability "ghost" is written and its response
+  # must be an error answer with code 101 (the `error` schema is checked by the driver).
+  - exchange:
+      rid: r1
+      to: echo
+      name: ghost
+      params: {}
+      expect:
+        response.error: true
+        response.result.code: 101
+
+  # The confirmation lets the receiver archive the exchange: the inbox empties (the archive
+  # deletes the files of the exchange).
+  - files:
+      dir: echo/inbox
+      equals: []
+      within: 6
+
+  # The archive line: the exchange is `confirmed`, and it is the request that was sent.
+  - diarium:
+      agent: echo
+      match:
+        event: inreq
+        event_data.req.rid: "{r1}"
+        event_data.final_status: confirmed
+      count: 1

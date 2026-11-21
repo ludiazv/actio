@@ -1,0 +1,60 @@
+# ls-lists-peers: the requestor's CLI lists the receiver's echo agent with its status, its health and
+# its capabilities (their `disabled` and `accepts_from` values), and reports a broken publication under
+# `ignored`. Across the nine cells, every CLI is checked against every implementation's agent.
+#
+# Kind "pair": $requestor supplies the CLI, $receiver supplies the echo agent (9 cells).
+# Replaces the Python suite's discovery check, which ran `ls --json` on both CLIs and compared them.
+# The comparison across the two CLIs is the matrix itself: each cell compares one CLI's view with the
+# agent's own files, and the agents' files are the same for every CLI. The broken folder is written
+# here so that the `ignored` list has an entry to report.
+name: ls-lists-peers
+about: The requestor's CLI lists the receiver's agent with its status, health and capability flags, and reports a broken publication as ignored.
+kind: pair
+
+agents:
+  rx: {}
+
+steps:
+  # The announce is written after `idle`: wait for it, so the agent is fully published.
+  - json: {file: nuntium/rx.n.json, valid: announce}
+
+  # A folder with both publication files, both unparsable: it is not an agent, and it is reported
+  # under `ignored`.
+  - writeFile: {path: broken/spec.json, text: "{ not json "}
+  - writeFile: {path: broken/status.json, text: "{ not json "}
+
+  # JSON form: the agent's id, status and health, and its capability flags. `echo` is open to everybody
+  # (accepts_from is empty), `private` accepts only `nobody`, and `off` is disabled.
+  - cli:
+      args: [--json, ls]
+      exit: 0
+      json:
+        counts.agents: 1
+        agents.0.id: rx
+        agents.0.status: idle
+        agents.0.health: healthy
+        agents.0.capabilities[name=echo].accepts_from: []
+        agents.0.capabilities[name=private].accepts_from: [nobody]
+        agents.0.capabilities[name=off].disabled: true
+        counts.ignored: 1
+        ignored.0.path: {$matches: "broken/spec.json$"}
+        ignored.0.reason: "not valid JSON"
+        agents.0.capabilities:
+          - {name: echo, disabled: false, accepts_from: []}
+          - {name: sleep, disabled: false, accepts_from: []}
+          - {name: fail, disabled: false, accepts_from: []}
+          - {name: off, disabled: true, accepts_from: []}
+          - {name: private, disabled: false, accepts_from: [nobody]}
+      within: 30
+
+  # Text form: one line per agent, then its capabilities; the broken folder is listed under `ignored:`.
+  - cli:
+      args: [ls]
+      exit: 0
+      stdout: ["rx  idle  healthy  ", "off [disabled]", "private [accepts_from: nobody]", "ignored: "]
+      within: 30
+  # The broken folder was only there for the `ignored` check: remove it, so the tree check below sees
+  # protocol files that are all valid.
+  - remove: {path: broken/spec.json}
+  - remove: {path: broken/status.json}
+  - validateTree: {}

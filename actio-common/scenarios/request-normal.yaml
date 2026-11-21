@@ -1,0 +1,53 @@
+# request-normal: the driver, acting as a hand-written requestor, sends one `echo` request to the
+# receiver's echo agent, reads the response, confirms it, and checks what the receiver archives.
+# Nothing of any implementation is used on the requestor side: the envelopes are written by the
+# driver, exactly as protocol section "Envelopes" describes them.
+#
+# Kind "receiver": the driver is the requestor. One cell per implementation (3 cells).
+name: request-normal
+about: A hand-written request to the echo agent is answered with its text, confirmed, and archived as confirmed with the same request.
+kind: receiver
+
+agents:
+  echo:
+    # Who the agent accepts commands from. Requests are open to everyone; commands (type: cmd)
+    # need the sender here. "driver" is the default source id of the driver's own envelopes.
+    commanders: [driver]
+
+steps:
+  # The agent is idle (the driver waited for that). Its announce file appears a moment later, so
+  # wait for it, then validate the whole publication: spec, status and announce.
+  - json:
+      file: nuntium/echo.n.json
+      valid: announce
+      within: 10
+  - validateTree: {}
+
+  # One whole exchange, by hand: write <rid>.json into echo/inbox; wait (at most `within`
+  # seconds, default 10) for <rid>.res.json; validate it as a response; check its header against
+  # the request; check `expect` on the response file; write <rid>.con.json if the request file is
+  # still in the inbox. `rid` is a NAME: the driver creates a ULID and keeps it as {r1}; the
+  # request as sent is kept as {r1.req}.
+  - exchange:
+      rid: r1
+      to: echo
+      name: echo
+      params: {text: bb}
+      expect:
+        response.error: false
+        response.result: {text: bb}
+
+  # The confirmation lets the receiver archive: the inbox empties.
+  - files:
+      dir: echo/inbox
+      equals: []
+      within: 6
+
+  # The archive line: the exchange is `confirmed`, and the archived request is the one sent.
+  - diarium:
+      agent: echo
+      match:
+        event: inreq
+        event_data.final_status: confirmed
+        event_data.req: "{r1.req}"
+      count: 1

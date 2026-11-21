@@ -1,0 +1,68 @@
+# pending-request-after-restart: a request that was left in the inbox while the agent was inactive is
+# processed by the next process that starts on the same root. The restarted agent answers it, the
+# driver confirms it, and the archive says confirmed.
+# Ports the black box's pending-request check (answered after the restart, then archived).
+#
+# Kind "receiver": the driver is the requestor. One cell per implementation (3 cells).
+name: pending-request-after-restart
+about: A request left pending while the agent was stopped is answered by the agent after it is started again, then archived as confirmed.
+kind: receiver
+
+agents:
+  echo:
+    commanders: [driver]
+
+steps:
+  # Stop the agent (it exits 0) so the request below is written to an inactive agent.
+  - request:
+      rid: s1
+      to: echo
+      name: stop
+      params: {force: true}
+      type: cmd
+  - waitExit:
+      agent: echo
+      code: 0
+      within: 15
+
+  # The request is left pending in the inbox.
+  - request:
+      rid: r1
+      to: echo
+      name: echo
+      params: {text: x}
+
+  # An inactive agent must leave it alone; the pause shows that nothing was answered yet.
+  - sleep:
+      seconds: 1.5
+      reason: an inactive agent must leave the pending request alone before the restart
+
+  - files:
+      dir: echo/inbox
+      equals: ["{r1}.json"]
+
+  # Start a new process on the same root. It must find the pending request by itself.
+  - start: {agent: echo}
+
+  # The restarted agent answers the pending request with its text.
+  - json:
+      file: "echo/inbox/{r1}.res.json"
+      valid: response
+      expect:
+        response.error: false
+        response.result: {text: x}
+      within: 10
+
+  # Confirm it; the receiver archives the exchange as confirmed, and the inbox empties.
+  - confirm: {rid: r1}
+  - files:
+      dir: echo/inbox
+      equals: []
+      within: 6
+  - diarium:
+      agent: echo
+      match:
+        event: inreq
+        event_data.req.rid: "{r1}"
+        event_data.final_status: confirmed
+      count: 1

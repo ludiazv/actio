@@ -57,7 +57,14 @@ def spawn(coro: Coroutine[Any, Any, Any], name: str) -> asyncio.Task[Any]:
 
 
 def load_spec() -> Spec:
-    path = Path(__file__).parent / "vectors" / "spec" / "valid" / "01-minimal.json"
+    path = (
+        Path(__file__).resolve().parents[2]
+        / "actio-common"
+        / "vectors"
+        / "spec"
+        / "valid"
+        / "01-minimal.json"
+    )
     return cast(Spec, json.loads(path.read_text(encoding="utf-8")))
 
 

@@ -50,11 +50,10 @@
     "typecheck": "npm run gen:check && tsc --noEmit",
     "test": "npm run gen:check && node --import tsx --test \"test/**/*.test.ts\"",
     "check": "npm run gen:check && tsc --noEmit && node --import tsx --test \"test/**/*.test.ts\"",
-    "check:publish": "npm run check && npm run blackbox && npm run build && node scripts/pack-smoke.mjs",
+    "check:publish": "npm run check && node ../actio-common/run.mjs --impl ts && npm run build && node scripts/pack-smoke.mjs",
     "prepublishOnly": "npm run check:publish",
     "actio": "tsx src/cli.ts",
-    "echo": "tsx examples/echo-agent.ts",
-    "blackbox": "node test/blackbox/blackbox.mjs"
+    "echo": "tsx examples/echo-agent.ts"
   },
   "dependencies": {
     "ajv": "^8.17.1"
