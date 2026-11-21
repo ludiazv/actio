@@ -79,7 +79,9 @@ is not running, so a failed `start()` leaves nothing armed.
 
 **stop** (`stop()`, idempotent, D-9). Every step after step 2 is guarded: a failure is logged as
 `stop: <step> failed: ...` and the next step still runs.
-1. Heartbeat and pending scan off.
+1. Heartbeat and pending scan off; a heartbeat tick already in flight is awaited, so its status
+   write lands before C1's and no late beat can overwrite `inactive` (after `stop()` returns the
+   agent writes nothing more).
 2. Grace wait: poll (10 ms steps, at most `stopGrace`) until no handler is `working`. `force: true` skips only
    this wait. The requestor is still open here: a handler may issue a request and get its answer.
 3. `receiver.stop()`: close the inbox watcher; every accepted, unanswered request gets one error response with

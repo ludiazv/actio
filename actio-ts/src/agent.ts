@@ -77,7 +77,7 @@ export class ActioAgent {
   private receiver: Receiver | undefined;
   private requestor: Requestor | undefined;
   private nuntiumWatcher: { close(): void } | undefined;
-  private heartbeat: { stop(): void } | undefined;
+  private heartbeat: { stop(): void; drained(): Promise<void> } | undefined;
   private scanTimer: NodeJS.Timeout | undefined;
   private currentSpec!: Spec; // the spec published by the current start (set by `buildSpecNow`)
   private current: StatusState = "inactive";
@@ -320,11 +320,22 @@ export class ActioAgent {
     const stepFailed = (label: string, err: unknown): void => {
       this.emit({ event: "log", message: `stop: ${label} failed: ${why(err)}` });
     };
-    // (1) the heartbeat and any pending discovery scan.
+    // (1) the heartbeat and any pending discovery scan. A tick already in flight is awaited: its
+    // write must land before C1's `inactive`, so no beat's status can overwrite it after the stop
+    // (D-9: after stop() returns the agent writes nothing more). The agent's beat never rejects;
+    // the catch keeps stop() total should that ever change.
     this.heartbeat?.stop();
+    const tickInFlight = this.heartbeat?.drained();
     this.heartbeat = undefined;
     if (this.scanTimer !== undefined) clearTimeout(this.scanTimer);
     this.scanTimer = undefined;
+    if (tickInFlight !== undefined) {
+      try {
+        await tickInFlight;
+      } catch (err) {
+        stepFailed("heartbeat tick", err);
+      }
+    }
     // (2) the grace wait (D-9: only in-flight WORK). The requestor is NOT stopped yet: a handler may
     // still issue a request and receive its response inside `stopGrace`. `force` skips the wait,
     // it does not reorder the steps.
