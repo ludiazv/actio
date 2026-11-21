@@ -268,4 +268,4 @@ event and a diarium `log` line).
 ## Development
 
 `internals.md` describes how the code is organised, the key decisions, and the coding and testing
-rules, including how to run the checks and the interop suite.
+rules, including how to run the checks; the cross-implementation scenarios live in `../actio-common`.

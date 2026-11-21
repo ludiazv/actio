@@ -30,7 +30,7 @@ All modules are private (`_*.py`) except the package `__init__`; `tests/test_api
 | `_util.py` | Whole-second ISO timestamps (strict parse), ULID `rid`, 128-bit nonce. |
 | `schemas/` | **Bundled data**: byte-identical copy of `doc/schemas/*.schema.json` (11 files, `common` included), read through `importlib.resources`. Never edit by hand; copy from `doc/schemas/`. |
 
-Public entry points: `ActioAgent` (`_agent`), `load_config`/`ActioConfig` (`_config`), `scan` (`_discovery`), `health` (`_status`), `check_params` (`_validate`), `read_diarium` (`_diarium`), `Attachment`/`copy_attachments_to` (`_attachments`), exceptions and event/view types (`_types`), protocol shapes (`_protocol`), `actio` console script (`_cli.main`). Outside `src/`: `examples/echo_agent.py` is the black-box conformance target (same capabilities as the TS example); `interop/` is the cross-implementation suite.
+Public entry points: `ActioAgent` (`_agent`), `load_config`/`ActioConfig` (`_config`), `scan` (`_discovery`), `health` (`_status`), `check_params` (`_validate`), `read_diarium` (`_diarium`), `Attachment`/`copy_attachments_to` (`_attachments`), exceptions and event/view types (`_types`), protocol shapes (`_protocol`), `actio` console script (`_cli.main`). Outside `src/`: `examples/echo_agent.py` is the black-box conformance target (same capabilities as the TS example); the cross-implementation scenarios that drive it against the other implementations live in `../actio-common`.
 
 ## Runtime model
 
@@ -210,8 +210,6 @@ Layers (`tests/`, `unittest` only):
 | vectors | `test_vectors.py`, `../actio-common/vectors/<kind>/{valid,invalid}` | The shared schema vectors for the ten kinds; every reason is one line, at most 200 characters, quotes no value. |
 | drift | `test_protocol_drift.py`, `test_schemas_pin.py` | `_protocol.py` against the schemas (with negative controls); `schemas/` byte-identical to `../doc/schemas/`. |
 | api | `test_api.py` | The public surface is pinned. |
-| interop | `interop/test_interop.py` | This agent and the TS reference on one tree; needs `../actio-ts` and Node; slow, so not part of the per-commit run. |
-
 ```bash
 uv sync
 uv run ruff format --check src tests examples
@@ -219,7 +217,6 @@ uv run ruff check src tests examples
 uv run mypy src            # config also lists tests
 uv run python -X dev -W error -m unittest discover -s tests
 uv run python -X dev -W error -m unittest discover -s tests -p 'test_receiver.py'   # one file
-TMPDIR=/tmp PYTHONPATH="$PWD/src:$PWD/interop" uv run python -X dev -W error -m unittest discover -s interop
 ```
 
 - Interpreter noise is a failure: `Exception ignored`, `was never awaited`, `RuntimeWarning` or `ResourceWarning` in the output makes a green run red.
@@ -241,4 +238,4 @@ TMPDIR=/tmp PYTHONPATH="$PWD/src:$PWD/interop" uv run python -X dev -W error -m 
 - The requestor's cancellation is always `force: false`.
 - Transports other than the folder tree; no daemon, no signal handling (the example does that).
 - Capability `pattern` keywords are evaluated by Python `re`, not JavaScript regex.
-- The interop and schema-pin tests need sibling checkouts (`../actio-ts`, `../doc`); the e2e suite needs Linux inotify.
+- The schema-pin and vector tests need sibling checkouts (`../doc`, `../actio-common`); the e2e suite needs Linux inotify.
