@@ -363,7 +363,7 @@ class ActioAgent:
             nuntium=os.path.join(config.root, "nuntium"),
         )
         self._folders = folders
-        # One provider per process by documented choice; a failed flush reaches our log.
+        # One provider per run (`actio-ts` installs one per process); a failed flush reaches our log.
         sync = create_sync_provider(config.sync, spawn=self._spawn, on_error=self._on_sync_error)
         run = _Run(
             stopped=asyncio.Event(),

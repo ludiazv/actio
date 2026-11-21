@@ -322,8 +322,8 @@ async def list_dir(path: str) -> list[str]:
 # the reason)` or `("unparsable", the reason)`. A reason is one line and never a value of the peer's
 # (D-15); a file that is readable but not UTF-8 is unparsable, and its reason is the flat one — the
 # read itself succeeded, so the decoder's message stays out of a peer's file's report. The reference
-# cannot see the difference: its `readFile(target, "utf8")` turns an invalid byte into U+FFFD and
-# never raises (../actio-ts/src/io.ts:59), so mangled text reaches its parser instead.
+# reads its inbox and publications as strict UTF-8 too (`readTextStrict` in ../actio-ts/src/io.ts);
+# only its diarium reader decodes leniently, turning an invalid byte into U+FFFD.
 Publication = tuple[str, str]
 
 
