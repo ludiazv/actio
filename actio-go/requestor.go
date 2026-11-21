@@ -104,10 +104,12 @@ func (r *requestor) request(ctx context.Context, dst AgentID, name string, param
 		r.inflight.Add(1)
 	}
 	r.mu.Unlock()
+	r.st.kickBusy() // D-8: busy at once; never under r.mu
 	defer func() {
 		r.mu.Lock()
 		r.out--
 		r.mu.Unlock()
+		r.st.kickBusy() // D-8: idle at once
 		if tracked {
 			r.inflight.Done()
 		}

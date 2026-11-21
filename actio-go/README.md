@@ -217,9 +217,6 @@ The differences we know of are listed here. Why Go does what it does is in `inte
   `actio-ts` nothing cancels the wait: a `stop` during it is ignored, and a start during it makes the restart's own start fail.
 - **Commands can overlap.** Each custom command handler runs on its own goroutine. `actio-ts` runs commands one at a
   time, in rid order.
-- **`busy` is published at the next status write, not at once.** `actio-ts` writes the status when work starts or ends;
-  here a peer sees `busy` on a state change, the heartbeat or `ping`, so by up to `HeartbeatInterval` late, and no
-  `status` diarium line or event is made for it.
 - **A stop does not wait for confirmations.** `actio-ts` gives answered exchanges up to one second to receive their
   confirmation before archiving. Here they are archived at once, so such an exchange can end `completed` instead of
   `confirmed` in the diarium.

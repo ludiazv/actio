@@ -62,6 +62,8 @@ Entry points by owner: agent lifecycle and exchanges from an agent in `agent.go`
   (the standard commands run untracked and are never waited for).
 - discovery loop (`Agent.discoveryLoop`): one debounced `rescan` per burst of nuntium wake-ups.
 - heartbeat (`heartbeat.start`): ticks `Agent.tick`; the first tick comes one full interval after start.
+- busy republisher (`Agent.busyLoop`, D-8): waits on `busyKick` and on the heartbeat's stop channel, and calls `syncBusy`
+  per kick. It is joined with the heartbeat (`hbDone` waits for both), so every stop path ends it with the heartbeat.
 - watcher (`watcher.run`): the single fsnotify goroutine.
 - per `Request`: the caller's goroutine, plus a callback goroutine while an attachments callback runs.
 
@@ -69,7 +71,7 @@ Entry points by owner: agent lifecycle and exchanges from an agent in `agent.go`
 
 | Mutex | Guards | Notes |
 |---|---|---|
-| `agentShared.pubMu` | the publication of `status.json`, `spec.json`, the announce file and the state's diarium line; `current`, `pubFailed` | The outermost lock. Held across file writes. Events are emitted after it is released. |
+| `agentShared.pubMu` | the publication of `status.json`, `spec.json`, the announce file and the state's diarium line; `current`, `published`, `announced`, `pubFailed` | The outermost lock. Held across file writes. Events are emitted after it is released. |
 | `requestor.mu` | outbound count, `stopped`, dedup sets, deadline-signal registry | Taken under `pubMu` by `Agent.busy`. Never held across I/O or a send that can block. |
 | `agentShared.dispatchMu` | the `OnEvent` queue and listener list | Never nested with another lock; never held across a callback. |
 | `watcher.mu` | the folder table and the wake/loss sends | Leaf. Sends are non-blocking (loss channel: once, capacity 1). |
@@ -106,16 +108,17 @@ faking time.
 3. Build the receiver (register capabilities, wire the four standard commands, then custom commands) and the
    requestor; build the heartbeat.
 4. `a.run.Store(st)`: from here the run is visible. Start the discovery loop, the receiver (subscribes the inbox, one
-   initial `scanFolder`, then the loop), the heartbeat.
+   initial `scanFolder`, then the loop), the heartbeat and the busy republisher.
 5. Publish `spec.json`; `setState(idle)` (status file, then `status` diarium line, then `StatusEvent`); first
    `rescan`; announce after `AnnounceDelay`. Status always precedes the announce. The delay is bounded by ctx: a `Start`
    whose ctx ends inside it fails through `abortStart`, which republishes `inactive`.
-Any failure runs `abortStart`: heartbeat stopped, `inactive` published if `idle` was, receiver and requestor stopped,
+Any failure runs `abortStart`: heartbeat and busy republisher stopped, `inactive` published if `idle` was, receiver and requestor stopped,
 discovery stopped, watcher and provider closed, `running` cleared. Waits are bounded by ctx. `Start` returns an error
 if the agent is already started. A restart still in its delay is cancelled by a start.
 
 **Stop** (`Agent.Stop` and the `stop` command both run `stopInternal`, under the gate; a second stop waits for the first):
-1. Stop the heartbeat and wait for it (before C1, so a tick cannot overwrite `inactive`).
+1. Stop the heartbeat and the busy republisher and wait for both (before C1, so neither a tick nor a late kick can
+   overwrite `inactive`).
 2. `receiver.stop`: stop accepting, wait for running handlers up to `StopGrace` (skipped with `Force`), cancel
    handlers, answer every unanswered accepted request with code 300, archive every exchange.
 3. `requestor.stop`: in-flight exchanges abandon (their `outreq` lines land); wait for them (`inflight`).
@@ -138,7 +141,8 @@ stopped; a second call does nothing. An own-inbox or own-nuntium loss calls it (
 
 **Published state.** `current` is `inactive`, `idle` or `error`; `busy` is derived at publication time
 (`publishedStateLocked`): `idle` plus a running inbound handler or an outbound exchange in B2. `status.json` is rewritten
-by `setState`, the heartbeat `tick`, and `ping`. The diarium `status` line is written on state change only.
+by `setState`, the heartbeat `tick`, `ping`, and `syncBusy` (D-8). The diarium `status` line is written on a change of
+the lifecycle state and on a change of `busy`/`idle` (D-8), not by `tick` or `ping`.
 
 ## Exchanges
 
@@ -233,14 +237,22 @@ Numbers are the project's decision ids and match `actio-ts`; deviations from it 
   the requestor's spec as discovered by the last scan, before callability filtering (an unknown requestor skips it). 107
   rejects, there is no queue (`capability_status.queue` is always 0). The self spec and the peer spec used by 106 are two
   atomics and can be one scan apart; accepted, the next scan corrects it.
-- **D-8, busy.** Published `busy` = `idle` and (a running inbound handler, or an outbound exchange in B2). Deviation from
-  the reference: it is computed when the status file is written (state change, heartbeat, `ping`), not written
-  immediately when work starts or ends. Inbound counts only running handlers, not the confirmation wait. A busy
-  publication never writes the announce file: announces belong to the active/inactive transitions, `enable`, `ping` and
-  `Fail`. `capability_status.running` is the per-capability running-handler count at write time.
+- **D-8, busy.** Published `busy` = `idle` and (a running inbound handler, or an outbound exchange in B2). It is published
+  when work starts and ends: the four edges (handler start and end in `receiver.startWork`, outbound start and end in
+  `requestor.request`) call `agentState.kickBusy`, a non-blocking send on the capacity-1 `busyKick`, never under
+  `requestor.mu`. The run's `busyLoop` goroutine wakes and calls `syncBusy`: under `pubMu` it returns unless `current` is
+  `idle` (no transition out of `inactive` or `error`), writes `status.json` if the computed state differs from
+  `published`, appends the `status` line and emits `StatusEvent` (after `pubMu`, as `setState` does) if the state
+  differs from `announced`. `published` is what is in the file and every status write sets it; `announced` is what the
+  diarium and the listeners last saw, so a `tick` that writes `busy` first does not lose the line. Kicks coalesce: a
+  fast busy, idle, busy blip may leave no diarium line or event, while `status.json` is always right. A failed write is
+  logged; the next kick retries the line and the event, a heartbeat tick retries only the file. The goroutine is the reason the edges never take `pubMu`, which would put
+  file I/O in the receiver loop and invert the lock order. Inbound counts only running handlers, not the confirmation
+  wait. A busy publication never writes the announce file: announces belong to the active/inactive transitions,
+  `enable`, `ping` and `Fail`. `capability_status.running` is the per-capability running-handler count at write time.
 - **D-9, one run is one object; ordered, bounded stop.** The run state is immutable once published; durable state lives
   in `agentShared`. One lifecycle gate (channel, capacity 1) serializes start and stops so every wait for it is bounded
-  by ctx. Stop order is heartbeat, receiver, requestor, discovery, then C1 and C2. Deviation: the reference's command
+  by ctx. Stop order is heartbeat and busy republisher, receiver, requestor, discovery, then C1 and C2. Deviation: the reference's command
   lane and stop-after-grace await a stuck handler forever; here a `stop` command is bounded by `StopGrace + 30 s` and
   `Stop` by its ctx. A failed `Start` aborts once and leaves nothing armed. A second deviation: the reference gives
   answered exchanges up to one second at stop to receive their confirmation before archiving; here the receiver archives
@@ -422,7 +434,6 @@ Conventions:
 - Acceptance check 104 (`version_not_supported`) is not made; the version is informative.
 - No queueing: a request over `max_parallel` is rejected with 107; `capability_status.queue` is always 0.
 - No housekeeping beyond the protocol: no stale-file sweep, no diarium rotation.
-- `busy` is not written the moment work starts or ends; it appears with the next status write.
 - Local storage must deliver change notifications; there is no polling fallback. Linux is the tested platform.
 - A zero timer in `Config` means "not set"; an explicit zero cannot be expressed.
 - A response whose body is a base64 string is not treated as an answer: the exchange waits out its timeout (D-14).

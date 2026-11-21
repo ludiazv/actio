@@ -393,12 +393,50 @@ func TestAgentStartFailureArmsNothing(t *testing.T) {
 	_ = a
 }
 
+// busyTestBound bounds every wait of the busy tests on the republisher (D-8).
+const busyTestBound = 5 * time.Second
+
+// longHeartbeat makes the heartbeat too slow to matter: only the kick can publish busy or idle.
+func longHeartbeat(o *Options) { o.Config.HeartbeatInterval = time.Hour }
+
+// recordStatusEvents collects the StatusEvent states an agent emits, in order.
+func recordStatusEvents(a *Agent) func() []string {
+	var mu sync.Mutex
+	var states []string
+	a.OnEvent(func(e Event) {
+		if se, ok := e.(StatusEvent); ok {
+			mu.Lock()
+			states = append(states, string(se.State))
+			mu.Unlock()
+		}
+	})
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), states...)
+	}
+}
+
+// wantStates waits for the diarium status lines and the StatusEvents of an agent to equal want.
+func wantStates(t *testing.T, root, id string, events func() []string, want ...string) {
+	t.Helper()
+	equal := func(got []string) bool { return strings.Join(got, ",") == strings.Join(want, ",") }
+	waitFor(t, busyTestBound, "the diarium status lines of "+id+" to be "+strings.Join(want, ","), func() bool {
+		return equal(diariumStates(t, root, id))
+	})
+	waitFor(t, busyTestBound, "the StatusEvents of "+id+" to be "+strings.Join(want, ","), func() bool {
+		return equal(events())
+	})
+}
+
 // TestAgentBusyWhileWorking: D-8 — while the capability runs, the status says busy; after the
-// answer, idle again.
+// answer, idle again. The heartbeat is an hour: only the kick at the edges can publish them, with
+// the diarium line and the event.
 func TestAgentBusyWhileWorking(t *testing.T) {
 	const handlerEntryBound = 5 * time.Second // the bound for the wait on the handler's own entry
 	root := t.TempDir()
-	a := newTestAgent(t, root, "alpha", nil)
+	a := newTestAgent(t, root, "alpha", longHeartbeat)
+	events := recordStatusEvents(a)
 	cap := echoCap()
 	cap.Name = "slow"
 	running := make(chan struct{})
@@ -446,6 +484,7 @@ func TestAgentBusyWhileWorking(t *testing.T) {
 		t.Fatalf("the handler never started within %s: the leg's own bound, not the scheduler", handlerEntryBound)
 	}
 	statusPath := filepath.Join(root, "alpha", "status.json")
+	wantStates(t, root, "alpha", events, "idle", "busy")
 	waitFor(t, 5*time.Second, "the status to say busy", func() bool {
 		var s Status
 		if err := json.Unmarshal(mustRead(t, statusPath), &s); err != nil {
@@ -479,6 +518,123 @@ func TestAgentBusyWhileWorking(t *testing.T) {
 		}
 		return s.Status == "idle"
 	})
+	wantStates(t, root, "alpha", events, "idle", "busy", "idle")
+}
+
+// TestAgentBusyNoTransitionOutOfError: D-8 — after Fail, work starting and ending writes no busy
+// or idle. A peer does not call an agent in error, so the work is the agent's own outbound
+// request. Stop joins the republisher, so the diarium it leaves has seen every kick.
+func TestAgentBusyNoTransitionOutOfError(t *testing.T) {
+	root := t.TempDir()
+	running := make(chan struct{})
+	release := make(chan struct{})
+	b := newTestAgent(t, root, "beta", nil)
+	if err := b.Capability(echoCap(), func(ctx context.Context, params json.RawMessage, call *CallContext) (any, error) {
+		close(running)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return map[string]any{}, nil
+	}); err != nil {
+		t.Fatalf("Capability: %v", err)
+	}
+	if err := b.Start(startCtx(t)); err != nil {
+		t.Fatalf("Start(beta): %v", err)
+	}
+	a := newTestAgent(t, root, "alpha", longHeartbeat)
+	events := recordStatusEvents(a)
+	if err := a.Start(startCtx(t)); err != nil {
+		t.Fatalf("Start(alpha): %v", err)
+	}
+	if err := a.Fail("broken"); err != nil {
+		t.Fatalf("Fail: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = a.Request(ctxN(10*time.Second), "beta", "echo", map[string]any{"msg": "x"}, RequestOptions{Timeout: 10 * time.Second})
+	}()
+	select {
+	case <-running:
+	case <-time.After(busyTestBound):
+		t.Fatalf("the request never reached beta within %s", busyTestBound)
+	}
+	if got := statusState(t, root, "alpha"); got != "error" {
+		t.Errorf("status while requesting after Fail: %q, want error", got)
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the request did not finish")
+	}
+	if err := a.Stop(startCtx(t), StopOptions{Force: true}); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if got := strings.Join(diariumStates(t, root, "alpha"), ","); got != "idle,error,inactive" {
+		t.Errorf("diarium status lines: %s, want idle,error,inactive", got)
+	}
+	if got := strings.Join(events(), ","); got != "idle,error,inactive" {
+		t.Errorf("StatusEvents: %s, want idle,error,inactive", got)
+	}
+}
+
+// TestAgentBusyKicksRacingStop: D-9 — a kick racing a stop never leaves status.json other than
+// inactive: the republisher is joined with the heartbeat, before C1. The work is running, so a
+// late syncBusy would write busy.
+func TestAgentBusyKicksRacingStop(t *testing.T) {
+	root := t.TempDir()
+	a := newTestAgent(t, root, "alpha", longHeartbeat)
+	running := make(chan struct{})
+	if err := a.Capability(echoCap(), func(ctx context.Context, params json.RawMessage, call *CallContext) (any, error) {
+		close(running)
+		<-ctx.Done()
+		return map[string]any{}, nil
+	}); err != nil {
+		t.Fatalf("Capability: %v", err)
+	}
+	if err := a.Start(startCtx(t)); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	b := newTestAgent(t, root, "beta", nil)
+	if err := b.Start(startCtx(t)); err != nil {
+		t.Fatalf("Start(beta): %v", err)
+	}
+	go func() {
+		_, _ = b.Request(ctxN(10*time.Second), "alpha", "echo", map[string]any{"msg": "x"}, RequestOptions{Timeout: 10 * time.Second})
+	}()
+	select {
+	case <-running:
+	case <-time.After(busyTestBound):
+		t.Fatalf("the handler never started within %s", busyTestBound)
+	}
+	st := a.cur()
+	var stopped atomic.Bool
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stopped.Load() {
+				st.kickBusy()
+				runtime.Gosched()
+			}
+		}()
+	}
+	err := a.Stop(startCtx(t), StopOptions{Force: true})
+	stopped.Store(true)
+	wg.Wait()
+	if err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if got := statusState(t, root, "alpha"); got != "inactive" {
+		t.Errorf("status.json after Stop: %q, want inactive", got)
+	}
+	states := diariumStates(t, root, "alpha")
+	if states[len(states)-1] != "inactive" {
+		t.Errorf("the last diarium status line: %v, want inactive last", states)
+	}
 }
 
 // TestAgentSelfCall: a request to one's own inbox. The requestor writes the request into the folder
@@ -633,7 +789,7 @@ func reqBodyParams(reqRaw []byte) []byte {
 
 // TestAgentBusyOutbound (D-8): the outbound half of busy. While A's request to B is in flight, A
 // publishes busy even though A's own receiver has no work; after the exchange settles, A publishes
-// idle again.
+// idle again. A's heartbeat is an hour: the kick publishes both, with the diarium line and the event.
 func TestAgentBusyOutbound(t *testing.T) {
 	root := t.TempDir()
 	release := make(chan struct{})
@@ -652,7 +808,8 @@ func TestAgentBusyOutbound(t *testing.T) {
 	if err := b.Start(startCtx(t)); err != nil {
 		t.Fatalf("Start(beta): %v", err)
 	}
-	a := newTestAgent(t, root, "alpha", nil)
+	a := newTestAgent(t, root, "alpha", longHeartbeat)
+	events := recordStatusEvents(a)
 	if err := a.Start(startCtx(t)); err != nil {
 		t.Fatalf("Start(alpha): %v", err)
 	}
@@ -671,6 +828,7 @@ func TestAgentBusyOutbound(t *testing.T) {
 	waitFor(t, 5*time.Second, "alpha's status to say busy", func() bool {
 		return statusState(t, root, "alpha") == "busy"
 	})
+	wantStates(t, root, "alpha", events, "idle", "busy")
 	close(release)
 	var out Outcome
 	select {
@@ -684,6 +842,7 @@ func TestAgentBusyOutbound(t *testing.T) {
 	waitFor(t, 5*time.Second, "alpha's status to say idle again", func() bool {
 		return statusState(t, root, "alpha") == "idle"
 	})
+	wantStates(t, root, "alpha", events, "idle", "busy", "idle")
 }
 
 // TestAgentTwoAgentsExchange: two agents in one process exchange a request, a response and a

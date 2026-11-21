@@ -166,7 +166,7 @@ func (a *Agent) startLocked(ctx context.Context) error {
 		close(sh.restartAbort)
 		sh.restartAbort = nil
 	}
-	st := &agentState{agentShared: sh, id: sh.opts.ID, current: StatusInactive}
+	st := &agentState{agentShared: sh, id: sh.opts.ID, current: StatusInactive, busyKick: make(chan struct{}, 1)}
 	st.view.Store(&peerSet{views: map[AgentID]AgentView{}, specs: map[AgentID]*Spec{}})
 	if err := a.startUp(ctx, st); err != nil {
 		a.abortStart(ctx, st)
@@ -259,6 +259,7 @@ func (a *Agent) startUp(ctx context.Context, st *agentState) error {
 	}
 	st.hbDone = make(chan struct{})
 	st.hb.start(&st.hbWg)
+	st.hbWg.Go(func() { a.busyLoop(st) }) // D-8: ends with the heartbeat, on the same stop and the same join
 	st.wg.Go(func() {
 		st.hbWg.Wait()
 		close(st.hbDone)
@@ -558,6 +559,61 @@ func (a *Agent) logf(format string, args ...any) {
 	_ = a.cur().diaria.append(logEvent(a.cur().id, a.cur().now(), fmt.Sprintf(format, args...)))
 }
 
+// busyLoop is D-8's republisher: one tracked goroutine per run, joined with the heartbeat (it ends on
+// the heartbeat's stop, and hbDone waits for both), so a stop ends it before C1 and a late kick can
+// never overwrite inactive. A kick coalesces with the ones before it: the loop publishes the state
+// as it is when it runs.
+func (a *Agent) busyLoop(st *agentState) {
+	for {
+		select {
+		case <-st.hb.stopCh:
+			return
+		case <-st.busyKick:
+			a.syncBusy()
+		}
+	}
+}
+
+// kickBusy tells busyLoop that work started or ended. It never blocks and takes no lock, so every
+// edge may call it. The callers still release requestor.mu first: busyLoop takes pubMu, then
+// requestor.mu (the lock order), and a kick is not a reason to hold the second across the first.
+func (st *agentState) kickBusy() { fireSignal(st.busyKick) }
+
+// syncBusy is D-8 for the moments work starts and ends: it publishes busy or idle at once, with the
+// diarium status line and the StatusEvent, in the order setState uses (the file, the line, then the
+// event outside the publication mutex). It does nothing unless the lifecycle state is idle: no
+// transition out of inactive or error. A failed write is logged; the next kick retries the line
+// and the event, a heartbeat tick retries only the file.
+func (a *Agent) syncBusy() {
+	st := a.cur()
+	st.pubMu.Lock()
+	if st.current != StatusIdle {
+		st.pubMu.Unlock()
+		return
+	}
+	var err error
+	if st.published != a.publishedStateLocked() {
+		err = a.publishStatusFileLocked() // records what it wrote in st.published
+	}
+	var announce bool
+	if err == nil && st.announced != st.published { // a tick may have written the file first: the line is still due
+		err = st.diaria.append(statusEvent(st.id, st.now(), st.published))
+		if err == nil {
+			st.announced = st.published
+			announce = true
+		}
+	}
+	state := st.published
+	st.pubMu.Unlock()
+	if err != nil {
+		st.logf("status %q: %v", state, err)
+		return
+	}
+	if announce {
+		st.emit(StatusEvent{State: state})
+	}
+}
+
 // tick is the heartbeat's tick (D-9): it publishes under the publication mutex, and it writes
 // nothing once the state is inactive, so it can never overwrite C1. The guard is belt-and-braces:
 // every stop waits for the heartbeat before C1, so only a tick in the start window, before the
@@ -587,6 +643,9 @@ func (a *Agent) setState(s StatusState) error {
 		if err == nil {
 			err = st.diaria.append(statusEvent(st.id, st.now(), s))
 		}
+		if err == nil {
+			st.announced = s
+		}
 	}
 	st.pubFailed = err != nil
 	st.pubMu.Unlock()
@@ -608,8 +667,13 @@ func (a *Agent) publishStatusFileLocked() error {
 	if a.cur().recv != nil {
 		caps = a.cur().recv.capabilityStatus()
 	}
-	status := buildStatus(a.cur().id, a.publishedStateLocked(), a.cur().now(), caps)
-	return publishStatus(a.cur().files, a.cur().folders.agent, &status)
+	state := a.publishedStateLocked()
+	status := buildStatus(a.cur().id, state, a.cur().now(), caps)
+	if err := publishStatus(a.cur().files, a.cur().folders.agent, &status); err != nil {
+		return err
+	}
+	a.cur().published = state
+	return nil
 }
 
 // publishedStateLocked is the state as the peers will see it: busy when the lifecycle state is
@@ -907,11 +971,14 @@ type agentState struct {
 	hbDone     chan struct{}
 	wg         sync.WaitGroup // the agent's own tracked goroutines: discovery, the hb join, the stop runner
 	discStop   chan struct{}
-	discClosed atomic.Bool // the discovery stop's close has run for this run: stopInternal is re-entrant
-	discArmed  bool        // the discovery loop is running: abortStart's close and wait apply
-	enabled    *bool       // D-10: the enable command's disabled state for this run
-	current    StatusState // the lifecycle state; busy is derived, under pubMu
-	pubFailed  bool        // the last status publish failed: the next setState republishes
+	discClosed atomic.Bool   // the discovery stop's close has run for this run: stopInternal is re-entrant
+	discArmed  bool          // the discovery loop is running: abortStart's close and wait apply
+	enabled    *bool         // D-10: the enable command's disabled state for this run
+	current    StatusState   // the lifecycle state; busy is derived, under pubMu
+	pubFailed  bool          // the last status publish failed: the next setState republishes
+	published  StatusState   // the state in status.json, under pubMu: every status write sets it
+	announced  StatusState   // the state of the last diarium status line and StatusEvent, under pubMu
+	busyKick   chan struct{} // capacity 1: work started or ended (D-8); busyLoop republishes
 	specNow    atomic.Pointer[Spec]
 	view       atomic.Pointer[peerSet]
 

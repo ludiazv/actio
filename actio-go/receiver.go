@@ -803,8 +803,10 @@ func (r *receiver) startWork(ex *exchange, entry *capabilityEntry, body *Request
 	ctx, cancel := context.WithCancel(r.stopCtx)
 	ex.cancel = cancel
 	entry.running.Add(1)
+	r.st.kickBusy() // D-8: busy at once
 	ex.workStart = r.st.now()
 	go func() {
+		defer r.st.kickBusy() // runs after the decrement below: idle at once (D-8)
 		defer entry.running.Add(-1)
 		defer cancel()
 		var result any
