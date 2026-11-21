@@ -90,6 +90,10 @@ export class ActioAgent {
   private enabledState: boolean | undefined;
   private running = false; // between `start()` and `stop()`
   private stopping = false;
+  private pendingRestart: AbortController | null = null; // D-10: a restart in its stop phase or its delay
+  /** D-10: a caller's `stop()` was requested and no caller `start()` came after it. A restart checks it
+   * before it starts, so it never starts behind a stop the caller asked for, whichever phase that landed in. */
+  private stopWanted = false;
   /** The namespaces we own: the caller's array is cloned at construction, so a later
    * mutation of it cannot change what a rebuild (ping, enable) publishes. */
   private readonly namespaces: (string | null)[] | null | undefined;
@@ -130,6 +134,17 @@ export class ActioAgent {
 
   /** Lifecycle steps 1–4, then the event loop (5); validates config (sync provider, D-21). */
   async start(): Promise<void> {
+    if (!this.running) {
+      // D-10: the caller's start wins over a restart in its delay and spends an earlier stop request.
+      this.stopWanted = false;
+      const note = this.cancelRestart("start");
+      if (note !== undefined) await note;
+    }
+    await this.startImpl();
+  }
+
+  /** `start()` without D-10's cancellation: the restart's own start goes through here. */
+  private async startImpl(): Promise<void> {
     if (this.running) throw new Error(`agent "${this.options.id}": start() while already started`);
     this.running = true;
     this.stopping = false;
@@ -273,6 +288,33 @@ export class ActioAgent {
    * is guarded: a failing step is logged and the steps after it still run; C1 (`inactive`) is
    * written whatever failed before. */
   async stop(options?: { force?: boolean }): Promise<void> {
+    // D-10: the caller's stop wins over a restart in its stop phase or its delay, and over one whose
+    // command arrives while this stop is still running (`stopWanted`).
+    this.stopWanted = true;
+    const note = this.cancelRestart("stop");
+    if (note !== undefined) await note;
+    await this.stopImpl(options);
+  }
+
+  /** D-10: aborts the pending restart, if any, synchronously; the promise is its `log` line. The
+   * restart's own stop does not come through here (`stopImpl`). */
+  private cancelRestart(by: "stop" | "start"): Promise<void> | undefined {
+    const pending = this.pendingRestart;
+    if (pending === null) return undefined;
+    this.pendingRestart = null;
+    pending.abort();
+    return this.logRestartCancelled(by);
+  }
+
+  private async logRestartCancelled(by: "stop" | "start"): Promise<void> {
+    try {
+      await this.log(`restart cancelled by ${by}`);
+    } catch (err) {
+      this.emit({ event: "log", message: `restart cancelled by ${by}; the diarium line failed: ${why(err)}` });
+    }
+  }
+
+  private async stopImpl(options?: { force?: boolean }): Promise<void> {
     if (!this.running || this.stopping) return; // idempotent: a second stop() resolves
     this.stopping = true;
     const stepFailed = (label: string, err: unknown): void => {
@@ -516,9 +558,34 @@ export class ActioAgent {
   /** `restart` (D-10): the receiver has archived the command already; stop, wait `delay` (clamped,
    * B1), start fresh. */
   private async restart(force: boolean, delaySeconds: number): Promise<void> {
-    await this.stop({ force });
-    await sleep(clampRestartDelay(delaySeconds) * 1000);
-    await this.start(); // new receiver, requestor, view and state; the registrations survive
+    const pending = new AbortController();
+    this.pendingRestart?.abort(); // a newer restart replaces an older one
+    this.pendingRestart = pending;
+    // True once a caller's stop or start cancelled this restart. An abort was logged by whoever
+    // aborted; a `stopWanted` that landed before this restart existed is logged here. Synchronous
+    // on purpose: the check and the start below must have no await between them.
+    const cancelled = (): boolean => pending.signal.aborted || this.stopWanted;
+    const logIfUnlogged = async (): Promise<void> => {
+      if (pending.signal.aborted) return;
+      // Released before the await, so a caller arriving during the write finds nothing to cancel
+      // and the line is written once.
+      if (this.pendingRestart === pending) this.pendingRestart = null;
+      await this.logRestartCancelled("stop");
+    };
+    try {
+      await this.stopImpl({ force }); // not a caller's stop: it must not cancel this restart
+      if (cancelled()) return await logIfUnlogged();
+      try {
+        await sleep(clampRestartDelay(delaySeconds) * 1000, pending.signal);
+      } catch {
+        return; // aborted: a caller's stop or start (D-10) already wrote the log line
+      }
+      if (cancelled()) return await logIfUnlogged();
+      this.pendingRestart = null; // nothing left to cancel; the next line sets `running` before its first await
+      await this.startImpl(); // new receiver, requestor, view and state; the registrations survive
+    } finally {
+      if (this.pendingRestart === pending) this.pendingRestart = null; // a failed stop leaves nothing pending
+    }
   }
 
   /** `enable` (D2): `disabled` belongs to the built spec object, never to the options or the capabilities. */

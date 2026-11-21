@@ -71,6 +71,9 @@ are in the header of `src/generated/schemas.ts`).
 
 - The attachments deadline timer no longer overflows `setTimeout`'s 32-bit delay limit (a far-future
   deadline is clamped to 2 147 483 647 ms; the stop path fires the signal in any case).
+- A caller's `stop()` or `start()` cancels a pending in-process `restart` (D-10): a stop during the
+  delay no longer gets overridden, and a start during it no longer causes a second start. One `log`
+  line records the cancellation.
 
 ### Tests
 
