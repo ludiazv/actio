@@ -392,7 +392,7 @@ Layout:
 | Public-API | `attachments_api_test.go` (package `actio_test`) | The attachment flows through exported identifiers only; if one needs an internal, the API is incomplete. |
 | End to end | `e2e_a_test.go`, `e2e_b_test.go` | Multi-agent scenarios through the public API on real folders: files, diarium final statuses, events, answer codes. |
 | Vectors | `vectors_test.go`, `../actio-common/vectors` (the shared copy) | Each valid/invalid vector per kind against its validator; valid ones round-trip through the structs. |
-| Drift | `protocol_drift_test.go`, `scaffold_test.go` | Structs match schemas by reflection; every embedded schema compiles. |
+| Drift | `protocol_drift_test.go`, `scaffold_test.go` | Structs match schemas by reflection; the validator refuses a schema with an unknown `type` at compile (the control for a peer's bad schema). Embedded schemas compile through the vector and validate tests. |
 | Pin | `pin_test.go` | The embedded schemas are byte-identical to `../doc/schemas`. |
 | CLI | `cmd/actio/main_test.go` | Argument parsing, exit codes, output of each subcommand on a fixture root. |
 

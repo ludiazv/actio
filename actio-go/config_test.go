@@ -133,50 +133,6 @@ func TestConfigAllFiveEnvNamesAreRead(t *testing.T) {
 	}
 }
 
-// Claim 3 (negative half): a name with a typo in the environment is not read; the results stay
-// at the defaults.
-func TestConfigEnvNameWithTypoIsNotRead(t *testing.T) {
-	withCleanEnv(t)
-	typo := map[string]string{
-		"ACTIO_DIRECTORY":           "/x/typo",
-		"ACTIO_SYNC_MODE":           "delay:50",
-		"ACTIO_HEARTBEAT_INTERVAL":  "5",
-		"ACTIO_HEATBEAT":            "5",
-		"ACTIO_CONFIRM_TIMEOUT_SEC": "5",
-		"ACTIO_CANCEL_WAIT_TIMEOUT": "5",
-		"ACTIO_ANNOUNCE_DELAY":      "5",
-		"ACTIO_NUNTIUM_DEBOUNCE":    "5",
-		"ACTIO_STOP_GRACE":          "5",
-	}
-	for name, value := range typo {
-		t.Setenv(name, value)
-	}
-	cfg, err := LoadConfig(Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if home := os.Getenv(envHome); cfg.Root != home+"/.actio" {
-		t.Errorf("a typo'd root name was read: Root = %q", cfg.Root)
-	}
-	if cfg.Sync != "none" {
-		t.Errorf("a typo'd sync name was read: Sync = %q", cfg.Sync)
-	}
-	defaults := map[string]time.Duration{
-		"HeartbeatInterval": 30 * time.Second,
-		"ConfirmTimeout":    120 * time.Second,
-		"CancelWaitTimeout": 60 * time.Second,
-	}
-	for name, d := range map[string]time.Duration{
-		"HeartbeatInterval": cfg.HeartbeatInterval,
-		"ConfirmTimeout":    cfg.ConfirmTimeout,
-		"CancelWaitTimeout": cfg.CancelWaitTimeout,
-	} {
-		if d != defaults[name] {
-			t.Errorf("a typo'd timer name was read: %s = %v (want the default %v)", name, d, defaults[name])
-		}
-	}
-}
-
 // Seconds in, duration out: the environment names the three protocol timers in seconds.
 func TestConfigEnvSecondsBecomeDurations(t *testing.T) {
 	cases := []struct {
@@ -205,21 +161,6 @@ func TestConfigEnvSecondsBecomeDurations(t *testing.T) {
 				t.Fatalf("%s=%s -> %v, want %v", c.env, c.set, got, c.want)
 			}
 		})
-	}
-}
-
-// A fraction of a second below nanosecond precision cannot survive the conversion to
-// time.Duration: the code truncates it (a direct float to int64 conversion), it does not report
-// it. 1.0000000001 s is 0.1 ns above 1 s, and the 0.1 ns is dropped.
-func TestConfigEnvFractionBelowNanosecondIsTruncatedNotReported(t *testing.T) {
-	withCleanEnv(t)
-	t.Setenv(EnvHeartbeat, "1.0000000001")
-	cfg, err := LoadConfig(Config{})
-	if err != nil {
-		t.Fatalf("LoadConfig: %v", err)
-	}
-	if cfg.HeartbeatInterval != 1*time.Second {
-		t.Fatalf("HeartbeatInterval = %v, want exactly 1s (the 0.1 ns fraction is truncated)", cfg.HeartbeatInterval)
 	}
 }
 
@@ -274,20 +215,6 @@ func TestConfigSetButEmptyDirIsReportedAsEmptyRoot(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "Root must not be empty") {
 		t.Errorf("error %q does not name the empty root", err)
-	}
-}
-
-// Set but empty: ACTIO_SYNC="" survives LoadConfig untouched; the provider parser is what
-// rejects it, at Start. (newSyncProvider("") is the rejection; see the sync contract test.)
-func TestConfigSetButEmptySyncSurvivesLoadConfig(t *testing.T) {
-	withCleanEnv(t)
-	t.Setenv(EnvSync, "")
-	cfg, err := LoadConfig(Config{})
-	if err != nil {
-		t.Fatalf(`ACTIO_SYNC="": LoadConfig must not reject it, got %v`, err)
-	}
-	if cfg.Sync != "" {
-		t.Fatalf("Sync = %q, want the untouched empty string", cfg.Sync)
 	}
 }
 

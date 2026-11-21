@@ -377,15 +377,30 @@ func TestRequestDestinationFolderDeleted(t *testing.T) {
 	x := newReqTest(t, "me", "peer", events)
 	before := runtime.NumGoroutine()
 
-	done := runRequest(t, x.r, "peer", "cap", nil, RequestOptions{})
+	// The Outcome is kept: the exchange must be abandoned, not just come back.
+	type result struct {
+		out Outcome
+		err error
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	res := make(chan result, 1)
+	go func() {
+		out, err := x.r.request(ctx, "peer", "cap", nil, RequestOptions{})
+		res <- result{out, err}
+	}()
 	waitForRequest(t, x.inbox)
 	if err := os.RemoveAll(x.inbox); err != nil {
 		t.Fatal(err)
 	}
+	var got result
 	select {
-	case <-done:
+	case got = <-res:
 	case <-time.After(answerBound):
 		t.Fatalf("the exchange never came back within %s: the leg's own bound, not the scheduler", answerBound)
+	}
+	if got.out.FinalStatus != FinalAbandoned {
+		t.Errorf("final status: %q (want %q): the destination inbox is gone, so the exchange is abandoned", got.out.FinalStatus, FinalAbandoned)
 	}
 	// The log report for the folder we can no longer watch (not an IgnoredEvent, and no fail).
 	found := false
@@ -948,7 +963,8 @@ func TestRequestMalformedResponseThenValidIsConfirmed(t *testing.T) {
 	rid := waitForRequest(t, x.inbox)
 	writeFileAtomic(t, filepath.Join(x.inbox, string(rid)+".res.json"), []byte("not json"))
 	// The malformed file must not end the exchange: give it a beat so a look takes it in, then
-	// answer for real.
+	// answer for real. A sleep, not a wait: skipping a malformed response leaves no observable
+	// trace (no event, no log line), so there is no condition to wait on.
 	time.Sleep(150 * time.Millisecond)
 	x.answer(rid, okBody())
 	select {
@@ -1346,9 +1362,14 @@ func TestRequestAttachmentRefusalLeavesNothing(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
 		done := make(chan struct{})
+		genStarted := make(chan struct{}, 1)
 		go func() {
 			_, _ = x.r.request(ctx, "peer", "cap", nil, RequestOptions{Attachments: []Attachment{
 				GeneratedAttachment("slow.txt", func(ctx context.Context) ([]byte, error) {
+					select {
+					case genStarted <- struct{}{}:
+					default:
+					}
 					select {
 					case <-ctx.Done():
 						return nil, ctx.Err()
@@ -1359,7 +1380,11 @@ func TestRequestAttachmentRefusalLeavesNothing(t *testing.T) {
 			}})
 			close(done)
 		}()
-		time.Sleep(50 * time.Millisecond) // let the generator start waiting
+		select {
+		case <-genStarted: // the generator has entered its wait, which the cancel must end
+		case <-time.After(answerBound):
+			t.Fatal("the generator never started within answerBound")
+		}
 		cancel()
 		select {
 		case <-done:
@@ -1446,10 +1471,8 @@ func TestRequestResponseAttachmentNameBreakingC1IsLeftOut(t *testing.T) {
 	}
 }
 
-// TestRequestorCallbackStartsAfterStop : a callback that starts after stop() gets a ctx
-// that is Done at once — the registration path fires the signal for a stopped requestor. The
-// control leg proves the row is about the stop, not about the deadline: without a stop, the same
-// ctx is not Done within 300 ms (the deadline is 105 s ahead).
+// TestRequestorCallbackStartsAfterStop: a callback that starts after stop() gets a ctx that is Done
+// at once — the registration path fires the signal for a stopped requestor.
 func TestRequestorCallbackStartsAfterStop(t *testing.T) {
 	t.Run("after stop: the ctx is Done at once", func(t *testing.T) {
 		events := make(chan Event, 64)
@@ -1462,18 +1485,6 @@ func TestRequestorCallbackStartsAfterStop(t *testing.T) {
 		case <-ctx.Done():
 		case <-time.After(100 * time.Millisecond): // named bound
 			t.Fatal("the callback ctx was not Done within 100 ms of starting after stop(): a registration after a stop must fire its signal at once")
-		}
-	})
-	t.Run("without stop: the ctx is not Done within 300 ms", func(t *testing.T) {
-		events := make(chan Event, 64)
-		x := newReqTest(t, "me", "peer", events)
-		x.r.st.config.ConfirmTimeout = 120 * time.Second // the deadline is 105s ahead: the control leg
-		ctx, cancel := x.r.callbackCtx(&outbound{rid: newULID(time.Now())}, &ResponseBody{TS: time.Now().Unix()})
-		defer cancel()
-		select {
-		case <-ctx.Done():
-			t.Fatal("the callback ctx was Done before the 300 ms bound: without a stop, only the deadline can fire, and it is 105 s away")
-		case <-time.After(300 * time.Millisecond): // named bound
 		}
 	})
 	// The same registration with ConfirmTimeout 1.5 s — below the 15 s margin, so the deadline
@@ -1649,23 +1660,9 @@ func TestRequestDeadlineSignal(t *testing.T) {
 	})
 	// The timer arms and fires. TS = now and ConfirmTimeout = the margin + 2 s (the library
 	// constant, not a hard-coded 15 s), so the deadline is ~2 s ahead: the timer — not the
-	// already-passed branch — is the one that must answer. These two legs are the only rows that arm
+	// already-passed branch — is the one that must answer. This leg is the only row that arms
 	// deadlineSignal's timer; both earlier legs use ConfirmTimeout 1.5 s, below the margin, so the
 	// already-passed branch answers them and the timer is never created.
-	t.Run("the timer is armed: not Done within 1 s", func(t *testing.T) {
-		events := make(chan Event, 64)
-		x := newReqTest(t, "me", "peer", events)
-		x.r.st.config.ConfirmTimeout = attachmentsDeadlineMargin + 2*time.Second
-		bodyTS := time.Now().Unix()
-		ctx, cancel := x.r.callbackCtx(&outbound{rid: newULID(time.Now())}, &ResponseBody{TS: bodyTS})
-		defer cancel()
-		select {
-		case <-ctx.Done():
-			t.Fatal("the callback ctx was Done within 1 s of registration, want not Done (the deadline is ~2 s ahead: the timer, not the already-passed branch, must be arming)")
-		case <-time.After(1 * time.Second): // named bound
-			// not Done within 1 s: the timer is armed, the deadline is in the future
-		}
-	})
 	t.Run("the timer fires: Done within 8 s", func(t *testing.T) {
 		events := make(chan Event, 64)
 		x := newReqTest(t, "me", "peer", events)

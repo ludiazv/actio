@@ -256,67 +256,67 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// TestWriteJSONLineSingleWrite: the line and its newline go out as exactly one Write of line +
-// "\n" — a half line must never be visible, and a line must never be split across two writes.
-func TestWriteJSONLineSingleWrite(t *testing.T) {
-	w := &countingWriter{}
-	line := []byte(`{"a":1}`)
-	if _, err := writeJSONLine(w, line); err != nil {
-		t.Fatal(err)
-	}
-	if len(w.writes) != 1 {
-		t.Fatalf("writeJSONLine made %d Writes, want exactly 1: %q", len(w.writes), w.writes)
-	}
-	if string(w.writes[0]) != string(line)+"\n" {
-		t.Fatalf("the single Write carried %q, want %q (the line and its newline, together)", w.writes[0], string(line)+"\n")
-	}
-	// An empty line still writes its newline, in one Write.
-	w2 := &countingWriter{}
-	if _, err := writeJSONLine(w2, nil); err != nil {
-		t.Fatal(err)
-	}
-	if len(w2.writes) != 1 || string(w2.writes[0]) != "\n" {
-		t.Fatalf("an empty line: %d writes %q, want one write of the newline alone", len(w2.writes), w2.writes)
-	}
-}
+// TestJSONLineAppend: the line contract of the diarium write. A line and its newline go out as
+// exactly one Write, never split (a half line must never be visible), and an append creates the file and
+// adds one line per call.
+func TestJSONLineAppend(t *testing.T) {
+	t.Run("single_write", func(t *testing.T) {
+		w := &countingWriter{}
+		line := []byte(`{"a":1}`)
+		if _, err := writeJSONLine(w, line); err != nil {
+			t.Fatal(err)
+		}
+		if len(w.writes) != 1 {
+			t.Fatalf("writeJSONLine made %d Writes, want exactly 1: %q", len(w.writes), w.writes)
+		}
+		if string(w.writes[0]) != string(line)+"\n" {
+			t.Fatalf("the single Write carried %q, want %q (the line and its newline, together)", w.writes[0], string(line)+"\n")
+		}
+		// An empty line still writes its newline, in one Write.
+		w2 := &countingWriter{}
+		if _, err := writeJSONLine(w2, nil); err != nil {
+			t.Fatal(err)
+		}
+		if len(w2.writes) != 1 || string(w2.writes[0]) != "\n" {
+			t.Fatalf("an empty line: %d writes %q, want one write of the newline alone", len(w2.writes), w2.writes)
+		}
+	})
+	t.Run("append", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "diarium.jsonl")
+		h := &hookRecorder{}
+		f := newFileIO(h)
 
-// TestAppendJSONL checks the one-line contract: one Write of line + "\n", the file is created, and
-// two appends in a row yield two lines.
-func TestAppendJSONL(t *testing.T) {
-	dir := t.TempDir()
-	target := filepath.Join(dir, "diarium.jsonl")
-	h := &hookRecorder{}
-	f := newFileIO(h)
-
-	if f.exists(target) {
-		t.Fatal("the diarium exists before any append")
-	}
-	if err := f.appendJSONL(target, []byte(`{"a":1}`)); err != nil {
-		t.Fatal(err)
-	}
-	b, err := f.readFile(target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(b) != "{\"a\":1}\n" {
-		t.Fatalf("after one append: %q, want one line with a trailing newline", b)
-	}
-	if err := f.appendJSONL(target, []byte(`{"a":2}`)); err != nil {
-		t.Fatal(err)
-	}
-	b, err = f.readFile(target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(b) != "{\"a\":1}\n{\"a\":2}\n" {
-		t.Fatalf("after two appends: %q, want two lines", b)
-	}
-	// The getters are always consulted (they return false here, so no sync and no delay happen):
-	// per append the order is file-sync ask, directory-sync ask, notify, delay ask.
-	want := []string{"fsync-ask", "fsync-ask", "notify", "delay-ask", "fsync-ask", "fsync-ask", "notify", "delay-ask"}
-	if got := h.snapshot(); strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("hook calls = %v, want %v", got, want)
-	}
+		if f.exists(target) {
+			t.Fatal("the diarium exists before any append")
+		}
+		if err := f.appendJSONL(target, []byte(`{"a":1}`)); err != nil {
+			t.Fatal(err)
+		}
+		b, err := f.readFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(b) != "{\"a\":1}\n" {
+			t.Fatalf("after one append: %q, want one line with a trailing newline", b)
+		}
+		if err := f.appendJSONL(target, []byte(`{"a":2}`)); err != nil {
+			t.Fatal(err)
+		}
+		b, err = f.readFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(b) != "{\"a\":1}\n{\"a\":2}\n" {
+			t.Fatalf("after two appends: %q, want two lines", b)
+		}
+		// The getters are always consulted (they return false here, so no sync and no delay happen):
+		// per append the order is file-sync ask, directory-sync ask, notify, delay ask.
+		want := []string{"fsync-ask", "fsync-ask", "notify", "delay-ask", "fsync-ask", "fsync-ask", "notify", "delay-ask"}
+		if got := h.snapshot(); strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("hook calls = %v, want %v", got, want)
+		}
+	})
 }
 
 // TestCopyFile checks that the source is untouched and the target appears atomically with the

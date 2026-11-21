@@ -1,9 +1,8 @@
 // The main D-25 attachment scenarios re-run through the public API only: package actio_test,
 // exported identifiers, from outside the module's own package. If any of these rows needed
 // something internal to do its job, the API would be incomplete — that is a finding, not a
-// workaround. The same rows, with the internal seams available, are TestE2ERequestAttachmentsReachTheHandlerAndAreCleaned,
-// TestE2ETheAttachmentsCallbackRunsBeforeTheConfirmation and TestE2ECopyAttachmentsToCopiesAndNamesFailures in
-// e2e_b_test.go.
+// workaround. The internal-seam copies of these rows were removed as duplicates: the public API is the
+// one place they run.
 package actio_test
 
 import (

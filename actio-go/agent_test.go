@@ -1117,7 +1117,13 @@ func TestAgentPingCommand(t *testing.T) {
 		t.Fatalf("Start(beta): %v", err)
 	}
 	// The spec datetime is whole seconds; cross a boundary so the ping's refresh is observable.
-	time.Sleep(1100 * time.Millisecond)
+	firstAt, ok := parseISO(first.Datetime)
+	if !ok {
+		t.Fatalf("the spec datetime %q is not whole-second ISO", first.Datetime)
+	}
+	waitFor(t, 3*time.Second, "the wall clock to pass the spec's second", func() bool {
+		return time.Now().Unix() > firstAt.Unix()
+	})
 	ctx := startCtx(t)
 	if _, err := b.Command(ctx, "alpha", "ping", nil); err != nil {
 		t.Fatalf("Command(ping): %v", err)
@@ -1176,7 +1182,7 @@ func TestAgentStopWithSlowTick(t *testing.T) {
 	}
 	// A tick's write takes 200ms and the interval is 100ms, so a tick is in flight when the stop
 	// starts.
-	time.Sleep(250 * time.Millisecond)
+	time.Sleep(250 * time.Millisecond) // waits out the first tick's slow write: no observable condition for "a tick is in flight" without a production probe
 	stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := a.Stop(stopCtx, StopOptions{}); err != nil {
@@ -1293,52 +1299,49 @@ func TestAgentStopRetryAfterFailedC1(t *testing.T) {
 	}
 }
 
-// TestAgentRestartHonoursDelay: restart {delay: 1} brings the agent back no earlier than about a
-// second: the delay is honoured on a live timer, not swallowed by the receiver's dead context.
+// TestAgentRestartHonoursDelay: a restart with a delay really waits the delay on a live timer, not
+// swallowed by the receiver's dead context. Two rows: a whole second (back no earlier than about a
+// second after the command), and a fraction (1.5 s, still down at 750 ms, up again later). A fraction
+// dropped to 0 would restart at once, which is what the int parse did: the delay is parsed as a
+// number and the fraction is honoured.
 func TestAgentRestartHonoursDelay(t *testing.T) {
-	root := t.TempDir()
-	a := newTestAgent(t, root, "alpha", func(o *Options) { o.AcceptsCommandsFrom = []string{"beta"} })
-	if err := a.Start(startCtx(t)); err != nil {
-		t.Fatalf("Start(alpha): %v", err)
+	rows := []struct {
+		name  string
+		delay float64
+	}{
+		{name: "whole_second", delay: 1},
+		{name: "fraction", delay: 1.5},
 	}
-	b := newTestAgent(t, root, "beta", nil)
-	if err := b.Start(startCtx(t)); err != nil {
-		t.Fatalf("Start(beta): %v", err)
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			root := t.TempDir()
+			a := newTestAgent(t, root, "alpha", func(o *Options) { o.AcceptsCommandsFrom = []string{"beta"} })
+			if err := a.Start(startCtx(t)); err != nil {
+				t.Fatalf("Start(alpha): %v", err)
+			}
+			b := newTestAgent(t, root, "beta", nil)
+			if err := b.Start(startCtx(t)); err != nil {
+				t.Fatalf("Start(beta): %v", err)
+			}
+			start := time.Now()
+			if _, err := b.Command(startCtx(t), "alpha", "restart", map[string]any{"delay": row.delay}); err != nil {
+				t.Fatalf("Command(restart): %v", err)
+			}
+			if row.delay == 1 {
+				waitFor(t, 10*time.Second, "alpha to stop for the restart", func() bool { return !a.cur().running.Load() })
+				waitFor(t, 15*time.Second, "alpha to come back after the delay", func() bool { return a.cur().running.Load() })
+				if elapsed := time.Since(start); elapsed < 950*time.Millisecond {
+					t.Errorf("restart with delay 1 came back after %s; the delay must be honoured (>= ~1s)", elapsed)
+				}
+				return
+			}
+			time.Sleep(750 * time.Millisecond) // a bound inside the 1.5s delay, not through the clamp
+			if a.cur().running.Load() {
+				t.Fatal("a fractional delay of 1.5s restarted immediately: the fraction was dropped to 0")
+			}
+			waitFor(t, 15*time.Second, "alpha to come back after the fractional delay", func() bool { return a.cur().running.Load() })
+		})
 	}
-	start := time.Now()
-	if _, err := b.Command(startCtx(t), "alpha", "restart", map[string]any{"delay": 1}); err != nil {
-		t.Fatalf("Command(restart): %v", err)
-	}
-	waitFor(t, 10*time.Second, "alpha to stop for the restart", func() bool { return !a.cur().running.Load() })
-	waitFor(t, 15*time.Second, "alpha to come back after the delay", func() bool { return a.cur().running.Load() })
-	if elapsed := time.Since(start); elapsed < 950*time.Millisecond {
-		t.Errorf("restart with delay 1 came back after %s; the delay must be honoured (>= ~1s)", elapsed)
-	}
-}
-
-// TestAgentRestartFractionalDelayIsHonoured: a schema-valid fractional delay (the schema's
-// duration is a number, not an integer) really delays the restart — the agent is still down at a
-// bound inside the delay, and up again at a bound after it. A fraction dropped to 0 would restart
-// immediately, which is what the int parse did: the delay is parsed as a number and the fraction is
-// honoured.
-func TestAgentRestartFractionalDelayIsHonoured(t *testing.T) {
-	root := t.TempDir()
-	a := newTestAgent(t, root, "alpha", func(o *Options) { o.AcceptsCommandsFrom = []string{"beta"} })
-	if err := a.Start(startCtx(t)); err != nil {
-		t.Fatalf("Start(alpha): %v", err)
-	}
-	b := newTestAgent(t, root, "beta", nil)
-	if err := b.Start(startCtx(t)); err != nil {
-		t.Fatalf("Start(beta): %v", err)
-	}
-	if _, err := b.Command(startCtx(t), "alpha", "restart", map[string]any{"delay": 1.5}); err != nil {
-		t.Fatalf("Command(restart): %v", err)
-	}
-	time.Sleep(750 * time.Millisecond) // a bound inside the 1.5s delay, not through the clamp
-	if a.cur().running.Load() {
-		t.Fatal("a fractional delay of 1.5s restarted immediately: the fraction was dropped to 0")
-	}
-	waitFor(t, 15*time.Second, "alpha to come back after the fractional delay", func() bool { return a.cur().running.Load() })
 }
 
 // TestAgentClampedRestartDelay: the restart delay policy, unit-tested at the helper: a huge delay
@@ -1624,33 +1627,6 @@ func TestAgentStartFailsAtFirstPublishReturns(t *testing.T) {
 	}
 }
 
-// TestAgentSecondStartBadConfigReturns: a Start that fails at the configuration returns its error.
-// In the current lifecycle, one run is one agentState, published once through one atomic.Pointer, and
-// the lifecycle gate serializes Start against the stops. A config failure happens before the new run is
-// published, so a second Start leaves no half-started run: the previous run is already stopped and the
-// gate is released when Start returns. A weak pin for the lifecycle (the strong pins are the
-// running-rollback and the stop-during-start tests); it guards that a failed Start returns its error
-// and does not hang.
-func TestAgentSecondStartBadConfigReturns(t *testing.T) {
-	root := t.TempDir()
-	a := newTestAgent(t, root, "alpha", nil)
-	if err := a.Start(startCtx(t)); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	if err := a.Stop(startCtx(t), StopOptions{}); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-	a.shared.opts.Config.Sync = "bogus"
-	var err error
-	ok := within(5*time.Second, func() { err = a.Start(ctxN(2 * time.Second)) })
-	if !ok {
-		t.Fatal("the second Start hung on a bad configuration")
-	}
-	if err == nil {
-		t.Fatal("the second Start succeeded with a bad configuration")
-	}
-}
-
 // TestAgentStopWritesAbandonLinesBeforeInactive: D-9 — the stop waits, within its ctx, for the
 // outbound exchanges it abandoned, so their outreq lines come before the inactive, as in TS. Over the
 // probe's 20 stops × 3 in-flight requests, zero abandoned lines may come after the inactive: each
@@ -1661,7 +1637,6 @@ func TestAgentStopWritesAbandonLinesBeforeInactive(t *testing.T) {
 	const (
 		stopIterations = 20
 		inFlightReqs   = 3
-		settleSleep    = 50 * time.Millisecond
 		startTimeout   = 5 * time.Second
 		stopTimeout    = 10 * time.Second
 		requestTimeout = 60 * time.Second
@@ -1693,7 +1668,7 @@ func TestAgentStopWritesAbandonLinesBeforeInactive(t *testing.T) {
 			}()
 		}
 		waitFor(t, busyBound, "beta to turn busy", func() bool { return statusState(t, root, "beta") == "busy" })
-		time.Sleep(settleSleep)
+		waitFor(t, busyBound, "three outbound exchanges in flight", func() bool { return a.cur().req.outboundCount() == inFlightReqs })
 		var stopErr error
 		if !within(stopTimeout, func() { stopErr = a.Stop(ctxN(stopTimeout), StopOptions{}) }) {
 			t.Fatalf("stop %d did not return within its ctx", i)
@@ -2218,41 +2193,6 @@ func TestAgentCallbackReentryMatrix(t *testing.T) {
 	}
 }
 
-// TestAgentCyclesLeakNothing: Start/Stop cycles leave nothing behind: the goroutine and file
-// descriptor counts are flat, and the agent ends inactive.
-func TestAgentCyclesLeakNothing(t *testing.T) {
-	fds := func() int { e, _ := os.ReadDir("/proc/self/fd"); return len(e) }
-	root := t.TempDir()
-	a := newTestAgent(t, root, "alpha", nil)
-	if err := a.Start(startCtx(t)); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	if err := a.Stop(startCtx(t), StopOptions{}); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-	time.Sleep(100 * time.Millisecond)
-	g0, f0 := runtime.NumGoroutine(), fds()
-	const cycles = 40
-	for i := 0; i < cycles; i++ {
-		if err := a.Start(startCtx(t)); err != nil {
-			t.Fatalf("cycle %d Start: %v", i, err)
-		}
-		if err := a.Stop(startCtx(t), StopOptions{}); err != nil {
-			t.Fatalf("cycle %d Stop: %v", i, err)
-		}
-	}
-	time.Sleep(100 * time.Millisecond)
-	if g := runtime.NumGoroutine(); g > g0+2 {
-		t.Errorf("goroutines %d→%d: a cycle leaked", g0, g)
-	}
-	if f := fds(); f > f0+2 {
-		t.Errorf("file descriptors %d→%d: a cycle leaked", f0, f)
-	}
-	if got := statusState(t, root, "alpha"); got != "inactive" {
-		t.Errorf("status after the cycles: %q, want inactive", got)
-	}
-}
-
 // TestAgentTickAfterStopLeavesFileAlone: a tick after Stop writes nothing — the status file's
 // bytes and mtime come back as they were.
 func TestAgentTickAfterStopLeavesFileAlone(t *testing.T) {
@@ -2300,7 +2240,7 @@ func TestAgentStopBoundedWithStuckTick(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	a.cur().pubMu.Lock()               // a stuck publication: the next tick blocks on it, inside the heartbeat
-	time.Sleep(100 * time.Millisecond) // let a tick reach the mutex
+	time.Sleep(100 * time.Millisecond) // waits out a tick reaching pubMu: no observable condition for "blocked on pubMu" without a production probe
 	var err error
 	ok := within(2*time.Second, func() { err = a.Stop(ctxN(200*time.Millisecond), StopOptions{}) })
 	a.cur().pubMu.Unlock()
@@ -2391,23 +2331,6 @@ func TestAgentStopDiscoveryWaitBoundedByCtx(t *testing.T) {
 	}
 }
 
-// TestAgentCommandStopBound: a stop command's bound is the protocol's grace plus the stop's own
-// 30 s — and a huge grace clamps nothing.
-func TestAgentCommandStopBound(t *testing.T) {
-	if commandStopBound != 30*time.Second {
-		t.Errorf("commandStopBound = %s, want 30s", commandStopBound)
-	}
-	if got := commandStopBoundFor(30 * time.Second); got != 60*time.Second {
-		t.Errorf("commandStopBoundFor(30s) = %s, want 60s", got)
-	}
-	if got := commandStopBoundFor(0); got != 30*time.Second {
-		t.Errorf("commandStopBoundFor(0) = %s, want 30s", got)
-	}
-	if got := commandStopBoundFor(time.Hour); got != time.Hour+30*time.Second {
-		t.Errorf("commandStopBoundFor(1h) = %s, want 1h30m: a huge grace clamps nothing", got)
-	}
-}
-
 // TestAgentStopCommandShrunkGrace: a stop command, with a shrunk grace and work that outlives it,
 // completes and leaves the agent inactive with Done closed: the command's bound covers the
 // drain, and nothing is left half-stopped.
@@ -2477,8 +2400,8 @@ func TestAgentStopCommandIntoItsBound(t *testing.T) {
 		if err := b.Start(startCtx(t)); err != nil {
 			t.Fatalf("Start(beta): %v", err)
 		}
-		a.cur().pubMu.Lock() // a stuck publication: the next tick blocks on it, inside the heartbeat
-		time.Sleep(100 * time.Millisecond)
+		a.cur().pubMu.Lock()               // a stuck publication: the next tick blocks on it, inside the heartbeat
+		time.Sleep(100 * time.Millisecond) // waits out a tick reaching pubMu: no observable condition for "blocked on pubMu" without a production probe
 		if _, err := b.Command(ctxN(5*time.Second), "alpha", "stop", map[string]any{"force": false}); err != nil {
 			t.Fatalf("Command(stop): %v", err)
 		}

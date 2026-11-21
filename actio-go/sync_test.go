@@ -99,54 +99,53 @@ func pollUntil(t *testing.T, what string, cond func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
-// TestMutagenBinReadAtRunTime: the binary path is read from ACTIO_MUTAGEN_BIN at run time, not at
-// construction: changing the variable after the provider exists changes the binary the next run
-// uses.
-func TestMutagenBinReadAtRunTime(t *testing.T) {
-	dir := t.TempDir()
-	old := filepath.Join(dir, "old-runs")
-	neu := filepath.Join(dir, "new-runs")
-	t.Setenv("ACTIO_MUTAGEN_BIN", fakeMutagen(t, old, "", false))
-	p, err := newSyncProvider("mutagen:sess", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The variable changes after the provider was built; the run must follow it.
-	t.Setenv("ACTIO_MUTAGEN_BIN", fakeMutagen(t, neu, "", false))
-	if err := p.Flush(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if n := countRuns(old); n != 0 {
-		t.Fatalf("the run used the pre-construction binary: %d runs, want 0", n)
-	}
-	if n := countRuns(neu); n != 1 {
-		t.Fatalf("the run did not use the post-construction binary: %d runs, want 1", n)
-	}
-}
-
-// TestMutagenDefaultBinaryName: with ACTIO_MUTAGEN_BIN unset, the binary is the default name
-// "mutagen", resolved through PATH: a fake `mutagen` placed first on a t.Setenv PATH is the one
-// that runs.
-func TestMutagenDefaultBinaryName(t *testing.T) {
-	dir := t.TempDir()
-	counter := filepath.Join(dir, "runs")
-	binDir := t.TempDir()
-	script := "#!/bin/sh\necho run >> " + counter + "\n"
-	if err := os.WriteFile(filepath.Join(binDir, "mutagen"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("ACTIO_MUTAGEN_BIN", "") // unset: the default name must be used
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	p, err := newSyncProvider("mutagen:sess", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := p.Flush(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if n := countRuns(counter); n != 1 {
-		t.Fatalf("the default binary name did not run the fake mutagen: %d runs, want 1", n)
-	}
+// TestMutagenBinaryResolution: the mutagen binary is resolved at run time. Row one: the path is read
+// from ACTIO_MUTAGEN_BIN when a run happens, not at construction, so a change after the provider exists
+// changes the binary the next run uses. Row two: with the variable unset, the default name "mutagen" is
+// resolved through PATH.
+func TestMutagenBinaryResolution(t *testing.T) {
+	t.Run("read_at_run_time", func(t *testing.T) {
+		dir := t.TempDir()
+		old := filepath.Join(dir, "old-runs")
+		neu := filepath.Join(dir, "new-runs")
+		t.Setenv("ACTIO_MUTAGEN_BIN", fakeMutagen(t, old, "", false))
+		p, err := newSyncProvider("mutagen:sess", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The variable changes after the provider was built; the run must follow it.
+		t.Setenv("ACTIO_MUTAGEN_BIN", fakeMutagen(t, neu, "", false))
+		if err := p.Flush(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if n := countRuns(old); n != 0 {
+			t.Fatalf("the run used the pre-construction binary: %d runs, want 0", n)
+		}
+		if n := countRuns(neu); n != 1 {
+			t.Fatalf("the run did not use the post-construction binary: %d runs, want 1", n)
+		}
+	})
+	t.Run("default_name_through_path", func(t *testing.T) {
+		dir := t.TempDir()
+		counter := filepath.Join(dir, "runs")
+		binDir := t.TempDir()
+		script := "#!/bin/sh\necho run >> " + counter + "\n"
+		if err := os.WriteFile(filepath.Join(binDir, "mutagen"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("ACTIO_MUTAGEN_BIN", "") // unset: the default name must be used
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		p, err := newSyncProvider("mutagen:sess", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Flush(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if n := countRuns(counter); n != 1 {
+			t.Fatalf("the default binary name did not run the fake mutagen: %d runs, want 1", n)
+		}
+	})
 }
 
 // TestMutagenNotifyBurstCollapsesToOneRun: notifications inside the 200 ms window collapse into

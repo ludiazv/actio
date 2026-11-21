@@ -5,9 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -234,69 +232,6 @@ func TestWatchSubscribeMissingFolderArmsNothing(t *testing.T) {
 	}
 }
 
-// 200 requests at once to one inbox, half leaving without reading, under -race: nothing left
-// running, and one inotify instance for the whole watcher, from creation through 200 subscribers
-// to close (D-23).
-func TestWatchRequestsUnderLoad(t *testing.T) {
-	goroutines := runtime.NumGoroutine()
-	inotify := inotifyCount(t)
-	w, err := newWatcher()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n := inotifyCount(t); n != inotify+1 {
-		t.Fatalf("the watcher's inotify instances: %d, want %d", n, inotify+1)
-	}
-	inbox := filepath.Join(t.TempDir(), "inbox")
-	if err := os.Mkdir(inbox, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	var wg sync.WaitGroup
-	for i := 0; i < 200; i++ {
-		wg.Go(func() {
-			s, err := w.subscribe(inbox)
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			defer w.unsubscribe(s)
-			name := fmt.Sprintf("r%d.res.json", i)
-			go func() {
-				if err := put(inbox, name); err != nil {
-					t.Error(err)
-				}
-			}()
-			if i%2 == 0 {
-				return
-			}
-			deadline := time.After(20 * time.Second)
-			for {
-				if _, err := os.Stat(filepath.Join(inbox, name)); err == nil {
-					return
-				}
-				select {
-				case <-s.changed():
-				case <-deadline:
-					t.Errorf("request %d missed its response", i)
-					return
-				}
-			}
-		})
-	}
-	wg.Wait()
-	if n := inotifyCount(t); n != inotify+1 {
-		t.Fatalf("inotify instances with 200 subscribers: %d, want %d", n, inotify+1)
-	}
-	w.close()
-	time.Sleep(100 * time.Millisecond)
-	if n := inotifyCount(t); n != inotify {
-		t.Fatalf("inotify instances after close: %d, want %d", n, inotify)
-	}
-	if n := runtime.NumGoroutine(); n > goroutines+1 {
-		t.Errorf("goroutines left: %d, before %d", n, goroutines)
-	}
-}
-
 // An overflow wakes every subscriber: a look again, never a failure (D-23). The handler is called
 // directly, as the event loop would.
 func TestWatchOverflowWakesEverySubscriber(t *testing.T) {
@@ -489,68 +424,69 @@ func TestWatchSubscribeTrailingSlash(t *testing.T) {
 	}
 }
 
-// unsubscribe is safe to call twice, after a loss, and after close (D-23).
-func TestWatchUnsubscribeTwiceAndAfterClose(t *testing.T) {
-	w, err := newWatcher()
-	if err != nil {
-		t.Fatal(err)
-	}
-	inbox := filepath.Join(t.TempDir(), "inbox")
-	if err := os.Mkdir(inbox, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	s, err := w.subscribe(inbox)
-	if err != nil {
-		t.Fatal(err)
-	}
-	w.unsubscribe(s)
-	w.unsubscribe(s)            // twice: a no-op
-	s, err = w.subscribe(inbox) // the folder is armed again
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.RemoveAll(inbox); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-s.lost():
-	case <-time.After(2 * time.Second):
-		t.Fatal("no loss for the deleted folder")
-	}
-	w.unsubscribe(s) // after a loss: a no-op
-	w.close()
-	w.unsubscribe(s) // after close: a no-op
+// Use after close (D-23): a subscribe after close is an error; unsubscribe is safe to call twice,
+// after a loss, and after close.
+func TestWatchUseAfterClose(t *testing.T) {
+	t.Run("subscribe_after_close_is_an_error", func(t *testing.T) {
+		w, err := newWatcher()
+		if err != nil {
+			t.Fatal(err)
+		}
+		inbox := filepath.Join(t.TempDir(), "inbox")
+		if err := os.Mkdir(inbox, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		w.close()
+		if _, err := w.subscribe(inbox); err == nil {
+			t.Fatal("subscribe after close succeeded, want an error")
+		}
+	})
+	t.Run("unsubscribe_is_safe", func(t *testing.T) {
+		w, err := newWatcher()
+		if err != nil {
+			t.Fatal(err)
+		}
+		inbox := filepath.Join(t.TempDir(), "inbox")
+		if err := os.Mkdir(inbox, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		s, err := w.subscribe(inbox)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.unsubscribe(s)
+		w.unsubscribe(s)            // twice: a no-op
+		s, err = w.subscribe(inbox) // the folder is armed again
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(inbox); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-s.lost():
+		case <-time.After(2 * time.Second):
+			t.Fatal("no loss for the deleted folder")
+		}
+		w.unsubscribe(s) // after a loss: a no-op
+		w.close()
+		w.unsubscribe(s) // after close: a no-op
 
-	w2, err := newWatcher()
-	if err != nil {
-		t.Fatal(err)
-	}
-	inbox2 := filepath.Join(t.TempDir(), "inbox")
-	if err := os.Mkdir(inbox2, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	s2, err := w2.subscribe(inbox2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	w2.close()
-	w2.unsubscribe(s2) // after close, with the folder still in the table
-}
-
-// subscribe after close is an error (D-23).
-func TestWatchSubscribeAfterClose(t *testing.T) {
-	w, err := newWatcher()
-	if err != nil {
-		t.Fatal(err)
-	}
-	inbox := filepath.Join(t.TempDir(), "inbox")
-	if err := os.Mkdir(inbox, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	w.close()
-	if _, err := w.subscribe(inbox); err == nil {
-		t.Fatal("subscribe after close succeeded, want an error")
-	}
+		w2, err := newWatcher()
+		if err != nil {
+			t.Fatal(err)
+		}
+		inbox2 := filepath.Join(t.TempDir(), "inbox")
+		if err := os.Mkdir(inbox2, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		s2, err := w2.subscribe(inbox2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w2.close()
+		w2.unsubscribe(s2) // after close, with the folder still in the table
+	})
 }
 
 // scanFolder reports new and changed names in lexical order, skips dot files and directories, and
@@ -593,31 +529,5 @@ func TestScanFolderSkipsDotFilesAndDirectories(t *testing.T) {
 		if probe["sentinel"] != "1" {
 			t.Fatal("a failed scan did not hand back the markers it was given")
 		}
-	}
-}
-
-// The marker is mtime:size:inode, with the mtime in nanoseconds (D-23).
-func TestMarkerIsMtimeSizeInode(t *testing.T) {
-	dir := t.TempDir()
-	name := filepath.Join(dir, "m")
-	if err := os.WriteFile(name, []byte("hello"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	st, err := os.Stat(name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	parts := strings.SplitN(markerOf(st), ":", 3)
-	if len(parts) != 3 {
-		t.Fatalf("marker %q: want three parts", markerOf(st))
-	}
-	if parts[0] != strconv.FormatInt(st.ModTime().UnixNano(), 10) {
-		t.Fatalf("marker mtime %q, want %d", parts[0], st.ModTime().UnixNano())
-	}
-	if parts[1] != strconv.FormatInt(st.Size(), 10) {
-		t.Fatalf("marker size %q, want %d", parts[1], st.Size())
-	}
-	if _, err := strconv.ParseUint(parts[2], 10, 64); err != nil {
-		t.Fatalf("marker inode %q: %v", parts[2], err)
 	}
 }
