@@ -334,14 +334,14 @@ Choices the protocol text leaves open, or readings that are not obvious from the
 | Unit | `test/unit/*.test.ts` | One file per module (receiver, requestor, agent, io, watch, sync, status, discovery, validate, diarium, attachments, CLI, public exports). Fake clock, temp root, no real peers. |
 | Vectors | `../actio-common/vectors/<schema>/{valid,invalid}/*.json` (the shared copy), runner `test/unit/vectors.test.ts` | Protocol samples run through `validate.ts`; one test per schema folder, and an unknown or missing folder fails the suite. Add a vector with every schema rule. |
 | End to end | `test/e2e/*.e2e.test.ts` | Several agents in one process over a real temp root, through the public API; attachments through the public API only; a child-process run of `examples/echo-agent.ts` and a CLI smoke test. |
-| Black box | `test/blackbox/blackbox.mjs` | Imports no actio-ts code: spawns the echo example, writes envelopes by hand, validates every file the agent produces with its own Ajv built from `../doc/schemas/`. An optional argument (`npm run blackbox -- <checkout>`) probes another implementation. Trust it for protocol behaviour. |
+| Cross-implementation | `../actio-common` | The scenario matrix. `node ../actio-common/run.mjs --impl ts` runs the receiver scenarios (the runner writes envelopes by hand and validates every file the agent produces) against this implementation, and the CLI and file scenarios ts with ts. It is part of `check:publish`; the full matrix with py and go is `npm run matrix` in `../actio-common`. |
 
 ```sh
 npm ci
 npm run check            # gen:check + tsc --noEmit + unit, vectors and e2e
 npm test                 # gen:check + the node:test suite only
-npm run blackbox         # the black-box run
-npm run check:publish    # check + blackbox + build + scripts/pack-smoke.mjs
+node ../actio-common/run.mjs --impl ts   # the cross-implementation scenarios, ts only
+npm run check:publish    # check + those scenarios + build + scripts/pack-smoke.mjs
 ```
 
 - Runner: `node --import tsx --test`; the suite needs real Node >= 22 (it spawns `process.execPath --import tsx`).

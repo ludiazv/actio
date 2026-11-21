@@ -54,6 +54,8 @@ jobs:
           cache: npm
           cache-dependency-path: actio-ts/package-lock.json
       - run: npm ci
+      - run: npm ci
+        working-directory: actio-common
       - run: npm run check:publish
 
   publish:
@@ -81,6 +83,8 @@ jobs:
           fi
 
       - run: npm ci
+      - run: npm ci
+        working-directory: actio-common
       - name: the gate again, on the publishing checkout
         run: npm run check:publish
 
