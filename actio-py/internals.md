@@ -196,6 +196,7 @@ Points where the protocol text leaves room and the code picks one reading.
 - Durations are float seconds; protocol timestamps and deadlines use `config.clock`. The stop's own bounds use the loop's clock, so a frozen test clock cannot freeze them.
 - The public surface is `__all__`; adding an export or changing a signature updates `tests/test_api.py` in the same change. `schemas/` changes only by copying from `doc/schemas/`.
 - `mypy --strict` and `ruff` (100 columns) are part of the code; handlers and callbacks are typed through the aliases in `_types.py`.
+- `scripts/code-rules.sh` (part of the standing check) greps what no linter does: the file-layer rule, the no-sleep rule, and the `create_task` markers.
 
 ## Testing rules
 
@@ -215,6 +216,7 @@ uv sync
 uv run ruff format --check src tests examples
 uv run ruff check src tests examples
 uv run mypy src            # config also lists tests
+bash scripts/code-rules.sh # the coding rules no linter checks
 uv run python -X dev -W error -m unittest discover -s tests
 uv run python -X dev -W error -m unittest discover -s tests -p 'test_receiver.py'   # one file
 ```
