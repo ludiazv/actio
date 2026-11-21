@@ -28,7 +28,7 @@ from actio._attachments import (
 from actio._files import list_dir
 from actio._sync import create_sync_provider
 from actio._types import SyncProvider
-from helpers import ActioTestCase, actio_tree, spawn
+from helpers import ActioTestCase, actio_tree, bounded, spawn
 
 Rid_ = "01ARZ3NWYYAEV2CJ5X1W0T3KQF"  # a ULID-shaped rid
 
@@ -128,8 +128,10 @@ class CancellationTest(ActioTestCase):
     bound = 5.0  # the bound on awaiting the cancelled task
 
     @staticmethod
-    def _items(gate: asyncio.Event) -> list[actio.Attachment]:
+    def _items(gate: asyncio.Event, entered: asyncio.Event | None = None) -> list[actio.Attachment]:
         async def hang() -> bytes:
+            if entered is not None:
+                entered.set()  # the write task is inside the generator
             await gate.wait()  # an event nobody sets
             return b"never"
 
@@ -142,10 +144,13 @@ class CancellationTest(ActioTestCase):
         with actio_tree() as root:
             forum = str(root / "forum")
             os.makedirs(forum)
+            entered = asyncio.Event()
             task = asyncio.create_task(
-                write_items(forum, Rid_, self._items(asyncio.Event()), provider())
+                write_items(forum, Rid_, self._items(asyncio.Event(), entered), provider())
             )
-            await asyncio.sleep(0.1)  # the task reaches the hanging generator
+            await bounded(
+                entered.wait(), self.bound, "the write task to reach the hanging generator"
+            )
             task.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await asyncio.wait_for(task, timeout=self.bound)

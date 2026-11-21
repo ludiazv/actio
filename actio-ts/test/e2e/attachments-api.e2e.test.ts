@@ -136,56 +136,7 @@ test("D-25: a bare path, a data item and an async generator item reach the handl
   assert.deepEqual(await fsp.readdir(path.join(h.root, "forum")).catch(() => []), [], "the forum is empty");
 });
 
-// --- The callback runs with the files present and the confirmation NOT written yet
-
-const GIVE_CAP: Capability = {
-  name: "give",
-  description: "publishes a response attachment",
-  parameters: { type: "object", properties: {}, additionalProperties: false },
-  actio: { result: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] } },
-};
-
-test("D-25: the callback sees the published file while no confirmation exists; the bytes survive the call", opts, async (t) => {
-  const h = await harness(t);
-  const b = makeAgent(h, "beta");
-  b.capability(GIVE_CAP, async (_p, ctx: CapabilityContext) => {
-    await ctx.publishAttachment({ name: "out/report.txt", data: enc.encode("the report body") });
-    return { ok: true };
-  });
-  const a = makeAgent(h, "alpha");
-  a.capability({ name: "echo", description: "e", parameters: { type: "object" }, actio: { result: { type: "object" } } }, (async () => ({})) as CapabilityHandler);
-  await b.start();
-  await a.start();
-  await waitFor(() => a.agmen().has("beta"), 6_000, "beta to be discovered");
-
-  let saved: Uint8Array | undefined;
-  let conExistedAtCallback = true;
-  let fileExistedAtCallback = false;
-  const out = await a.request("beta", "give", {}, {
-    onAttachments: async (paths, info) => {
-      fileExistedAtCallback = await fsp.stat(paths[0]).then(() => true, () => false);
-      conExistedAtCallback = await fsp
-        .stat(path.join(h.root, "beta", "inbox", `${info.rid}.con.json`))
-        .then(() => true, () => false);
-      saved = await fsp.readFile(paths[0]);
-    },
-  });
-  assert.equal(fileExistedAtCallback, true, "the file exists when the callback runs");
-  assert.equal(conExistedAtCallback, false, "the confirmation is NOT written yet (A2: the callback is strictly before it)");
-  assert.equal(out.finalStatus, "confirmed");
-  assert.equal(Buffer.from(saved!).toString("utf8"), "the report body", "the saved bytes are exact");
-  assert.deepEqual(out.attachments, [`${out.attachments[0].slice(0, out.attachments[0].indexOf(".res"))}.res/out/report.txt`], "the outcome lists the published name");
-  assert.match(out.attachments[0], /\.res\/out\/report\.txt$/, "the name carries the <rid>.res/ prefix");
-  // within 10 s the <rid>.res/ folder is gone
-  const rid = out.attachments[0].slice(0, out.attachments[0].indexOf(".res"));
-  await waitFor(
-    () => fsp.stat(path.join(h.root, "forum", `${rid}.res`)).then(() => false, () => true),
-    10_000,
-    "the <rid>.res/ folder to be gone",
-  );
-});
-
-// --- copyAttachmentsTo — exact copies that outlive the forum, and one error naming the failures
+// --- The callback runs with the files present and the confirmation NOT written yet; copies outlive the forum
 
 const GIVE_TWO_CAP: Capability = {
   name: "give-two",
@@ -194,7 +145,7 @@ const GIVE_TWO_CAP: Capability = {
   actio: { result: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] } },
 };
 
-test("D-25: the helper copies with exact bytes, the copies outlive the forum, and a missing file is named in one error", opts, async (t) => {
+test("D-25: the callback sees the published files while no confirmation exists; the bytes survive; copies outlive the forum; a missing file is named in one error", opts, async (t) => {
   const h = await harness(t);
   const b = makeAgent(h, "beta");
   b.capability(GIVE_TWO_CAP, async (_p, ctx: CapabilityContext) => {
@@ -208,10 +159,37 @@ test("D-25: the helper copies with exact bytes, the copies outlive the forum, an
   await a.start();
   await waitFor(() => a.agmen().has("beta"), 6_000, "beta to be discovered");
 
-  // (a) the happy case: a SYNCHRONOUS callback (the agreed type is `void | Promise<void>`) copies
-  //     two files with exact bytes, kept after the forum is empty
-  const copies = path.join(h.root, "copies");
+  // (1) an async callback: the files exist when it runs, the confirmation is NOT written yet (A2),
+  //     the saved bytes are exact, and the outcome names both files with the <rid>.res/ prefix
+  let saved: Uint8Array | undefined;
+  let conExistedAtCallback = true;
+  const filesExisted: boolean[] = [];
   const out = await a.request("beta", "give-two", {}, {
+    onAttachments: async (paths, info) => {
+      for (const p of paths) filesExisted.push(await fsp.stat(p).then(() => true, () => false));
+      conExistedAtCallback = await fsp
+        .stat(path.join(h.root, "beta", "inbox", `${info.rid}.con.json`))
+        .then(() => true, () => false);
+      saved = await fsp.readFile(paths[0]);
+    },
+  });
+  assert.deepEqual(filesExisted, [true, true], "the files exist when the callback runs");
+  assert.equal(conExistedAtCallback, false, "the confirmation is NOT written yet (A2: the callback is strictly before it)");
+  assert.equal(out.finalStatus, "confirmed");
+  assert.equal(Buffer.from(saved!).toString("utf8"), "alpha-bytes", "the saved bytes are exact");
+  const rid = out.attachments[0].slice(0, out.attachments[0].indexOf(".res"));
+  assert.deepEqual(out.attachments, [`${rid}.res/a.bin`, `${rid}.res/b.bin`], "the outcome lists the published names, prefixed with <rid>.res/");
+  // within 10 s the <rid>.res/ folder is gone
+  await waitFor(
+    () => fsp.stat(path.join(h.root, "forum", `${rid}.res`)).then(() => false, () => true),
+    10_000,
+    "the <rid>.res/ folder to be gone",
+  );
+
+  // (2) a SYNCHRONOUS callback (the agreed type is `void | Promise<void>`) copies two files with exact
+  //     bytes, and the copies are kept after the forum is empty
+  const copies = path.join(h.root, "copies");
+  const outC = await a.request("beta", "give-two", {}, {
     onAttachments: (paths, info) => {
       for (const p of paths) {
         const rel = p.slice(p.indexOf(`${info.rid}.res/`));
@@ -221,35 +199,35 @@ test("D-25: the helper copies with exact bytes, the copies outlive the forum, an
       }
     },
   });
-  assert.equal(out.finalStatus, "confirmed");
-  assert.equal(out.attachmentsError, undefined);
-  const rid = out.attachments[0].slice(0, out.attachments[0].indexOf(".res"));
-  const [nameA, nameB] = out.attachments;
-  assert.equal(await fsp.readFile(path.join(copies, rid, nameA), "utf8"), "alpha-bytes", "the copy of the first attachment");
-  assert.equal(await fsp.readFile(path.join(copies, rid, nameB), "utf8"), "beta-bytes", "the copy of the second attachment");
+  assert.equal(outC.finalStatus, "confirmed");
+  assert.equal(outC.attachmentsError, undefined);
+  const ridC = outC.attachments[0].slice(0, outC.attachments[0].indexOf(".res"));
+  const [nameA, nameB] = outC.attachments;
+  assert.equal(await fsp.readFile(path.join(copies, ridC, nameA), "utf8"), "alpha-bytes", "the copy of the first attachment");
+  assert.equal(await fsp.readFile(path.join(copies, ridC, nameB), "utf8"), "beta-bytes", "the copy of the second attachment");
   await waitFor(
-    () => fsp.stat(path.join(h.root, "forum", `${rid}.res`)).then(() => false, () => true),
+    () => fsp.stat(path.join(h.root, "forum", `${ridC}.res`)).then(() => false, () => true),
     10_000,
     "the <rid>.res/ folder to be gone",
   );
-  assert.equal(await fsp.readFile(path.join(copies, rid, nameA), "utf8"), "alpha-bytes", "the copy outlives the forum");
-  assert.equal(await fsp.readFile(path.join(copies, rid, nameB), "utf8"), "beta-bytes", "the copy outlives the forum");
+  assert.equal(await fsp.readFile(path.join(copies, ridC, nameA), "utf8"), "alpha-bytes", "the copy outlives the forum");
+  assert.equal(await fsp.readFile(path.join(copies, ridC, nameB), "utf8"), "beta-bytes", "the copy outlives the forum");
 
-  // (b) a listed file that is missing: the error names it, the other file is still copied.
+  // (3) a listed file that is missing: the error names it, the other file is still copied.
   // The consumer deletes `a.bin` inside its own window (before the helper copies): the state the
   // helper must survive is a listed file that is gone.
   const copies2 = path.join(h.root, "copies2");
-  const out2 = await a.request("beta", "give-two", {}, {
+  const outM = await a.request("beta", "give-two", {}, {
     onAttachments: async (paths, info) => {
       await fsp.rm(paths[0], { force: true }); // the first listed file, gone inside the window
       await copyAttachmentsTo(copies2)(paths, info);
     },
   });
-  assert.equal(out2.finalStatus, "confirmed", "the exchange is unaffected");
-  const rid2 = out2.attachments[0].slice(0, out2.attachments[0].indexOf(".res"));
-  const [nameA2, nameB2] = out2.attachments;
-  assert.ok(out2.attachmentsError, "the attachments error is set");
-  assert.match(out2.attachmentsError!, new RegExp(nameA2), "the error names the missing file");
-  assert.equal(await fsp.readFile(path.join(copies2, rid2, nameB2), "utf8"), "beta-bytes", "the other file is still copied");
-  assert.equal(await fsp.stat(path.join(copies2, rid2, nameA2)).then(() => true, () => false), false, "no copy of the missing file");
+  assert.equal(outM.finalStatus, "confirmed", "the exchange is unaffected");
+  const ridM = outM.attachments[0].slice(0, outM.attachments[0].indexOf(".res"));
+  const [nameAM, nameBM] = outM.attachments;
+  assert.ok(outM.attachmentsError, "the attachments error is set");
+  assert.match(outM.attachmentsError!, new RegExp(nameAM), "the error names the missing file");
+  assert.equal(await fsp.readFile(path.join(copies2, ridM, nameBM), "utf8"), "beta-bytes", "the other file is still copied");
+  assert.equal(await fsp.stat(path.join(copies2, ridM, nameAM)).then(() => true, () => false), false, "no copy of the missing file");
 });

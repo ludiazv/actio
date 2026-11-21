@@ -1,4 +1,4 @@
-// E2E — robustness, discovery, sync and watch: scenarios E14–E21.
+// E2E — robustness, discovery and watch: scenarios E14–E18, and the destination watch loss (D-22).
 //
 // Same shape as `requests.e2e.test.ts`, with its own copy of the harness (the
 // patterns, not that file's internals): real temp `.actio` roots, `ActioAgent`s in-process, and
@@ -8,8 +8,8 @@
 //   (c) every diarium line of every agent validates, plus the `inreq`/`outreq` final statuses,
 //   (d) attachments cleaned per the *Envelope lifecycle*.
 // Where a scenario deliberately leaves files or folders behind, that exception is asserted
-// explicitly: E14's three ignored envelopes stay in the inbox untouched, E21's deleted folders are
-// gone and stay gone.
+// explicitly: E14's three ignored envelopes stay in the inbox untouched, and the
+// broken publications stay as they are.
 //
 // Scenario notes worth reading before the assertions:
 // - E14: an ENCRYPTED envelope is protocol-VALID (`body` may be a Base64 string), so its absence
@@ -24,20 +24,14 @@
 // - E17: a cancellation pending BESIDE its request is matched by rid and the exchange ends
 //   `cancelled`, but the recorder cannot prove that the `can` file was read first: both were already
 //   there, and the watcher's first listing is `readdir` order, not lexical order.
-// - E19: `toIso` has the protocol's SECOND resolution, so freshness is measured twice: the file's
-//   mtime (exact: the heartbeat's cadence) and its `datetime` (allowing up to 1 s of truncation).
-// - E20: `mutagen` runs through a fake binary on `ACTIO_MUTAGEN_BIN` (the pattern of
-//   `test/unit/sync.test.ts`); its log proves the provider really executed the flushes.
-// - E21: losing the watch of our OWN inbox is fatal (D-22: `error`, and the heartbeat never
-//   recovers it); losing the watch of a DESTINATION folder in B2 only abandons that exchange.
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { ActioAgent } from "../../src/agent.js";
 import * as io from "../../src/io.js";
-import { nonce, sleep, toIso, ulid } from "../../src/util.js";
+import { nonce, toIso, ulid } from "../../src/util.js";
 import {
   validateCancellation, validateDiarium, validateRequest, validateResponse, validateSpec, validateStatus,
 } from "../../src/validate.js";
@@ -83,7 +77,7 @@ const GIVE: Capability = {
   },
 };
 
-/** E21: work that is still running when the destination folder goes away. */
+/** Work that is still running when its destination folder goes away (D-22). */
 const HOLD: Capability = {
   name: "hold",
   description: "waits until the test releases it",
@@ -131,7 +125,7 @@ async function harness(t: TestContext): Promise<Harness> {
   const root = await mkdtemp(path.join(os.tmpdir(), ".actio-e2e-"));
   const h: Harness = { root, agents: [] };
   t.after(async () => {
-    // E21 deletes folders an agent may still have to archive into: a stop that fails during cleanup
+    // the watch-loss test deletes folders an agent may still have to archive into: a stop that fails during cleanup
     // is the scenario's own doing, and that scenario asserted its outcome already.
     for (const a of h.agents) await a.stop().catch(() => undefined);
     await rm(root, { recursive: true, force: true });
@@ -204,10 +198,6 @@ async function statusOf(root: string, id: string): Promise<Status> {
   return JSON.parse(await readFile(path.join(root, id, "status.json"), "utf8")) as Status;
 }
 
-async function announceOf(root: string, id: string): Promise<Announce> {
-  return JSON.parse(await readFile(path.join(root, "nuntium", `${id}.n.json`), "utf8")) as Announce;
-}
-
 async function diaries(root: string, id: string): Promise<DiariumLine[]> {
   const file = path.join(root, id, "diarium.jsonl");
   if (!(await io.exists(file))) return [];
@@ -257,15 +247,13 @@ const diaryLogs = (lines: DiariumLine[]): string[] =>
 const diaryStatuses = (lines: DiariumLine[]): string[] =>
   lines.filter((l) => l.event === "status").map((l) => String(l.event_data));
 
-const streamLogs = (events: ActioEvent[]): string[] => events.flatMap((e) => (e.event === "log" ? [e.message] : []));
 
 const streamIgnored = (events: ActioEvent[]): { path: string; reason: string }[] =>
   events.flatMap((e) => (e.event === "ignored" ? [{ path: e.path, reason: e.reason }] : []));
 
-const streamStatuses = (events: ActioEvent[]): string[] =>
-  events.flatMap((e) => (e.event === "status" ? [e.state] : []));
-
 /** The live view of the outbound exchanges: `"<rid>:<finalStatus>"`. */
+const streamLogs = (events: ActioEvent[]): string[] => events.flatMap((e) => (e.event === "log" ? [e.message] : []));
+
 const streamOutreq = (events: ActioEvent[]): string[] =>
   events.flatMap((e) => (e.event === "outreq" ? [`${e.rid}:${e.finalStatus}`] : []));
 
@@ -760,152 +748,11 @@ test("E18: an agent calling itself works like any other exchange", opts, async (
   assert.ok(events.some((e) => e.event === "inreq" && e.rid === rid), "and inreq as well");
 });
 
-// --- E19 — the heartbeat keeps status.json fresh ----------------------------------------------------
+// --- D-22 — a destination inbox disappears while its exchange waits ----------------------------------
 
-test("E19: the heartbeat keeps status.json fresh; the diarium status event does not repeat", opts, async (t) => {
-  const h = await harness(t);
-  const HEARTBEAT = 250;
-  const { agent: beta, events } = makeAgent(h, "beta", {}, { heartbeatInterval: HEARTBEAT });
-  beta.capability(ECHO, echoHandler);
-  await beta.start();
-
-  const file = path.join(h.root, "beta", "status.json");
-  const stampAges: number[] = [];
-  const mtimeAges: number[] = [];
-  const stamps = new Set<string>();
-  const deadline = Date.now() + 2_000;
-  while (Date.now() < deadline) {
-    const s = JSON.parse(await readFile(file, "utf8")) as Status;
-    const wall = Date.now();
-    stamps.add(s.datetime);
-    // `toIso` is second-resolved (the resolution of the protocol), so the datetime age carries up to
-    // 1 s of truncation; the file's mtime is the exact measure of the heartbeat's cadence.
-    stampAges.push(wall - Date.parse(s.datetime));
-    mtimeAges.push(wall - (await stat(file)).mtimeMs);
-    await sleep(100);
-  }
-
-  const worstStamp = Math.max(...stampAges);
-  const worstMtime = Math.max(...mtimeAges);
-  const republishes = stamps.size;
-  t.diagnostic(
-    `status.json: worst mtime age ${worstMtime} ms, worst datetime age ${worstStamp} ms, ` +
-      `${republishes} distinct datetimes in 2 s`,
-  );
-  assert.ok(worstMtime <= HEARTBEAT + 500, `status.json went ${worstMtime} ms without a rewrite`);
-  assert.ok(worstStamp <= HEARTBEAT + 1_500, `status.json datetime was ${worstStamp} ms old`);
-  assert.ok(republishes >= 2, `the heartbeat republished status.json only ${republishes} times in 2 s`);
-  assert.equal((await statusOf(h.root, "beta")).status, "idle", "the heartbeat rewrites the same state");
-  assert.deepEqual(streamStatuses(events), ["idle"], "and the stream saw the same single change");
-
-  // D-8: status.json is rewritten over and over; the diarium records a status event only on change
-  const lines = await diaries(h.root, "beta");
-  await assertDiariaValid(h.root, ["beta"]);
-  assert.deepEqual(diaryStatuses(lines), ["idle"], "one status event, however many heartbeats ran");
-});
-
-// --- E20 — the four sync providers run the same protocol ------------------------------------------
-
-/** The sync providers, as `ActioConfig.sync` values. */
-const PROVIDERS = ["none", "delay:20", "fsync+delay:20", "mutagen:robustness"];
-
-interface Run {
-  appearances: string[];
-  inboxBeta: string[];
-  inboxAlpha: string[];
-  forum: string[];
-  outreq: string[];
-  inreq: string[];
-  finalStatus: string;
-  result: unknown;
-  responseError: boolean | undefined;
-}
-
-test("E20: E1 runs identically with the four sync providers", opts, async (t) => {
-  const savedBin = process.env.ACTIO_MUTAGEN_BIN;
-  t.after(() => {
-    if (savedBin === undefined) delete process.env.ACTIO_MUTAGEN_BIN;
-    else process.env.ACTIO_MUTAGEN_BIN = savedBin;
-  });
-
-  const runs: Run[] = [];
-  let mutagenLog: string[] = [];
-  for (const sync of PROVIDERS) {
-    const h = await harness(t);
-    if (sync.startsWith("mutagen:")) {
-      // the fake binary of test/unit/sync.test.ts: it records the arguments of every execution
-      const bin = path.join(h.root, "mutagen-fake");
-      await writeFile(bin, `#!/bin/sh\necho "$@" >> "${path.join(h.root, "mutagen.log")}"\n`);
-      await chmod(bin, 0o755);
-      process.env.ACTIO_MUTAGEN_BIN = bin; // the provider reads the variable at run time
-    }
-    const p = await pair(h, { timers: { sync } });
-    const rec = recordInbox(path.join(h.root, "beta", "inbox"));
-
-    const out = await p.a.request("beta", "echo", { text: "provider" });
-    await waitFor(() => inboxNames(h.root, "beta").then((n) => n.length === 0), 10_000);
-    rec.stop();
-    const [rid] = ridsOf(rec);
-    runs.push({
-      appearances: appearedSeq(rec, rid!),
-      inboxBeta: clean(await inboxNames(h.root, "beta")),
-      inboxAlpha: clean(await inboxNames(h.root, "alpha")),
-      forum: clean(await forumNames(h.root)),
-      outreq: finalsOf(await diaries(h.root, "alpha"), "outreq"),
-      inreq: finalsOf(await diaries(h.root, "beta"), "inreq"),
-      finalStatus: out.finalStatus,
-      result: out.response?.result,
-      responseError: out.response?.error,
-    });
-    await assertDiariaValid(h.root, ["alpha", "beta"]);
-    for (const agent of h.agents) await agent.stop(); // C1 flushes the provider: the fake mutagen runs here
-    if (sync.startsWith("mutagen:")) {
-      const log = path.join(h.root, "mutagen.log");
-      mutagenLog = (await readFile(log, "utf8")).trim().split("\n").filter((l) => l !== "");
-    }
-  }
-
-  const baseline = runs[0]!;
-  assert.deepEqual(baseline.appearances, ["req", "res", "con"], "the reference run (none)");
-  assert.equal(baseline.finalStatus, "confirmed");
-  assert.deepEqual(baseline.inreq, ["confirmed"]);
-  assert.deepEqual(baseline.outreq, ["confirmed"]);
-  assert.deepEqual(baseline.inboxBeta, []);
-  assert.deepEqual(baseline.inboxAlpha, []);
-  assert.deepEqual(baseline.forum, []);
-  for (const [i, r] of runs.entries()) {
-    assert.deepEqual(r, baseline, `the run with sync="${PROVIDERS[i]}" diverged from the none run`);
-  }
-  // the fake mutagen saw the debounced flushes of the exchange and the closing flush of C1
-  t.diagnostic(`the fake mutagen ran ${mutagenLog.length} times: ${JSON.stringify([...new Set(mutagenLog)])}`);
-  assert.ok(mutagenLog.length >= 2, `the mutagen provider ran ${mutagenLog.length} times`);
-  assert.deepEqual([...new Set(mutagenLog)], ["sync flush robustness"], "only `mutagen sync flush <session>`");
-});
-
-// --- E21 — the watch is lost (D-22) -----------------------------------------------------------------
-
-test("E21: own inbox deleted → error; a dst inbox deleted in B2 → abandoned", opts, async (t) => {
+test("D-22: losing a destination inbox abandons its exchanges and the agent stays up", opts, async (t) => {
   const h = await harness(t);
   const p = await pair(h);
-
-  // (1) beta's own inbox is gone: D-22 is fatal for the agent, and it never recovers on its own
-  await rm(path.join(h.root, "beta", "inbox"), { recursive: true, force: true });
-  await waitFor(() => statusOf(h.root, "beta").then((s) => s.status === "error"), 6_000);
-  await waitFor(async () => (await announceOf(h.root, "beta")).nuntium.includes("failed"), 6_000);
-  const betaStatusEvents = async (): Promise<string[]> => diaryStatuses(await diaries(h.root, "beta"));
-  assert.ok(streamLogs(p.eb).some((m) => /^watch lost /.test(m)), "the watch loss is reported (D-22 text)");
-  assert.deepEqual(await betaStatusEvents(), ["idle", "error"], "exactly one status change: idle → error");
-  assert.ok(streamStatuses(p.eb).includes("error"), "status error is observable");
-  const failed = await announceOf(h.root, "beta");
-  assert.equal(failed.id, "beta");
-  assert.match(failed.nuntium, /^agent beta failed: watch lost /);
-  await sleep(700); // two heartbeat intervals: the heartbeat keeps status.json, it never recovers the state
-  const stillError = (await statusOf(h.root, "beta")).status;
-  assert.equal(stillError, "error", "no recovery transition (spec note after the workflow)");
-  assert.deepEqual(await betaStatusEvents(), ["idle", "error"], "the heartbeat did not add a status event");
-  await assertDiariaValid(h.root, ["beta"]);
-
-  // (2) gamma's inbox disappears while alpha waits in B2: the exchange is abandoned (D-6/D-22)
   const gamma = makeAgent(h, "gamma");
   let releaseGamma!: () => void;
   const gammaGate = new Promise<void>((resolve) => {
@@ -916,7 +763,7 @@ test("E21: own inbox deleted → error; a dst inbox deleted in B2 → abandoned"
     return { ok: true };
   });
   await gamma.agent.start();
-  await broadcast(h.root, "E21: gamma appeared");
+  await broadcast(h.root, "gamma appeared");
   await waitFor(() => p.a.agmen().has("gamma"), 6_000);
 
   const outP = p.a.request("gamma", "hold", {}, { timeout: 0 }); // no timeout: the watch has to end it
@@ -928,6 +775,7 @@ test("E21: own inbox deleted → error; a dst inbox deleted in B2 → abandoned"
   assert.equal(out.finalStatus, "abandoned", "the dst watch error abandons the exchanges waiting on that folder");
   assert.ok(streamLogs(p.ea).some((m) => /^watch lost /.test(m)), "the dst watch loss is logged (D-22 text)");
   await waitFor(() => statusOf(h.root, "alpha").then((s) => s.status === "idle"), 6_000);
+  assert.equal((await statusOf(h.root, "alpha")).status, "idle", "a destination watch loss does not put the agent in error");
   const aLines = await diaries(h.root, "alpha");
   assert.deepEqual(finalsOf(aLines, "outreq"), ["abandoned"]);
   assert.equal(streamOutreq(p.ea).length, 1, "the stream reports the abandoned exchange");

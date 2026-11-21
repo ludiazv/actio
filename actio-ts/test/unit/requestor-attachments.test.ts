@@ -546,7 +546,9 @@ test("D-25: a call cancelled while a generator waits rejects, and writes nothing
   const gate = new Promise<void>((r) => {
     release = r;
   });
+  let entered = false;
   const stuck = async (): Promise<Uint8Array> => {
+    entered = true;
     await gate;
     return new TextEncoder().encode("never");
   };
@@ -559,7 +561,7 @@ test("D-25: a call cancelled while a generator waits rejects, and writes nothing
     () => "resolved" as const,
     (e: Error) => ({ rejected: e }) as { rejected: Error },
   );
-  await new Promise((r) => setTimeout(r, 150)); // the generator is mid-wait
+  await waitFor(() => entered, 2_000); // the generator has been entered and is mid-wait
   controller.abort();
   const result = await settled;
   assert.ok(typeof result !== "string", "the call rejects");
@@ -700,6 +702,9 @@ test("D-9: a request whose items are still being written when stop() starts ends
   // The post-check abandon is file I/O only, so by mid-bound the exchange is done and no watcher
   // exists. Registering the exchange normally would keep a watcher open here until the
   // stop's own bound-end loop abandons it.
+  // Timer windows inside the stop's 500 ms bound (D-9) are the behaviour under test: these two waits
+  // put the check at 450 ms into the bound, before its end loop could have abandoned the exchange.
+  // Private on purpose: no observable shows that a destination watcher was released (D-18)
   await new Promise((r) => setTimeout(r, 150)); // 350 ms
   assert.equal(
     (fx.requestor as unknown as { watchers: Map<string, unknown> }).watchers.size,
@@ -740,7 +745,7 @@ test("D-9: a request whose items are still being written when stop() starts ends
   );
   // nothing is written into the peer's inbox after stop() resolves
   const before = (await fsp.readdir(fx.betaInbox)).sort();
-  await new Promise((r) => setTimeout(r, 150));
+  await new Promise((r) => setTimeout(r, 150)); // waits for an absence: a stray write after stop() would land within milliseconds
   const after = (await fsp.readdir(fx.betaInbox)).sort();
   assert.deepEqual(after, before, "nothing new in the peer's inbox after stop() resolves");
 });

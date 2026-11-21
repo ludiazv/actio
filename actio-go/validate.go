@@ -44,9 +44,9 @@ const (
 // against, never changed. This is the one kind of package value that is allowed: computed once from
 // embedded data,
 // with nothing per-agent in it and nothing that changes after it is built.
-// A build failure is a contract bug (the embedded schemas are pinned and compile-proven by
-// TestEmbeddedSchemasCompile): it surfaces as the error of every validator, never as a silent
-// "valid".
+// A build failure is a contract bug (the embedded schemas are pinned to ../doc/schemas, and every
+// vector and validator test compiles them): it surfaces as the error of every validator, never as a
+// silent "valid".
 var compiledSchemas = sync.OnceValues(compileProtocolSchemas)
 
 // protocolSchemas is the compiled protocol set: one schema per pointer the validators use, the

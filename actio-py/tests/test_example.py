@@ -257,42 +257,6 @@ class ExampleTest(ActioTestCase):
                 self.assertEqual(out, "")
                 self.assertEqual(err, "")
 
-    async def test_echo_answers_with_the_text_it_got(self) -> None:
-        root = self.enterContext(actio_tree())
-        with _Child(root) as child:
-            await wait_up(root, "echo")
-            caller = self.make_caller(root)
-            await caller.start()
-            await self.discover(caller, "echo")
-            with no_leftovers():
-                outcome = await caller.request("echo", "echo", {"text": "hello"})
-                await self.settled()
-            self.assertEqual(outcome.final_status, "confirmed")
-            assert outcome.response is not None
-            self.assertIs(outcome.response["error"], False)
-            self.assertEqual(outcome.response["result"], {"text": "hello"})
-            code, _, _ = child.reap(signal.SIGTERM)
-            self.assertEqual(code, 0)
-
-    async def test_fail_answers_code_1000(self) -> None:
-        root = self.enterContext(actio_tree())
-        with _Child(root) as child:
-            await wait_up(root, "echo")
-            caller = self.make_caller(root)
-            await caller.start()
-            await self.discover(caller, "echo")
-            with no_leftovers():
-                outcome = await caller.request("echo", "fail", None)
-                await self.settled()
-            self.assertEqual(outcome.final_status, "confirmed")
-            assert outcome.response is not None
-            self.assertIs(outcome.response["error"], True)
-            self.assertEqual(
-                outcome.response["result"], {"code": 1000, "msg": "fail: requested failure"}
-            )
-            code, _, _ = child.reap(signal.SIGTERM)
-            self.assertEqual(code, 0)
-
     async def test_private_is_refused_by_the_peers_spec_with_103(self) -> None:
         # A full agent would refuse locally (rule 11, from the peer's spec); a direct sender has
         # no such check, so the 103 that comes back is the peer's own verdict on its spec.

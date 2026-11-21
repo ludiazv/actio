@@ -229,7 +229,7 @@ test("the dst watcher is closed after the last exchange — deleting the folder 
   // a still-open watcher would notice the deletion within milliseconds (the D-22 test proves it)
   await sleep(200);
   await fsp.rm(fx.betaInbox, { recursive: true });
-  await sleep(400);
+  await sleep(400); // waits for an absence: no watch error may follow the deletion
   assert.equal(fx.watchErrors.length, 0, "the watcher was released with the last exchange (D-18)");
 });
 
@@ -288,7 +288,7 @@ test("request: cancelled before the response — timeout writes can, cancellatio
 test("request: cancelled after the response — can written after the res file, still cancelled", async (t) => {
   const fx = await makeFixture(t);
   const p = fx.requestor.request("beta", "summarize", { text: "hello" }, { timeout: 5 });
-  await sleep(100);
+  await waitFor(() => fsp.readdir(fx.betaInbox).then((n) => n.some(isReqFile)), 2_000); // the request file exists
   const rid = await ridOf(fx.betaInbox);
   // the response file lands, but invisible to the watcher (dot file) until after the cancellation
   const hidden = path.join(fx.betaInbox, `.hidden-${rid}.res.json`);
@@ -374,7 +374,7 @@ test("request: signal abort triggers B4, then abandon when no cancellation respo
   const ac = new AbortController();
   const p = fx.requestor.request("beta", "summarize", { text: "hello" }, { signal: ac.signal });
   await waitFor(() => fsp.readdir(fx.betaInbox).then((n) => n.some((x) => x.endsWith(".json"))), 2_000);
-  await sleep(50);
+  await waitFor(() => fx.requestor.outboundCount() === 1, 2_000); // the exchange is registered
   ac.abort();
   const outcome = await p;
   assert.equal(outcome.finalStatus, "abandoned");

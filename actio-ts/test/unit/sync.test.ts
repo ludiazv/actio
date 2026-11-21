@@ -62,7 +62,7 @@ test("mutagen: notify() debounces a burst into one execution of `sync flush <ses
 
   const p = createSyncProvider("mutagen:s1");
   for (let i = 0; i < 5; i++) p.notify();
-  await sleep(500);
+  await sleep(500); // waits out the debounce window: five notifies must coalesce into one run
   assert.deepEqual(await logLines(log), ["sync flush s1"]);
   await p.close();
 });
@@ -169,7 +169,7 @@ test("mutagen: flush() during a run resolves only after a run that started after
   await f;
   assert.equal(count(await logLines(log), "run"), runsAtCallTime + 1, "a new run started after the call");
   assert.deepEqual(await logLines(log), ["run", "end", "run", "end"], "and it is the one flush() awaited");
-  await sleep(500);
+  await sleep(500); // waits for an absence: no third run after the follow-up
   assert.equal(count(await logLines(log), "run"), 2, "one follow-up for one mid-run flush");
   await p.close();
 });
@@ -184,7 +184,7 @@ test("mutagen: notify()s during the follow-up run coalesce the same way", async 
   p.notify();
   p.notify(); // mid-follow-up: promised exactly the same way
   await waitRuns(log, 3, "end");
-  await sleep(500);
+  await sleep(500); // waits for an absence: no fourth run
   assert.deepEqual(await logLines(log), ["run", "end", "run", "end", "run", "end"], "three, never four");
   await p.close();
 });
@@ -199,7 +199,7 @@ test("mutagen: close() cancels the debounce but never drops a promised follow-up
   await p.close(); // idempotent
   await f;
   assert.deepEqual(await logLines(log), ["run", "end", "run", "end"]);
-  await sleep(500);
+  await sleep(500); // waits for an absence: no run beyond the follow-up
   assert.equal(count(await logLines(log), "run"), 2);
 });
 
@@ -211,7 +211,7 @@ test("mutagen: a failing binary still reports onError once per run, coalesced ru
   await waitRuns(log, 1);
   p.notify(); // promised follow-up
   await p.flush(); // mid-run flush joins it; must resolve, never throw
-  await sleep(400);
+  await sleep(400); // waits for an absence: no run beyond the coalesced follow-up
   assert.equal(count(await logLines(log), "run"), 2, "one in-flight run, one coalesced follow-up");
   assert.equal(errors.length, 2, "exactly one error per failed run");
   assert.ok(errors.every((e) => e instanceof Error));
@@ -233,7 +233,7 @@ test("mutagen: a failing binary calls onError once per failure and never throws"
   const errors: Error[] = [];
   const p = createSyncProvider("mutagen:s1", (err) => errors.push(err));
   p.notify(); // fire-and-forget: must not throw
-  await sleep(400); // debounce fires, the run fails
+  await waitFor(() => errors.length >= 1, 3000); // the debounce fires, the run fails
   assert.equal(errors.length, 1);
   assert.ok(errors[0] instanceof Error);
   await p.flush(); // fails again; resolves without throwing

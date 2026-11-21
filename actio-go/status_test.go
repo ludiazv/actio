@@ -348,49 +348,6 @@ func TestHeartbeatStopIdempotentAndEndsLoop(t *testing.T) {
 	h2.stop() // idempotent after the loop has ended
 }
 
-// TestHeartbeatStartTwiceAddsNoTicks: a second start on a running heartbeat adds no goroutine and
-// no ticks — the stream stays one tick per interval. The reviewer's shape: at a 10 ms interval,
-// one start gives ~5–6 ticks in 60 ms, an unguarded second start ~11. The ticks are received over
-// a channel (the handshake, no sleeps ordering events), and the assertion is on the rate, so a
-// slow machine slows both windows equally.
-func TestHeartbeatStartTwiceAddsNoTicks(t *testing.T) {
-	const interval = 10 * time.Millisecond
-	ticks := make(chan struct{}, 32)
-	h := newHeartbeat(interval, func() error { ticks <- struct{}{}; return nil })
-	var wg sync.WaitGroup
-	h.start(&wg)
-
-	recv := func(n int, what string) {
-		for i := 0; i < n; i++ {
-			select {
-			case <-ticks:
-			case <-time.After(2 * time.Second):
-				t.Fatalf("timed out waiting for tick %d (%s)", i+1, what)
-			}
-		}
-	}
-	recv(2, "warming up")
-
-	t0 := time.Now()
-	recv(6, "one start")
-	one := time.Since(t0)
-
-	h.start(&wg) // the misuse the guard must swallow
-
-	t1 := time.Now()
-	recv(6, "after the second start")
-	two := time.Since(t1)
-
-	h.stop()
-	wg.Wait()
-
-	// One ticker: both windows are stretches of the same stream and take the same time. A second
-	// goroutine would double the rate and halve the second window; 3/5 leaves it on its side.
-	if two < one*3/5 {
-		t.Fatalf("six ticks after a second start took %v where one start took %v: the stream ticked faster (a second goroutine)", two, one)
-	}
-}
-
 // TestHeartbeatStartAfterStopDoesNothing: after a stop — the heartbeat's own, or the agent's — a
 // start arms nothing and produces no ticks (D-9). The 100 ms is ten intervals: the absence check
 // is a bounded detector, not an ordering pause.

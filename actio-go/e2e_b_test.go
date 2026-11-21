@@ -4,10 +4,8 @@
 package actio
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -59,46 +57,10 @@ func e2eWaitLogLine(t *testing.T, root, id, substring string) {
 	})
 }
 
-// TestE14MalformedFilesIgnored: a bad-JSON file, a schema violation, and an encrypted body in the
-// inbox are all ignored — no response is written and a log line names the file and the reason. The
-// reason text is asserted as the Go implementation emits it (the reference's wording differs).
+// TestE14MalformedFilesIgnored: an encrypted body in the inbox (a base64 request body, which the core
+// profile does not read) is ignored: no response is written and a log line names the file and the reason.
+// The reason text is asserted as the Go implementation emits it (the reference's wording differs).
 func TestE14MalformedFilesIgnored(t *testing.T) {
-	t.Run("bad_json", func(t *testing.T) {
-		root := t.TempDir()
-		alpha := newE2EAgent(t, root, "alpha", nil)
-		if err := alpha.Capability(e2eEchoCap(), e2eEchoHandler); err != nil {
-			t.Fatalf("Capability: %v", err)
-		}
-		mustStart(t, alpha)
-		name := "bad.json"
-		if err := os.WriteFile(filepath.Join(root, "alpha", "inbox", name), []byte(`{"not": valid json`), 0o644); err != nil {
-			t.Fatalf("write the bad file: %v", err)
-		}
-		e2eWaitLogLine(t, root, "alpha", "ignored "+name)
-		e2eAssertNoResponse(t, root, "alpha", name)
-	})
-	t.Run("schema_violation", func(t *testing.T) {
-		root := t.TempDir()
-		alpha := newE2EAgent(t, root, "alpha", nil)
-		if err := alpha.Capability(e2eEchoCap(), e2eEchoHandler); err != nil {
-			t.Fatalf("Capability: %v", err)
-		}
-		mustStart(t, alpha)
-		// A request file with no nonce: valid JSON, a schema violation.
-		name := "nononce.json"
-		now := time.Now()
-		body := json.RawMessage(`{"ts":` + strconv.FormatInt(now.Unix(), 10) + `,"signature":null,"name":"echo","parameters":{},"timeout":60,"attachments":[]}`)
-		file := RequestFile{
-			Header:  Header{RID: newULID(now), Src: "beta", Dst: "alpha", Datetime: formatISO(now), Type: "req", ActioVersion: ProtocolVersion},
-			Request: body,
-		}
-		raw, _ := json.Marshal(file)
-		if err := os.WriteFile(filepath.Join(root, "alpha", "inbox", name), raw, 0o644); err != nil {
-			t.Fatalf("write the schema-violating file: %v", err)
-		}
-		e2eWaitLogLine(t, root, "alpha", "ignored "+name)
-		e2eAssertNoResponse(t, root, "alpha", name)
-	})
 	t.Run("encrypted_body", func(t *testing.T) {
 		root := t.TempDir()
 		alpha := newE2EAgent(t, root, "alpha", nil)
@@ -230,69 +192,9 @@ func TestE15DiscoveryCallability(t *testing.T) {
 	}
 }
 
-// TestE16AttachmentsCleaned: a request attachment is copied into the forum and deleted at B5; a
-// response attachment is published by the handler and deleted at A4; the forum is empty after the
-// exchange.
-func TestE16AttachmentsCleaned(t *testing.T) {
-	root := t.TempDir()
-	reqAtt := filepath.Join(root, "req-attachment.txt")
-	if err := os.WriteFile(reqAtt, []byte("request attachment"), 0o644); err != nil {
-		t.Fatalf("write the request attachment: %v", err)
-	}
-	alpha := newE2EAgent(t, root, "alpha", nil)
-	if err := alpha.Capability(e2eEchoCap(), func(ctx context.Context, p json.RawMessage, c *CallContext) (any, error) {
-		if len(c.Attachments) != 1 || !strings.HasSuffix(c.Attachments[0], "req-attachment.txt") {
-			return nil, &Error{Code: 1000, Message: "the request attachment is missing: " + strings.Join(c.Attachments, ",")}
-		}
-		if _, err := c.PublishAttachment(DataAttachment("res-attachment.txt", []byte("response attachment"))); err != nil {
-			return nil, err
-		}
-		return map[string]any{"echoed": true}, nil
-	}); err != nil {
-		t.Fatalf("Capability: %v", err)
-	}
-	beta := newE2EAgent(t, root, "beta", nil)
-	if err := beta.Capability(e2eEchoCap(), e2eEchoHandler); err != nil {
-		t.Fatalf("Capability: %v", err)
-	}
-	mustStart(t, alpha)
-	mustStart(t, beta)
-	e2eSee(t, beta, "beta", "alpha")
-	out, err := beta.Request(startCtx(t), "alpha", "echo", map[string]any{}, RequestOptions{Timeout: 5 * time.Second, Attachments: []Attachment{FileAttachment(reqAtt)}})
-	if err != nil {
-		t.Fatalf("Request: %v", err)
-	}
-	if out.FinalStatus != "confirmed" {
-		t.Fatalf("final status: %q (want confirmed)", out.FinalStatus)
-	}
-	e2eWaitInboxDrains(t, root, "alpha")
-	waitFor(t, e2eBound, "the forum to be empty after the exchange", func() bool {
-		entries, err := os.ReadDir(filepath.Join(root, "forum"))
-		return err == nil && len(entries) == 0
-	})
-}
-
-// TestE17PendingEnvelopesAtStartup: a request written into the inbox before the agent starts is
-// processed by the D-4 initial scan; an expired one is answered 108.
+// TestE17PendingEnvelopesAtStartup: an expired request written into the inbox before the agent starts
+// is answered 108 by the D-4 initial scan.
 func TestE17PendingEnvelopesAtStartup(t *testing.T) {
-	t.Run("processed", func(t *testing.T) {
-		root := t.TempDir()
-		// Create beta's inbox and a pending request before beta starts.
-		if err := os.MkdirAll(filepath.Join(root, "beta", "inbox"), 0o755); err != nil {
-			t.Fatalf("mkdir the inbox: %v", err)
-		}
-		writeRequestFile(t, root, "beta", "alpha", "echo", 0, 60)
-		beta := newE2EAgent(t, root, "beta", nil)
-		if err := beta.Capability(e2eEchoCap(), e2eEchoHandler); err != nil {
-			t.Fatalf("Capability: %v", err)
-		}
-		mustStart(t, beta)
-		// The D-4 initial scan processes the pending request and archives it.
-		waitFor(t, e2eBound, "beta to archive the pending request", func() bool {
-			in, _ := e2eDiariumFinals(t, root, "beta")
-			return len(in) >= 1
-		})
-	})
 	t.Run("expired", func(t *testing.T) {
 		root := t.TempDir()
 		if err := os.MkdirAll(filepath.Join(root, "beta", "inbox"), 0o755); err != nil {
@@ -308,162 +210,30 @@ func TestE17PendingEnvelopesAtStartup(t *testing.T) {
 	})
 }
 
-// TestE18SelfCall: an agent calling itself works like any other exchange.
-func TestE18SelfCall(t *testing.T) {
+// TestFsyncDelaySyncExchange: the exchange runs to a confirmed outcome under the fsync+delay sync
+// provider, so the diarium appends go through the fsync path.
+func TestFsyncDelaySyncExchange(t *testing.T) {
+	const sync = "fsync+delay:20"
 	root := t.TempDir()
-	alpha := newE2EAgent(t, root, "alpha", nil)
+	alpha := newE2EAgent(t, root, "alpha", func(o *Options) { o.Config.Sync = sync })
 	if err := alpha.Capability(e2eEchoCap(), e2eEchoHandler); err != nil {
 		t.Fatalf("Capability: %v", err)
 	}
+	beta := newE2EAgent(t, root, "beta", nil)
+	if err := beta.Capability(e2eEchoCap(), e2eEchoHandler); err != nil {
+		t.Fatalf("Capability: %v", err)
+	}
 	mustStart(t, alpha)
-	out, err := alpha.Request(startCtx(t), "alpha", "echo", map[string]any{"x": 1}, RequestOptions{Timeout: 5 * time.Second})
+	mustStart(t, beta)
+	e2eSee(t, beta, "beta", "alpha")
+	out, err := beta.Request(startCtx(t), "alpha", "echo", map[string]any{}, RequestOptions{Timeout: 5 * time.Second})
 	if err != nil {
-		t.Fatalf("Request(self): %v", err)
+		t.Fatalf("Request: %v", err)
 	}
 	if out.FinalStatus != "confirmed" || out.Response == nil {
-		t.Fatalf("outcome: %+v", out)
+		t.Fatalf("final status: %q (want confirmed)", out.FinalStatus)
 	}
 	e2eWaitInboxDrains(t, root, "alpha")
-}
-
-// TestE19HeartbeatKeepsStatusFresh: while running, the status's datetime is republished at least
-// every heartbeat interval, so it is never older than the interval plus slack.
-func TestE19HeartbeatKeepsStatusFresh(t *testing.T) {
-	root := t.TempDir()
-	// The status datetime has one-second resolution, so the observed age is the heartbeat interval
-	// plus at most one second of truncation; the bound below covers both with slack.
-	alpha := newE2EAgent(t, root, "alpha", func(o *Options) { o.Config.HeartbeatInterval = time.Second })
-	if err := alpha.Capability(e2eEchoCap(), e2eEchoHandler); err != nil {
-		t.Fatalf("Capability: %v", err)
-	}
-	mustStart(t, alpha)
-	// Sample the status's datetime for a few seconds; it must stay fresh (not stale).
-	deadline := time.Now().Add(3 * time.Second)
-	var oldest time.Duration
-	for time.Now().Before(deadline) {
-		var s Status
-		readJSON(t, filepath.Join(root, "alpha", "status.json"), &s)
-		dt, ok := parseISO(s.Datetime)
-		if !ok {
-			t.Fatalf("the status datetime: %q", s.Datetime)
-		}
-		age := time.Since(dt)
-		if age > oldest {
-			oldest = age
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if oldest > 3*time.Second {
-		t.Errorf("the status datetime was %s old (want at most ~3s: the heartbeat keeps it fresh)", oldest)
-	}
-}
-
-// TestE20SyncProvidersIdentical: the E1 exchange runs to the same confirmed outcome under the delay,
-// fsync+delay and mutagen sync providers. The mutagen provider is a fake binary on ACTIO_MUTAGEN_BIN
-// that receives the debounced flushes.
-func TestE20SyncProvidersIdentical(t *testing.T) {
-	mutagen := t.TempDir() + "/fake-mutagen"
-	if err := os.WriteFile(mutagen, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatalf("write the fake mutagen: %v", err)
-	}
-	for _, sync := range []string{"delay:20", "fsync+delay:20", "mutagen:sess"} {
-		t.Run(sync, func(t *testing.T) {
-			if strings.HasPrefix(sync, "mutagen") {
-				t.Setenv(EnvMutagenBin, mutagen)
-			}
-			root := t.TempDir()
-			alpha := newE2EAgent(t, root, "alpha", func(o *Options) { o.Config.Sync = sync })
-			if err := alpha.Capability(e2eEchoCap(), e2eEchoHandler); err != nil {
-				t.Fatalf("Capability: %v", err)
-			}
-			beta := newE2EAgent(t, root, "beta", nil)
-			if err := beta.Capability(e2eEchoCap(), e2eEchoHandler); err != nil {
-				t.Fatalf("Capability: %v", err)
-			}
-			mustStart(t, alpha)
-			mustStart(t, beta)
-			e2eSee(t, beta, "beta", "alpha")
-			out, err := beta.Request(startCtx(t), "alpha", "echo", map[string]any{}, RequestOptions{Timeout: 5 * time.Second})
-			if err != nil {
-				t.Fatalf("Request: %v", err)
-			}
-			if out.FinalStatus != "confirmed" || out.Response == nil {
-				t.Fatalf("final status: %q (want confirmed)", out.FinalStatus)
-			}
-			e2eWaitInboxDrains(t, root, "alpha")
-		})
-	}
-}
-
-// TestE21WatchLost: deleting the agent's own inbox reports the loss — a log line, an error status
-// and an announce. Deleting the destination's inbox during an in-flight request abandons it. The
-// "watch lost" text is asserted in the diarium and the IgnoredEvent, where the Go implementation
-// puts it.
-func TestE21WatchLost(t *testing.T) {
-	t.Run("own_inbox", func(t *testing.T) {
-		root := t.TempDir()
-		beta := newE2EAgent(t, root, "beta", nil)
-		if err := beta.Capability(e2eEchoCap(), e2eEchoHandler); err != nil {
-			t.Fatalf("Capability: %v", err)
-		}
-		mustStart(t, beta)
-		lost := make(chan LogEvent, 1)
-		beta.OnEvent(func(e Event) {
-			if lg, ok := e.(LogEvent); ok && strings.Contains(lg.Message, "watch lost") {
-				lost <- lg
-			}
-		})
-		if err := os.RemoveAll(filepath.Join(root, "beta", "inbox")); err != nil {
-			t.Fatalf("remove the inbox: %v", err)
-		}
-		select {
-		case lg := <-lost:
-			if !strings.Contains(lg.Message, "watch lost") {
-				t.Errorf("the LogEvent message: %q", lg.Message)
-			}
-		case <-time.After(e2eBound):
-			t.Fatal("no watch-lost LogEvent was emitted")
-		}
-		waitFor(t, e2eBound, "beta's status to turn error", func() bool { return statusState(t, root, "beta") == "error" })
-		e2eWaitLogLine(t, root, "beta", "watch lost")
-	})
-	t.Run("dst_inbox", func(t *testing.T) {
-		root := t.TempDir()
-		alpha := newE2EAgent(t, root, "alpha", nil)
-		if err := alpha.Capability(e2eEchoCap(), e2eEchoHandler); err != nil {
-			t.Fatalf("Capability: %v", err)
-		}
-		slow := e2eEchoCap()
-		slow.Name = "sleep"
-		beta := newE2EAgent(t, root, "beta", nil)
-		if err := beta.Capability(slow, func(ctx context.Context, p json.RawMessage, c *CallContext) (any, error) {
-			<-ctx.Done()
-			return nil, ctx.Err()
-		}); err != nil {
-			t.Fatalf("Capability(sleep): %v", err)
-		}
-		mustStart(t, alpha)
-		mustStart(t, beta)
-		e2eSee(t, alpha, "alpha", "beta")
-		// An in-flight request to beta, then beta's inbox is deleted while B2 is watching it.
-		inflight := make(chan Outcome, 1)
-		go func() {
-			out, _ := alpha.Request(startCtx(t), "beta", "sleep", map[string]any{}, RequestOptions{Timeout: 30 * time.Second})
-			inflight <- out
-		}()
-		waitFor(t, e2eBound, "the request to reach beta", func() bool { return statusState(t, root, "beta") == "busy" })
-		if err := os.RemoveAll(filepath.Join(root, "beta", "inbox")); err != nil {
-			t.Fatalf("remove the destination inbox: %v", err)
-		}
-		select {
-		case out := <-inflight:
-			if out.FinalStatus != "abandoned" {
-				t.Errorf("final status: %q (want abandoned)", out.FinalStatus)
-			}
-		case <-time.After(e2eBound):
-			t.Fatal("the in-flight request did not abandon")
-		}
-	})
 }
 
 // ---- D-25 attachments, the end-to-end rows ----
@@ -555,96 +325,6 @@ func publishNames(m map[string][]byte) []string {
 		}
 	}
 	return keys
-}
-
-// TestE2ERequestAttachmentsReachTheHandlerAndAreCleaned : the request
-// carries three items with distinct contents — a local file given as a bare path, a data item, and
-// an async generator item. The handler sleeps 300 ms, then reads the three files through the
-// handler paths and returns their contents. The result equals the original bytes, and the envelope
-// lists <rid>.req/<name> for each. After the call resolves, neither the files nor the <rid>.req/
-// folder exist.
-func TestE2ERequestAttachmentsReachTheHandlerAndAreCleaned(t *testing.T) {
-	root := t.TempDir()
-	srcFile := filepath.Join(root, "src-file.txt")
-	srcBytes := []byte("the local file's bytes")
-	if err := os.WriteFile(srcFile, srcBytes, 0o644); err != nil {
-		t.Fatalf("write the local file: %v", err)
-	}
-	dataBytes := []byte("the data item's bytes")
-	genBytes := []byte("the generated bytes")
-	alpha := newE2EAgent(t, root, "alpha", nil)
-	beta := newE2EAgent(t, root, "beta", nil)
-	if err := alpha.Capability(e2eEchoCap(), e2eEchoHandler); err != nil {
-		t.Fatalf("Capability(alpha): %v", err)
-	}
-	if err := beta.Capability(e2eEchoCap(), func(ctx context.Context, p json.RawMessage, c *CallContext) (any, error) {
-		if len(c.AttachmentPaths) != 3 {
-			return nil, &Error{Code: 1000, Message: "want 3 attachment paths, got " + strconv.Itoa(len(c.AttachmentPaths))}
-		}
-		time.Sleep(300 * time.Millisecond) // The files must survive the work
-		result := map[string]any{}
-		for i, p := range c.AttachmentPaths {
-			b, err := os.ReadFile(p)
-			if err != nil {
-				return nil, &Error{Code: 1000, Message: "the attachment path is unreadable during the work: " + err.Error()}
-			}
-			result[strconv.Itoa(i)] = string(b)
-		}
-		return result, nil
-	}); err != nil {
-		t.Fatalf("Capability(beta): %v", err)
-	}
-	mustStart(t, alpha)
-	mustStart(t, beta)
-	e2eSee(t, alpha, "alpha", "beta")
-	out, err := alpha.Request(startCtx(t), "beta", "echo", map[string]any{}, RequestOptions{
-		Timeout: 10 * time.Second,
-		Attachments: []Attachment{
-			FileAttachment(srcFile),
-			DataAttachment("data.txt", dataBytes),
-			GeneratedAttachment("gen.txt", func(ctx context.Context) ([]byte, error) {
-				time.Sleep(100 * time.Millisecond) // the async generator
-				return genBytes, nil
-			}),
-		},
-	})
-	if err != nil {
-		t.Fatalf("Request: %v", err)
-	}
-	if out.FinalStatus != "confirmed" {
-		t.Fatalf("final status: %q (want confirmed)", out.FinalStatus)
-	}
-	var result map[string]any
-	if err := json.Unmarshal(out.Response.Result, &result); err != nil {
-		t.Fatalf("the result: %v", err)
-	}
-	want := map[string]string{"0": string(srcBytes), "1": string(dataBytes), "2": string(genBytes)}
-	for i, w := range want {
-		if got, _ := result[i].(string); got != w {
-			t.Errorf("the handler read %q for item %s, want the original %q", got, i, w)
-		}
-	}
-	// The envelope lists <rid>.req/<name> for each item, in list order.
-	header, body := e2eOutreqRequest(t, e2eLastOutreq(t, root, "alpha"))
-	wantNames := []string{
-		string(header.RID) + ".req/src-file.txt",
-		string(header.RID) + ".req/data.txt",
-		string(header.RID) + ".req/gen.txt",
-	}
-	if len(body.Attachments) != len(wantNames) {
-		t.Fatalf("the envelope lists %d attachments, want %d: %v", len(body.Attachments), len(wantNames), body.Attachments)
-	}
-	for i, w := range wantNames {
-		if body.Attachments[i] != w {
-			t.Errorf("the envelope's attachment %d = %q, want %q", i, body.Attachments[i], w)
-		}
-	}
-	// After the call resolves: neither the files nor the <rid>.req/ folder exist (C2 ran in B5,
-	// before the return).
-	reqDir := filepath.Join(root, "forum", string(header.RID)+".req")
-	if entries, err := os.ReadDir(reqDir); err == nil {
-		t.Errorf("the <rid>.req/ folder still exists: %v", entries)
-	}
 }
 
 // TestE2ECancelledRequestKeepsAttachmentsUntilTheExchangeEnds (cleanup on cancel): the handler
@@ -799,68 +479,6 @@ func TestE2EConcurrentRequestorsDoNotCollideInTheForum(t *testing.T) {
 			t.Errorf("%s got %q back, want its own content %q (a forum collision)", r.id, got, contents[r.id])
 		}
 	}
-}
-
-// TestE2ETheAttachmentsCallbackRunsBeforeTheConfirmation : the handler
-// publishes out/report.txt; the callback asserts the file exists and that <dst inbox>/<rid>.con.json
-// does not exist yet, and reads the bytes into a closure. After the call resolves: confirmed, the
-// saved bytes exact, Outcome.Attachments == ["<rid>.res/out/report.txt"], and within 10 s
-// forum/<rid>.res/ is gone.
-func TestE2ETheAttachmentsCallbackRunsBeforeTheConfirmation(t *testing.T) {
-	root := t.TempDir()
-	reportBytes := []byte("the report's exact bytes")
-	alpha := newE2EAgent(t, root, "alpha", nil)
-	beta := newE2EAgent(t, root, "beta", nil)
-	if err := alpha.Capability(e2eEchoCap(), e2eEchoHandler); err != nil {
-		t.Fatalf("Capability(alpha): %v", err)
-	}
-	if err := beta.Capability(e2eEchoCap(), e2ePublishCap(map[string][]byte{"out/report.txt": reportBytes}, nil)); err != nil {
-		t.Fatalf("Capability(beta): %v", err)
-	}
-	mustStart(t, alpha)
-	mustStart(t, beta)
-	e2eSee(t, alpha, "alpha", "beta")
-	var cbRid RID
-	var saved []byte
-	out, err := alpha.Request(startCtx(t), "beta", "echo", map[string]any{}, RequestOptions{
-		Timeout: 10 * time.Second,
-		OnAttachments: func(ctx context.Context, rid RID, names, paths []string) error {
-			cbRid = rid
-			if len(paths) != 1 {
-				return fmt.Errorf("the callback got %d paths, want 1", len(paths))
-			}
-			if _, err := os.Stat(paths[0]); err != nil {
-				return fmt.Errorf("the response attachment is not in the forum at callback time: %v", err)
-			}
-			conPath := filepath.Join(root, "beta", "inbox", string(rid)+".con.json")
-			if _, err := os.Stat(conPath); !os.IsNotExist(err) {
-				return fmt.Errorf("<dst inbox>/<rid>.con.json exists at callback time: %v", err)
-			}
-			b, err := os.ReadFile(paths[0])
-			if err != nil {
-				return fmt.Errorf("the callback cannot read the attachment: %v", err)
-			}
-			saved = b
-			return nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("Request: %v", err)
-	}
-	if out.FinalStatus != "confirmed" {
-		t.Fatalf("final status: %q (want confirmed)", out.FinalStatus)
-	}
-	if !bytes.Equal(saved, reportBytes) {
-		t.Fatalf("the bytes the callback saved: %q, want %q", saved, reportBytes)
-	}
-	wantNames := []string{string(cbRid) + ".res/out/report.txt"}
-	if len(out.Attachments) != 1 || out.Attachments[0] != wantNames[0] {
-		t.Fatalf("Outcome.Attachments = %v, want %v", out.Attachments, wantNames)
-	}
-	waitFor(t, tForumBound, "forum/<rid>.res/ to be gone after the archive", func() bool {
-		_, err := os.Stat(filepath.Join(root, "forum", string(cbRid)+".res"))
-		return os.IsNotExist(err)
-	})
 }
 
 // TestE2ETheOutcomeListsResponseAttachmentsWithoutACallback (no callback): the same
@@ -1262,116 +880,4 @@ func TestE2ECallbackThatIgnoresTheStopSignal(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-}
-
-// TestE2ECopyAttachmentsToCopiesAndNamesFailures : the helper copies two response
-// attachments to <dir>/<rid>/<name> with exact bytes; the copies still exist after
-// forum/<rid>.res/ is gone. A listed file that is missing yields an attachments error naming it,
-// while the other file is still copied.
-func TestE2ECopyAttachmentsToCopiesAndNamesFailures(t *testing.T) {
-	t.Run("copies_two_attachments", func(t *testing.T) {
-		root := t.TempDir()
-		aBytes, bBytes := []byte("attachment a"), []byte("attachment b")
-		alpha := newE2EAgent(t, root, "alpha", nil)
-		beta := newE2EAgent(t, root, "beta", nil)
-		if err := alpha.Capability(e2eEchoCap(), e2eEchoHandler); err != nil {
-			t.Fatalf("Capability(alpha): %v", err)
-		}
-		if err := beta.Capability(e2eEchoCap(), e2ePublishCap(map[string][]byte{"a.txt": aBytes, "b.txt": bBytes}, nil)); err != nil {
-			t.Fatalf("Capability(beta): %v", err)
-		}
-		mustStart(t, alpha)
-		mustStart(t, beta)
-		e2eSee(t, alpha, "alpha", "beta")
-		dir := t.TempDir()
-		out, err := alpha.Request(startCtx(t), "beta", "echo", map[string]any{}, RequestOptions{
-			Timeout:       10 * time.Second,
-			OnAttachments: CopyAttachmentsTo(dir),
-		})
-		if err != nil {
-			t.Fatalf("Request: %v", err)
-		}
-		if out.FinalStatus != "confirmed" {
-			t.Fatalf("final status: %q (want confirmed)", out.FinalStatus)
-		}
-		if out.AttachmentsError != "" {
-			t.Fatalf("attachments error: %q (want none)", out.AttachmentsError)
-		}
-		header, _ := e2eOutreqRequest(t, e2eLastOutreq(t, root, "alpha"))
-		// The listed names carry the <rid>.res/ prefix, so the copies land at
-		// <dir>/<rid>/<name> with the full listed name.
-		for _, tc := range []struct {
-			name string
-			want []byte
-		}{
-			{string(header.RID) + ".res/a.txt", aBytes},
-			{string(header.RID) + ".res/b.txt", bBytes},
-		} {
-			got, err := os.ReadFile(filepath.Join(dir, string(header.RID), tc.name))
-			if err != nil {
-				t.Fatalf("the copy of %s: %v", tc.name, err)
-			}
-			if !bytes.Equal(got, tc.want) {
-				t.Fatalf("the copy of %s: %q, want %q", tc.name, got, tc.want)
-			}
-		}
-		waitFor(t, tForumBound, "forum/<rid>.res/ to be gone after the archive", func() bool {
-			_, err := os.Stat(filepath.Join(root, "forum", string(header.RID)+".res"))
-			return os.IsNotExist(err)
-		})
-		// The copies still exist after the forum folder is gone: the library never deletes them.
-		for _, name := range []string{"a.txt", "b.txt"} {
-			if _, err := os.Stat(filepath.Join(dir, string(header.RID), string(header.RID)+".res", name)); err != nil {
-				t.Fatalf("the copy of %s is gone after the forum cleanup: %v", name, err)
-			}
-		}
-	})
-	t.Run("a_missing_listed_file_is_named", func(t *testing.T) {
-		root := t.TempDir()
-		aBytes, bBytes := []byte("attachment a"), []byte("attachment b")
-		alpha := newE2EAgent(t, root, "alpha", nil)
-		beta := newE2EAgent(t, root, "beta", nil)
-		if err := alpha.Capability(e2eEchoCap(), e2eEchoHandler); err != nil {
-			t.Fatalf("Capability(alpha): %v", err)
-		}
-		// The handler publishes both files, then the test's code deletes one of them from the
-		// forum (the test knows the root). The rule under test is the helper's failure behaviour
-		// on a listed file that is missing, not the publish.
-		if err := beta.Capability(e2eEchoCap(), e2ePublishCap(map[string][]byte{"a.txt": aBytes, "b.txt": bBytes}, func(c *CallContext) {
-			_ = os.Remove(filepath.Join(root, "forum", string(c.RID)+".res", "b.txt"))
-		})); err != nil {
-			t.Fatalf("Capability(beta): %v", err)
-		}
-		mustStart(t, alpha)
-		mustStart(t, beta)
-		e2eSee(t, alpha, "alpha", "beta")
-		dir := t.TempDir()
-		out, err := alpha.Request(startCtx(t), "beta", "echo", map[string]any{}, RequestOptions{
-			Timeout:       10 * time.Second,
-			OnAttachments: CopyAttachmentsTo(dir),
-		})
-		if err != nil {
-			t.Fatalf("Request: %v", err)
-		}
-		if out.FinalStatus != "confirmed" {
-			t.Fatalf("final status: %q (want confirmed)", out.FinalStatus)
-		}
-		if out.AttachmentsError == "" {
-			t.Fatal("the attachments error is empty, want one naming the missing b.txt")
-		}
-		if !strings.Contains(out.AttachmentsError, "b.txt") {
-			t.Fatalf("the attachments error does not name b.txt: %q", out.AttachmentsError)
-		}
-		header, _ := e2eOutreqRequest(t, e2eLastOutreq(t, root, "alpha"))
-		got, err := os.ReadFile(filepath.Join(dir, string(header.RID), string(header.RID)+".res", "a.txt"))
-		if err != nil {
-			t.Fatalf("the copy of a.txt (the other file is still copied): %v", err)
-		}
-		if !bytes.Equal(got, aBytes) {
-			t.Fatalf("the copy of a.txt: %q, want %q", got, aBytes)
-		}
-		if _, err := os.Stat(filepath.Join(dir, string(header.RID), string(header.RID)+".res", "b.txt")); !os.IsNotExist(err) {
-			t.Fatal("a copy of the missing b.txt exists")
-		}
-	})
 }

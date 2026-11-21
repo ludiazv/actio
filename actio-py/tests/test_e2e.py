@@ -67,7 +67,6 @@ SCAN_SETTLE = 3.0  # E11: the window a malformed file is left to the watcher bef
 STALE_VIEW_DEBOUNCE = 30.0
 
 STOP_MARGIN = 5.0  # the named margin over `stop_grace` for the stop's own return
-STOP_LEAD = 0.2  # the sequencing gap between starting `stop()` and releasing the parked handler
 
 
 def iso_now() -> str:
@@ -2110,7 +2109,7 @@ class E2ETest(ActioTestCase):
             status = json.loads((root / ALPHA / "status.json").read_text())
             updated = datetime.datetime.fromisoformat(str(status["datetime"])).timestamp()
             oldest = max(oldest, time.time() - updated)
-            await asyncio.sleep(0.2)
+            await asyncio.sleep(0.2)  # the sampling step of the freshness window
         self.assertLessEqual(
             oldest,
             bound,
@@ -2709,6 +2708,7 @@ class E2ETest(ActioTestCase):
         and nothing armed."""
         root = self.enterContext(actio_tree())
         started_a = asyncio.Event()
+        stop_began = asyncio.Event()
         started_b = asyncio.Event()
         release_a = asyncio.Event()
         park_b = asyncio.Event()
@@ -2745,6 +2745,8 @@ class E2ETest(ActioTestCase):
         async def cb_a(paths: list[str], info: AttachmentsInfo) -> None:
             rid_a_box.append(info.rid)
             started_a.set()
+            await info.deadline.wait()  # the stop's phase (1) sets it: the stop is in its grace now
+            stop_began.set()
             await release_a.wait()  # ignores its deadline: it holds the grace
 
         async def cb_b(paths: list[str], info: AttachmentsInfo) -> None:
@@ -2758,7 +2760,9 @@ class E2ETest(ActioTestCase):
         loop = asyncio.get_running_loop()
         t0 = loop.time()
         stop_task = asyncio.ensure_future(alpha.stop())
-        await asyncio.sleep(STOP_LEAD)  # the stop is in its grace: A holds it, the watcher is open
+        await bounded(
+            stop_began.wait(), ATTACH_BOUND, "the stop's signal to reach A's callback"
+        )  # the stop is in its grace: A holds it, the watcher is open
         park_b.set()  # B's response lands in the grace
         await bounded(stop_task, 2.0 + 1.0 + STOP_MARGIN, "alpha's stop")
         elapsed = loop.time() - t0

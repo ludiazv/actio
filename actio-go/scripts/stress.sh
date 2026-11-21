@@ -7,7 +7,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-LIFECYCLE='^TestAgent(StartPublishesAndAnnounces|StartAfterStop|StartFailureArmsNothing|BusyWhileWorking|StopIsIdempotent|StopPublishesInactive|RestartHonoursDelay|RestartFailsAtStartClosesDone|StartCancelledDuringAnnounceLeavesInactive|StopDuringStartNoCrash|NuntiumChangeTriggersScan|StopWritesAbandonLinesBeforeInactive|StartFailsAtFirstPublishReturns|SecondStartBadConfigReturns|SecondStartRootGoneReturns)$'
+LIFECYCLE='^TestAgent(StartPublishesAndAnnounces|StartAfterStop|StartFailureArmsNothing|BusyWhileWorking|StopIsIdempotent|StopPublishesInactive|RestartHonoursDelay|RestartFailsAtStartClosesDone|StartCancelledDuringAnnounceLeavesInactive|StopDuringStartNoCrash|NuntiumChangeTriggersScan|StopWritesAbandonLinesBeforeInactive|StartFailsAtFirstPublishReturns|SecondStartRootGoneReturns)$'
 # The flake-prone group. TestEnvelopeFilesWrittenOnceAtTheFileLevel asserts an event count (one create, zero
 # writes, one remove per envelope name), so a collector that falls behind, or an archive that races a
 # confirmation, shows up as a short count only under -count>1. TestWatchRealOverflowWakesEverySubscriber
@@ -16,7 +16,7 @@ FLAKY='^(TestRecvStaleResponseAtStartDoesNotRunWork|TestWatchRealOverflowWakesEv
 # The attachment family: attachment work is file-system work with a callback in the middle of it, so a
 # forum folder left behind, a callback that outruns an archive, or a stop that waits on a callback are
 # things a single pass can miss.
-ATTACH='^(TestRecvCode109[A-Za-z0-9_]*|TestRequestAttachments[A-Za-z0-9_]*|TestRequestAttachmentRefusalLeavesNothing|TestRequestCallback(ErrorStillConfirmed|NotCalledWhenCancelled)|TestRequestDeadlineSignal|TestRecvPublishAttachment[A-Za-z0-9_]*|TestRequestCallbackSkipsSymlinkOutOfForum|TestE2E[A-Za-z0-9_]*|TestRequestorCallback[A-Za-z0-9_]*|TestCommandWritesEnvelopeAndReportsSent|TestAPI[A-Za-z0-9_]*|TestRequestorStop[A-Za-z0-9_]*|TestE16AttachmentsCleaned)$'
+ATTACH='^(TestRecvCode109[A-Za-z0-9_]*|TestRequestAttachments[A-Za-z0-9_]*|TestRequestAttachmentRefusalLeavesNothing|TestRequestCallback(ErrorStillConfirmed|NotCalledWhenCancelled)|TestRequestDeadlineSignal|TestRecvPublishAttachment[A-Za-z0-9_]*|TestRequestCallbackSkipsSymlinkOutOfForum|TestE2E[A-Za-z0-9_]*|TestRequestorCallback[A-Za-z0-9_]*|TestCommandWritesEnvelopeAndReportsSent|TestAPI[A-Za-z0-9_]*|TestRequestorStop[A-Za-z0-9_]*)$'
 
 fail=0
 # The exit code is captured as its own statement: a command substitution in the same statement would

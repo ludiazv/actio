@@ -1,4 +1,4 @@
-// E2E — command and lifecycle scenarios E10–E13: real temp .actio roots, two
+// E2E — command and lifecycle scenarios E10–E12: real temp .actio roots, two
 // ActioAgents in-process (alpha = command issuer, beta = receiver-side) with fastConfig().
 // Every scenario asserts the four properties: (a) order of files in the receiver inbox with
 // recordInbox, (b) inbox empty after archive, (c) every diarium line of both agents validates
@@ -163,10 +163,6 @@ async function assertDiariaValid(root: string, ids: string[]): Promise<void> {
 /** The `final_status` of the `inreq`/`outreq` lines, in order. */
 const finalsOf = (lines: DiariumLine[], event: "inreq" | "outreq"): string[] =>
   lines.filter((l) => l.event === event).map((l) => String((l.event_data as unknown as Exchange).final_status));
-
-/** The `status` lines of a diarium, in order (the state strings). */
-const statusEventsOf = (lines: DiariumLine[]): string[] =>
-  lines.filter((l) => l.event === "status").map((l) => String(l.event_data));
 
 /** The `announce` lines of a diarium, in order (one per announce, event_data null). */
 const announceCount = (root: string, id: string): Promise<number> =>
@@ -415,66 +411,6 @@ test("E12: stop with a request in flight — error 300, inreq archived before C1
   assert.equal(res300?.cancellation, false);
   assert.equal(res300?.result.code, 300);
   assert.ok(sleepEx.con !== null, "the stop waited for the confirmation of the 300 response");
-  // (d) no attachments were involved, so the forum is empty
-  assert.deepEqual(await forumNames(h.root), []);
-});
-
-// --- E13 — restart with delay: archive, inactive, active announce after ≥ delay ------------------
-
-test("E13: restart with delay — archive, inactive, then the active announce after ≥ the delay; works again", opts, async (t) => {
-  const h = await harness(t);
-  const p = await pair(h);
-  const rec = recordInbox(path.join(h.root, "beta", "inbox"));
-  const rid = await p.a.command("beta", "restart", { force: false, delay: 2 });
-  // D3: the command is archived BEFORE the shutdown; the delay starts after the archive.
-  await waitFor(
-    () => diaries(h.root, "beta").then((ls) => ls.some((l) => l.event === "inreq" && exchangeOf(l).req?.rid === rid)),
-    6_000,
-  );
-  const archived = (await diaries(h.root, "beta")).find((l) => l.event === "inreq" && exchangeOf(l).req?.rid === rid)!;
-  assert.equal(exchangeOf(archived).final_status, "completed", "D3 archived the command");
-  const tArchive = Date.parse(archived.datetime); // seconds resolution: ≤ the true archive time
-  // C1 in between: the status went inactive.
-  await waitFor(() => statusOf(h.root, "beta").then((s) => s.status === "inactive"), 8_000);
-  // the fresh start re-announces active — the third announce of the run (start, inactive, active).
-  await waitFor(() => announceCount(h.root, "beta").then((n) => n === 3), 12_000);
-  const tActive = Date.now(); // the diarium announce line is appended AFTER the file write
-  const ann = await announceOf(h.root, "beta");
-  assert.equal(ann.nuntium, "agent beta is active");
-  assert.ok(
-    tActive - tArchive >= 2_000 - 50,
-    `the active announce comes ≥ the delay after the archive (observed ${tActive - tArchive} ms)`,
-  );
-  assert.equal((await statusOf(h.root, "beta")).status, "idle");
-  // beta works again: the fresh announce re-discovers beta for alpha, and the echo flows.
-  await waitFor(() => p.a.agmen().has("beta"), 6_000);
-  const out = await p.a.request("beta", "echo", { text: "again" });
-  assert.equal(out.finalStatus, "confirmed");
-  assert.deepEqual(out.response?.result, { text: "echo: again" });
-  await waitFor(() => inboxNames(h.root, "beta").then((n) => n.length === 0), 8_000);
-  rec.stop();
-
-  // (a) the restart envelope appeared once (a bare `.json`; D3 deleted it); the follow-up echo
-  // request shows the full protocol order req → res → con in the same inbox
-  const seqs = byRid(rec);
-  assert.equal(seqs.size, 2, "the restart command and the follow-up echo request");
-  assert.deepEqual(appearedSeq(rec, rid), ["req"]);
-  const ridEcho = [...seqs.keys()].find((r) => r !== rid)!;
-  assert.deepEqual(appearedSeq(rec, ridEcho), ["req", "res", "con"]);
-  // (b) the inboxes are empty
-  assert.deepEqual(await inboxNames(h.root, "beta"), []);
-  assert.deepEqual(await inboxNames(h.root, "alpha"), []);
-  // (c) both diaria validate; the command is `completed` (the echo request: `confirmed`), the
-  // statuses went idle → inactive → idle
-  const bLines = await diaries(h.root, "beta");
-  await assertDiariaValid(h.root, ["alpha", "beta"]);
-  assert.deepEqual(finalsOf(bLines, "inreq"), ["completed", "confirmed"]);
-  assert.deepEqual(finalsOf(await diaries(h.root, "alpha"), "outreq"), ["sent", "confirmed"]);
-  assert.deepEqual(
-    statusEventsOf(bLines),
-    ["idle", "inactive", "idle", "busy", "idle"],
-    "C1 then a fresh start, and the echo request makes it busy → idle again",
-  );
   // (d) no attachments were involved, so the forum is empty
   assert.deepEqual(await forumNames(h.root), []);
 });

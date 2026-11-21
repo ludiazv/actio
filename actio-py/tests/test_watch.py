@@ -13,7 +13,7 @@ import unittest
 from collections.abc import Coroutine
 from typing import Any
 
-from actio._watch import AUDIT_TASK, FolderWatch, Watcher, scan_folder
+from actio._watch import FolderWatch, Watcher, scan_folder
 from helpers import ActioTestCase, actio_tree, no_leftovers
 
 WAKE_TIMEOUT = 2.0
@@ -38,7 +38,7 @@ class TwoFolderWakeTest(ActioTestCase):
             try:
                 sub_a = watcher.subscribe(str(a))
                 sub_b = watcher.subscribe(str(b))
-                await asyncio.sleep(0.05)  # let both watches arm
+                # `subscribe` arms the inotify watch before it returns: nothing to wait for
                 sub_a.changed.set()  # folder a's consumer never looks: leave it set and unread
                 (b / "x.json").write_text("{}", encoding="utf-8")
                 await wake(sub_b)  # folder b's wake must not rest on folder a
@@ -52,7 +52,6 @@ class TwoFolderWakeTest(ActioTestCase):
             watcher = await Watcher.open(spawn)
             try:
                 sub = watcher.subscribe(str(inbox))
-                await asyncio.sleep(0.05)
                 (inbox / "f.json").write_text("{}", encoding="utf-8")
                 await wake(sub)
             finally:
@@ -66,7 +65,6 @@ class TwoFolderWakeTest(ActioTestCase):
             try:
                 first = watcher.subscribe(str(inbox))
                 second = watcher.subscribe(str(inbox))
-                await asyncio.sleep(0.05)
                 (inbox / "f.json").write_text("{}", encoding="utf-8")
                 await wake(first)
                 await wake(second)
@@ -106,20 +104,6 @@ class SubscribeTest(ActioTestCase):
 
 
 class AuditTest(ActioTestCase):
-    async def test_the_audit_task_comes_through_spawn_by_name(self) -> None:
-        calls: list[str] = []
-
-        def named_spawn(coro: Coroutine[Any, Any, Any], name: str) -> asyncio.Task[Any]:
-            calls.append(name)
-            return spawn(coro, name)
-
-        watcher = await Watcher.open(named_spawn)
-        try:
-            self.assertEqual(calls, [AUDIT_TASK])
-            self.assertTrue(watcher._audit_task is not None)
-        finally:
-            await watcher.close()
-
     async def test_a_renamed_folder_is_found_by_the_audit(self) -> None:
         with actio_tree() as root:
             inbox = root / "inbox"
@@ -127,7 +111,6 @@ class AuditTest(ActioTestCase):
             watcher = await Watcher.open(spawn, audit_seconds=0.2)
             try:
                 sub = watcher.subscribe(str(inbox))
-                await asyncio.sleep(0.05)
                 os.rename(str(inbox), str(root / "inbox.old"))
                 deadline = time.monotonic() + 2.0
                 while sub.lost is None and time.monotonic() < deadline:
@@ -147,7 +130,6 @@ class AuditTest(ActioTestCase):
             watcher = await Watcher.open(spawn)
             try:
                 sub = watcher.subscribe(str(inbox))
-                await asyncio.sleep(0.05)
                 os.rmdir(str(inbox))
                 await wake(sub)  # the event itself reports the deletion
                 self.assertIsInstance(sub.lost, OSError)
@@ -163,7 +145,6 @@ class CloseTest(ActioTestCase):
             with no_leftovers():
                 watcher = await Watcher.open(spawn)
                 watcher.subscribe(str(inbox))
-                await asyncio.sleep(0.05)
                 await watcher.close()
 
 

@@ -34,7 +34,7 @@ from actio._types import (
     LogEvent,
 )
 from actio._watch import Watcher
-from helpers import ActioTestCase, actio_tree
+from helpers import ActioTestCase, actio_tree, bounded
 
 TS_ISO = "2026-10-24T10:00:00Z"
 TS_INT = 1_792_836_000
@@ -433,7 +433,7 @@ async def quick_handler(parameters: Any, ctx: Any) -> str:
 
 
 async def slow_handler(parameters: Any, ctx: Any) -> str:
-    await asyncio.sleep(0.4)
+    await asyncio.sleep(0.4)  # a handler that must take time: the work is in flight meanwhile
     return "short"
 
 
@@ -576,6 +576,9 @@ class LaneATest(ReceiverTest):
             )
             inreqs = [e for e in ctx.events if isinstance(e, InreqEvent) and e.rid == r]
             self.assertEqual(len(inreqs), 1, "the duplicate recorded a second inreq line")
+            self.assertEqual(await _inreq_count(root, r), 1)
+            # The reference keeps the duplicate file (a next run would re-serve it, D-4): it stays in the inbox.
+            self.assertEqual(list(inbox(root).iterdir()), [inbox(root) / f"{r}.json"])
 
     async def test_the_handler_publishes_an_attachment_that_the_archive_deletes(self) -> None:
         async def handler(parameters: Any, ctx: Any) -> str:
@@ -734,7 +737,9 @@ class LaneATest(ReceiverTest):
             clock = Clock()
 
             async def handler(parameters: Any, ctx: Any) -> str:
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(
+                    0.05
+                )  # work that takes real time before the receiver's clock moves
                 clock.tick(5)
                 return "short"
 
@@ -1212,7 +1217,9 @@ class RecoveryTest(ReceiverTest):
         A2 never overwrites it (the reference has the same ordering)."""
 
         async def slow(parameters: Any, ctx: Any) -> str:
-            await asyncio.sleep(0.6)
+            await asyncio.sleep(
+                0.6
+            )  # a slow handler: still running when the stored response completes
             return "new"
 
         with actio_tree() as root:
@@ -1235,21 +1242,6 @@ class RecoveryTest(ReceiverTest):
             self.assertEqual(record["final_status"], "confirmed")
             await wait_inbox_empty(root)
             self.assertEqual(list(inbox(root).iterdir()), [])
-
-    async def test_a_duplicate_rid_is_served_once(self) -> None:
-        with actio_tree() as root:
-            await self.boot(root)
-            r = rid(24)
-            await self.files(root, **{f"{r}.json": request_file(r)})
-            await wait_until("the archive", archived_check(root, r))
-            await wait_inbox_empty(root)  # the retry arrives once the first archive has finished
-            # The requestor retries with the same rid: it is ignored and never re-served; the
-            # reference keeps the file (a next run would re-serve it, D-4), so it stays in the inbox.
-            await self.files(root, **{f"{r}.json": request_file(r)})
-            await asyncio.sleep(0.5)
-            self.assertEqual(await _inreq_count(root, r), 1)
-            self.assertFalse(self.res_path(root, r).exists())
-            self.assertEqual(list(inbox(root).iterdir()), [inbox(root) / f"{r}.json"])
 
     async def test_a_late_cancellation_on_a_retracked_exchange_archives_cancelled(self) -> None:
         """*Envelope lifecycle*, "Cancelled after the response", via a retracked exchange: the
@@ -1445,16 +1437,6 @@ class CommandTest(ReceiverTest):
             await wait_for("the command hook", lambda: bool(hooks.commands))
             self.assertEqual(hooks.commands, [("enable", True)])
 
-    async def test_a_duplicate_command_rid_runs_once(self) -> None:
-        with actio_tree() as root:
-            _, hooks, _ = await self.boot(root)
-            r = rid(0)
-            await self.files(root, **{f"{r}.json": cmd_file(r, "ping")})
-            await wait_until("the archive", archived_check(root, r))
-            await self.files(root, **{f"{r}.json": cmd_file(r, "ping")})
-            await asyncio.sleep(0.5)
-            self.assertEqual(hooks.commands, [("ping",)])
-
 
 class StopTest(ReceiverTest):
     async def test_stop_settles_a_working_exchange_with_code_300(self) -> None:
@@ -1495,7 +1477,9 @@ class StopTest(ReceiverTest):
             started.set()
             while True:
                 try:
-                    await asyncio.sleep(0.05)
+                    await asyncio.sleep(
+                        0.05
+                    )  # a handler that keeps working through the cancellation
                 except asyncio.CancelledError:
                     if leave.is_set():
                         raise
@@ -1560,16 +1544,6 @@ class StopTest(ReceiverTest):
             await receiver.stop()
             await receiver.stop()  # the second stop is a no-op, not an error
 
-    async def test_a_command_file_written_after_stop_is_left_for_the_next_run(self) -> None:
-        with actio_tree() as root:
-            _, _, receiver = await self.boot(root)
-            r = rid(0)
-            await receiver.stop()
-            (inbox(root) / f"{r}.json").write_text(
-                json.dumps(cmd_file(r, "ping")), encoding="utf-8"
-            )
-            self.assertTrue((inbox(root) / f"{r}.json").exists())
-
 
 class WatchLossTest(ReceiverTest):
     async def test_a_lost_inbox_is_reported_once_and_does_not_crash(self) -> None:
@@ -1599,8 +1573,11 @@ class TwoSidedTest(ReceiverTest):
                 for sub in ("inbox", "forum", "nuntium"):
                     (root / agent / sub).mkdir(parents=True)
 
+            started = asyncio.Event()
+
             async def slowish(parameters: Any, ctx: Any) -> str:
-                await asyncio.sleep(0.15)
+                started.set()
+                await asyncio.sleep(0.15)  # work that is still running when the cancel is set
                 return "done"
 
             rctx = FakeContext(root, Clock(), make_spec(), {"summarize": slowish})
@@ -1631,7 +1608,9 @@ class TwoSidedTest(ReceiverTest):
                     for p in inbox_dir.iterdir()
                 ),
             )
-            await asyncio.sleep(0.05)  # the work is running; the response is not written yet
+            await bounded(
+                started.wait(), SETTLE, "the handler to start"
+            )  # the response is not written yet
             cancel.set()
             outcome = await asyncio.wait_for(t, SETTLE)
             self.assertEqual(outcome.final_status, "cancelled")

@@ -32,7 +32,7 @@ from actio._types import ActioEvent, AgentFolders, LogEvent, OutreqEvent
 from actio._util import format_iso, nonce
 from actio._validate import SchemaKind, validate
 from actio._watch import Watcher
-from helpers import ActioTestCase, actio_tree, no_leftovers, task_names
+from helpers import ActioTestCase, actio_tree, no_leftovers, task_names, until
 
 AUDIT = 0.1  # watcher audit interval: generous on purpose, as in test_watch.py
 CANCEL_WAIT = 0.3  # config cancel_wait_timeout for the tests
@@ -160,6 +160,25 @@ class RequestorTestCase(ActioTestCase):
     async def _one_request_rid(self) -> str:
         (path,) = await self._wait_for_files(self.peer_inbox, 1)
         return path.name[: -len(".json")]
+
+    async def _wait_parked(self, rid: str) -> None:
+        """Until the exchange sleeps in its watch: B2's wait on `sub.changed` has a waiter. The
+        subscription itself is taken before the write (D-18), so it is the park, not the watch,
+        that is not yet true when the request file appears. The waiter list is asyncio's own."""
+        ex = self.requestor._exchanges[rid]
+        await until(
+            f"the exchange {rid} to sleep in its watch",
+            lambda: ex.sub is not None and bool(getattr(ex.sub.changed, "_waiters", None)),
+            WAKE,
+        )
+
+    async def _wait_b2(self) -> None:
+        """Until the one exchange has written B1 and entered B2 (`req` is set as B1 returns)."""
+        await until(
+            "the exchange to have written B1 and entered B2",
+            lambda: any(ex.req is not None for ex in self.requestor._exchanges.values()),
+            WAKE,
+        )
 
     def _outreq_lines(self) -> list[dict[str, Any]]:
         return [
@@ -391,7 +410,7 @@ class B2Test(RequestorTestCase):
     async def test_b2_wakes_on_the_response_file_and_confirms(self) -> None:
         t = asyncio.create_task(self.requestor.request("summarizer", "summarize", timeout=0))
         rid = await self._one_request_rid()
-        await asyncio.sleep(0.1)  # let the exchange settle into the watch
+        await self._wait_parked(rid)
         req = read_envelope(self.peer_inbox, rid)
         await write_response(self.peer_inbox, req)
         outcome = await asyncio.wait_for(t, WAKE)
@@ -530,7 +549,7 @@ class B4Test(RequestorTestCase):
             self.requestor.request("summarizer", "summarize", timeout=0, cancel=cancel)
         )
         rid = await self._one_request_rid()
-        await asyncio.sleep(0.1)
+        await self._wait_parked(rid)
         cancel.set()
         outcome = await asyncio.wait_for(t, WAKE)
         self.assertEqual(outcome.final_status, "abandoned")
@@ -545,7 +564,7 @@ class CancelledCallerTest(RequestorTestCase):
             self.requestor.request("summarizer", "summarize", timeout=0, attachments=[str(att)])
         )
         rid = await self._one_request_rid()
-        await asyncio.sleep(0.1)  # let it settle into the watch
+        await self._wait_parked(rid)
         t.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await t
@@ -574,7 +593,7 @@ class CancelledCallerTest(RequestorTestCase):
         self.ctx.config = replace(self.ctx.config, cancel_wait_timeout=8.0)
         t = asyncio.create_task(self.requestor.request("summarizer", "summarize", timeout=0))
         rid = await self._one_request_rid()
-        await asyncio.sleep(0.1)  # settled into the watch: the caller is about to go
+        await self._wait_parked(rid)  # parked in the watch: the caller is about to go
         t.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await t
@@ -584,7 +603,7 @@ class CancelledCallerTest(RequestorTestCase):
         self.assertIsNotNone(ex.task)
         assert ex.task is not None  # for mypy: the line above already failed if it was
         self.assertFalse(ex.task.done())
-        await asyncio.sleep(0.1)  # one pass, then it sleeps in the watch: the answer must wake it
+        await self._wait_parked(rid)  # asleep in the watch again: the answer must wake it
         req = read_envelope(self.peer_inbox, rid)
         await write_response(self.peer_inbox, req, cancellation=True, result=None)
         with no_leftovers():
@@ -754,7 +773,7 @@ class SettlementTest(RequestorTestCase):
     async def test_a_stop_during_a_cancelled_callers_settlement_still_writes_the_line(self) -> None:
         caller = asyncio.create_task(self.requestor.request("summarizer", "summarize", timeout=0))
         await self._wait_for_files(self.peer_inbox, 1)
-        await asyncio.sleep(0.05)  # B1's write has landed and the lane has entered B2
+        await self._wait_b2()  # B1's write has landed and the lane has entered B2
         caller.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await caller
@@ -770,7 +789,7 @@ class SettlementTest(RequestorTestCase):
             self.requestor.request("summarizer", "summarize", timeout=TIMEOUT)
         )
         await self._wait_for_files(self.peer_inbox, 1)
-        await asyncio.sleep(0.05)  # B1's write has landed and the lane has entered B2
+        await self._wait_b2()  # B1's write has landed and the lane has entered B2
         # The timeout fires, B4 runs, the cancel wait expires: the live caller is mid-append.
         await asyncio.wait_for(self.disk.appending.wait(), WAKE)
         await self.requestor.stop()
@@ -1013,7 +1032,7 @@ class AttachmentsCallbackTest(RequestorTestCase):
             while self.requestor._exchanges[rid_a].deadline is None:
                 await asyncio.sleep(0.01)
         self.requestor.signal_stop()  # the stop begins: the mark, and a's deadline
-        await asyncio.sleep(0.5)  # the agent's grace (phase (2)) is running now
+        # `signal_stop` is synchronous: the stop's phase (1) is done, and the grace is what follows
         await self._answer_with_attachment(rid_b)  # b's response is captured while the stop runs
         async with asyncio.timeout(
             WAKE

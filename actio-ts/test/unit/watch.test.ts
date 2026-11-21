@@ -288,7 +288,7 @@ test("close() drops the results of a scan still in flight", async (t) => {
   let entered = 0;
   t.mock.method(fsp, "readdir", async (p: Parameters<typeof fsp.readdir>[0]) => {
     entered += 1;
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await new Promise((resolve) => setTimeout(resolve, 150)); // a slow readdir: the scan stays in flight while more events arrive
     return realReaddir(p);
   });
   const w = watch(t, dir);

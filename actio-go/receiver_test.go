@@ -189,6 +189,13 @@ func (tt *recvTest) writeRequest(t *testing.T, rid RID, name string, params json
 // writeCommand writes a valid command envelope into the inbox.
 func (tt *recvTest) writeCommand(t *testing.T, rid RID, name string, params json.RawMessage) {
 	t.Helper()
+	tt.writeCommandFrom(t, rid, "peer", name, params)
+}
+
+// writeCommandFrom is writeCommand with the requestor named: a source the spec does not list is
+// the refusal in accepts_commands_from.
+func (tt *recvTest) writeCommandFrom(t *testing.T, rid RID, src, name string, params json.RawMessage) {
+	t.Helper()
 	now := tt.now()
 	body := RequestBody{
 		TS: now.Unix(), Nonce: newNonce(), Signature: nil,
@@ -196,7 +203,7 @@ func (tt *recvTest) writeCommand(t *testing.T, rid RID, name string, params json
 	}
 	raw, _ := marshalJSON(body)
 	file := RequestFile{
-		Header:  Header{RID: rid, Src: "peer", Dst: "agent", Datetime: formatISO(now), Type: TypeCommand, ActioVersion: "1.0"},
+		Header:  Header{RID: rid, Src: AgentID(src), Dst: "agent", Datetime: formatISO(now), Type: TypeCommand, ActioVersion: "1.0"},
 		Request: raw,
 	}
 	path := filepath.Join(tt.st.folders.inbox, string(rid)+".json")
@@ -379,109 +386,78 @@ func isJSONNull(raw json.RawMessage) bool { return len(raw) == 0 || string(raw) 
 
 // --- acceptance codes -----------------------------------------------------------
 
-func TestRecvCode100AgentDisabled(t *testing.T) {
-	tt := newRecvTest(t, 5*time.Second)
-	tt.registerEcho()
-	tt.spec.Disabled = boolp(true)
-	tt.start()
-	rid := tt.newRID()
-	tt.writeRequest(t, rid, "echo", json.RawMessage(`{}`), 0)
-	b := tt.readResponse(t, rid)
-	er := tt.errorResult(t, b)
-	if !b.Error || er.Code == nil || *er.Code != CodeAgentDisabled {
-		t.Fatalf("want code 100, got %+v", er)
+// TestRecvAcceptanceRejections: each refusal decided by the spec or the request (codes 100, 101,
+// 102, 103, 105, 106) answers error:true with its code, and the handler never runs. The rows
+// differ only in the setup: the spec or capability tweak that trips the check.
+func TestRecvAcceptanceRejections(t *testing.T) {
+	rows := []struct {
+		name    string
+		request string // the capability the request names
+		setup   func(tt *recvTest)
+		want    int
+	}{
+		{
+			name: "100_agent_disabled", request: "echo", want: CodeAgentDisabled,
+			setup: func(tt *recvTest) {
+				tt.registerEcho()
+				tt.spec.Disabled = boolp(true)
+			},
+		},
+		{
+			name: "101_unknown_capability", request: "nope", want: CodeUnknownCapability,
+			setup: func(tt *recvTest) { tt.registerEcho() },
+		},
+		{
+			name: "102_capability_disabled", request: "echo", want: CodeCapabilityDisabled,
+			setup: func(tt *recvTest) {
+				cap := echoCap()
+				cap.Actio.Disabled = boolp(true)
+				tt.registerCap(cap, nilHandler())
+			},
+		},
+		{
+			name: "103_requestor_not_allowed", request: "echo", want: CodeRequestorNotAllowed,
+			setup: func(tt *recvTest) {
+				cap := echoCap()
+				cap.Actio.AcceptsFrom = []string{"other"}
+				tt.registerCap(cap, nilHandler())
+			},
+		},
+		{
+			name: "105_invalid_parameters", request: "echo", want: CodeInvalidParameters,
+			setup: func(tt *recvTest) {
+				cap := echoCap()
+				cap.Parameters = json.RawMessage(`{"type":"object","required":["text"]}`)
+				tt.registerCap(cap, nilHandler())
+			},
+		},
+		{
+			name: "106_namespace_mismatch", request: "echo", want: CodeNamespaceMismatch,
+			setup: func(tt *recvTest) {
+				tt.registerEcho()
+				tt.spec.Namespaces = []*string{strp("ns1")}
+				peer := &Spec{ID: "peer", Namespaces: []*string{strp("ns2")}}
+				tt.r.setPeerSpec(func(id AgentID) *Spec { return peer })
+			},
+		},
 	}
-	if tt.calls() != 0 {
-		t.Fatalf("the handler ran %d times, want 0", tt.calls())
-	}
-}
-
-func TestRecvCode101UnknownCapability(t *testing.T) {
-	tt := newRecvTest(t, 5*time.Second)
-	tt.registerEcho()
-	tt.start()
-	rid := tt.newRID()
-	tt.writeRequest(t, rid, "nope", json.RawMessage(`{}`), 0)
-	b := tt.readResponse(t, rid)
-	er := tt.errorResult(t, b)
-	if !b.Error || er.Code == nil || *er.Code != CodeUnknownCapability {
-		t.Fatalf("want code 101, got %+v", er)
-	}
-	if tt.calls() != 0 {
-		t.Fatalf("the handler ran %d times, want 0", tt.calls())
-	}
-}
-
-func TestRecvCode102CapabilityDisabled(t *testing.T) {
-	tt := newRecvTest(t, 5*time.Second)
-	cap := echoCap()
-	cap.Actio.Disabled = boolp(true)
-	tt.registerCap(cap, nilHandler())
-	tt.start()
-	rid := tt.newRID()
-	tt.writeRequest(t, rid, "echo", json.RawMessage(`{}`), 0)
-	b := tt.readResponse(t, rid)
-	er := tt.errorResult(t, b)
-	if !b.Error || er.Code == nil || *er.Code != CodeCapabilityDisabled {
-		t.Fatalf("want code 102, got %+v", er)
-	}
-	if tt.calls() != 0 {
-		t.Fatalf("the handler ran %d times, want 0", tt.calls())
-	}
-}
-
-func TestRecvCode103RequestorNotAllowed(t *testing.T) {
-	tt := newRecvTest(t, 5*time.Second)
-	cap := echoCap()
-	cap.Actio.AcceptsFrom = []string{"other"}
-	tt.registerCap(cap, nilHandler())
-	tt.start()
-	rid := tt.newRID()
-	tt.writeRequest(t, rid, "echo", json.RawMessage(`{}`), 0)
-	b := tt.readResponse(t, rid)
-	er := tt.errorResult(t, b)
-	if !b.Error || er.Code == nil || *er.Code != CodeRequestorNotAllowed {
-		t.Fatalf("want code 103, got %+v", er)
-	}
-	if tt.calls() != 0 {
-		t.Fatalf("the handler ran %d times, want 0", tt.calls())
-	}
-}
-
-func TestRecvCode105InvalidParameters(t *testing.T) {
-	tt := newRecvTest(t, 5*time.Second)
-	cap := echoCap()
-	cap.Parameters = json.RawMessage(`{"type":"object","required":["text"]}`)
-	tt.registerCap(cap, nilHandler())
-	tt.start()
-	rid := tt.newRID()
-	tt.writeRequest(t, rid, "echo", json.RawMessage(`{}`), 0) // missing "text"
-	b := tt.readResponse(t, rid)
-	er := tt.errorResult(t, b)
-	if !b.Error || er.Code == nil || *er.Code != CodeInvalidParameters {
-		t.Fatalf("want code 105, got %+v", er)
-	}
-	if tt.calls() != 0 {
-		t.Fatalf("the handler ran %d times, want 0", tt.calls())
-	}
-}
-
-func TestRecvCode106NamespaceMismatch(t *testing.T) {
-	tt := newRecvTest(t, 5*time.Second)
-	tt.registerEcho()
-	tt.spec.Namespaces = []*string{strp("ns1")}
-	peer := &Spec{ID: "peer", Namespaces: []*string{strp("ns2")}}
-	tt.r.setPeerSpec(func(id AgentID) *Spec { return peer })
-	tt.start()
-	rid := tt.newRID()
-	tt.writeRequest(t, rid, "echo", json.RawMessage(`{}`), 0)
-	b := tt.readResponse(t, rid)
-	er := tt.errorResult(t, b)
-	if !b.Error || er.Code == nil || *er.Code != CodeNamespaceMismatch {
-		t.Fatalf("want code 106, got %+v", er)
-	}
-	if tt.calls() != 0 {
-		t.Fatalf("the handler ran %d times, want 0", tt.calls())
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			tt := newRecvTest(t, 5*time.Second)
+			row.setup(tt)
+			tt.start()
+			rid := tt.newRID()
+			// The params are {} in every row: in 105 the missing "text" is the refusal.
+			tt.writeRequest(t, rid, row.request, json.RawMessage(`{}`), 0)
+			b := tt.readResponse(t, rid)
+			er := tt.errorResult(t, b)
+			if !b.Error || er.Code == nil || *er.Code != row.want {
+				t.Fatalf("want code %d, got %+v", row.want, er)
+			}
+			if tt.calls() != 0 {
+				t.Fatalf("the handler ran %d times, want 0", tt.calls())
+			}
+		})
 	}
 }
 
@@ -1032,45 +1008,6 @@ func TestRecvStopAnswers300WithinGrace(t *testing.T) {
 	}
 }
 
-func TestRecvStopForceAnswers300(t *testing.T) {
-	tt := newRecvTest(t, 5*time.Second)
-	tt.registerCap(echoCap(), func(ctx context.Context, params json.RawMessage, call *CallContext) (any, error) {
-		<-ctx.Done() // never finishes on its own
-		return nil, ctx.Err()
-	})
-	tt.start()
-	rid := tt.newRID()
-	tt.writeRequest(t, rid, "echo", json.RawMessage(`{}`), 0)
-	tt.waitForBusy(t, 3*time.Second)
-	if err := tt.r.stop(true, 0); err != nil {
-		t.Fatal(err)
-	}
-	tt.waitForInreqLines(t, 1, 3*time.Second) // the stop archives the exchange
-	lines := tt.inreqLines(t)
-	if len(lines) != 1 {
-		t.Fatalf("want one inreq line, got %d", len(lines))
-	}
-	var env ExchangeEnvelopes
-	if err := json.Unmarshal(lines[0].EventData, &env); err != nil {
-		t.Fatal(err)
-	}
-	var res ResponseFile
-	if err := json.Unmarshal(env.Res, &res); err != nil {
-		t.Fatal(err)
-	}
-	var resBody ResponseBody
-	if err := json.Unmarshal(res.Response, &resBody); err != nil {
-		t.Fatal(err)
-	}
-	var er ErrorResult
-	if err := json.Unmarshal(resBody.Result, &er); err != nil {
-		t.Fatal(err)
-	}
-	if !resBody.Error || er.Code == nil || *er.Code != CodeAgentStopping {
-		t.Fatalf("want code 300, got %+v", er)
-	}
-}
-
 // --- the counters under a concurrent read --------------------------------------
 
 func TestRecvBusyAndCapabilityStatusConcurrent(t *testing.T) {
@@ -1128,60 +1065,84 @@ func TestRecvMalformedInboxFileIgnored(t *testing.T) {
 	if b := tt.readResponse(t, rid); b.Error {
 		t.Fatalf("the loop did not keep going: %+v", b)
 	}
+
+	// A schema-invalid <rid>.can.json for a tracked exchange is ignored (D-14): the exchange keeps
+	// running, and the ignored event names the cancellation file and a reason.
+	t.Run("invalid_cancellation_for_tracked_exchange", func(t *testing.T) {
+		tt := newRecvTest(t, 5*time.Second)
+		tt.registerCap(echoCap(), func(ctx context.Context, params json.RawMessage, call *CallContext) (any, error) {
+			<-ctx.Done() // the exchange stays tracked until the stop
+			return nil, ctx.Err()
+		})
+		tt.start()
+		rid := tt.newRID()
+		tt.writeRequest(t, rid, "echo", json.RawMessage(`{}`), 0)
+		tt.waitForBusy(t, 3*time.Second)
+		canPath := filepath.Join(tt.st.folders.inbox, string(rid)+".can.json")
+		// A cancellation envelope whose body lacks the schema's required nonce and name.
+		now := tt.now()
+		raw, err := json.Marshal(CancellationFile{
+			Header:       Header{RID: rid, Src: "peer", Dst: "agent", Datetime: formatISO(now), Type: "can", ActioVersion: ProtocolVersion},
+			Cancellation: json.RawMessage(`{"ts":1}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(canPath, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		tt.hasEvent(t, 3*time.Second, func(e Event) bool {
+			ig, ok := e.(IgnoredEvent)
+			return ok && ig.Path == canPath && ig.Reason != ""
+		})
+		if err := tt.r.stop(true, 0); err != nil {
+			t.Fatal(err)
+		}
+		tt.waitForSettled(t, 5*time.Second)
+	})
 }
 
 // --- lost inbox: the loop stays, the stop settles ---------------------------------
 
-// A lost empty inbox must not crash the loop: 60 runs, no panic, the loss is a LogEvent (D-22),
-// and the stop still settles.
-func TestRecvInboxRemovedEmptyNoCrash(t *testing.T) {
-	for i := 0; i < 60; i++ {
-		tt := newRecvTest(t, 5*time.Second)
-		tt.registerEcho()
-		tt.start()
-		inbox := tt.st.folders.inbox
-		if err := os.Rename(inbox, inbox+".gone"); err != nil {
-			t.Fatal(err)
-		}
-		// The loss is a LogEvent, and the loop is still up (it does not end on a loss).
-		tt.hasEvent(t, 3*time.Second, func(e Event) bool {
-			le, ok := e.(LogEvent)
-			return ok && strings.HasPrefix(le.Message, "watch lost "+inbox+":")
-		})
-		// The loop is alive: a stop runs the settle path and returns.
-		if err := tt.r.stop(true, 0); err != nil {
-			t.Fatalf("run %d: stop after an empty-inbox loss: %v", i, err)
-		}
-		tt.waitForSettled(t, 5*time.Second)
+// A lost inbox must not crash the loop, with or without files in it. Empty: 60 runs. With a junk
+// file: 200 runs, because the scan's failure can win the race with the loss, which once ended in a
+// nil dereference in the loop. Each run: the loss is a LogEvent (D-22), the loop is still up, and
+// the stop still settles. A bounded number of runs, no dependence on the scheduler.
+func TestRecvInboxRemovedNoCrash(t *testing.T) {
+	rows := []struct {
+		name     string
+		junkFile bool // a junk file (not an envelope) in the inbox before the loss
+		runs     int
+	}{
+		{name: "empty", junkFile: false, runs: 60},
+		{name: "with_junk_file", junkFile: true, runs: 200},
 	}
-}
-
-// A lost inbox with files in it must not crash the loop. The scan's failure can win the race with the
-// loss, which once ended in a nil dereference in the loop; a bounded number of runs, a named bound,
-// no dependence on the scheduler.
-const inboxLossFileRuns = 200
-
-func TestRecvInboxRemovedWithFilesNoCrash(t *testing.T) {
-	for i := 0; i < inboxLossFileRuns; i++ {
-		tt := newRecvTest(t, 5*time.Second)
-		tt.registerEcho()
-		tt.start()
-		inbox := tt.st.folders.inbox
-		// Junk that is not an envelope: the loss must not trip on it.
-		if err := os.WriteFile(filepath.Join(inbox, "junk.json"), []byte("not json"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Rename(inbox, inbox+".gone"); err != nil {
-			t.Fatal(err)
-		}
-		tt.hasEvent(t, 3*time.Second, func(e Event) bool {
-			le, ok := e.(LogEvent)
-			return ok && strings.HasPrefix(le.Message, "watch lost "+inbox+":")
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			for i := 0; i < row.runs; i++ {
+				tt := newRecvTest(t, 5*time.Second)
+				tt.registerEcho()
+				tt.start()
+				inbox := tt.st.folders.inbox
+				if row.junkFile {
+					// Junk that is not an envelope: the loss must not trip on it.
+					if err := os.WriteFile(filepath.Join(inbox, "junk.json"), []byte("not json"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.Rename(inbox, inbox+".gone"); err != nil {
+					t.Fatal(err)
+				}
+				tt.hasEvent(t, 3*time.Second, func(e Event) bool {
+					le, ok := e.(LogEvent)
+					return ok && strings.HasPrefix(le.Message, "watch lost "+inbox+":")
+				})
+				if err := tt.r.stop(true, 0); err != nil {
+					t.Fatalf("run %d: stop after an inbox loss: %v", i, err)
+				}
+				tt.waitForSettled(t, 5*time.Second)
+			}
 		})
-		if err := tt.r.stop(true, 0); err != nil {
-			t.Fatalf("run %d: stop after a with-files-inbox loss: %v", i, err)
-		}
-		tt.waitForSettled(t, 5*time.Second)
 	}
 }
 
@@ -1287,21 +1248,25 @@ func TestRecvStopAfterLossSettlesOnce(t *testing.T) {
 func TestRecvDroppedCommandArchivesDropped(t *testing.T) {
 	tt := newRecvTest(t, 5*time.Second)
 	tt.start()
-	rid := tt.newRID()
 	// An unknown command from the listed source: dropped at D4.
-	tt.writeCommand(t, rid, "nosuchcmd", json.RawMessage(`{}`))
-	// The command is archived: its file is deleted and the diarium holds an inreq line.
-	tt.waitForInreqLines(t, 1, 3*time.Second)
+	tt.writeCommand(t, tt.newRID(), "nosuchcmd", json.RawMessage(`{}`))
+	// A standard command from a source the spec does not list: dropped at D0, before the name is
+	// looked at. The name is a standard one, so a missing source check would run it, not drop it.
+	tt.writeCommandFrom(t, tt.newRID(), "gamma", "ping", nil) // ping takes no parameters (null)
+	// Both commands are archived: their files are deleted and the diarium holds one inreq line each.
+	tt.waitForInreqLines(t, 2, 3*time.Second)
 	ins := tt.inreqLines(t)
-	if len(ins) != 1 {
-		t.Fatalf("the inreq diarium has %d lines, want 1 (the dropped command)", len(ins))
+	if len(ins) != 2 {
+		t.Fatalf("the inreq diarium has %d lines, want 2 (the two dropped commands)", len(ins))
 	}
-	var env ExchangeEnvelopes
-	if err := json.Unmarshal(ins[0].EventData, &env); err != nil {
-		t.Fatalf("unmarshal the inreq event_data: %v", err)
-	}
-	if env.FinalStatus != FinalDropped {
-		t.Fatalf("the dropped command has final_status %q, want %q", env.FinalStatus, FinalDropped)
+	for _, line := range ins {
+		var env ExchangeEnvelopes
+		if err := json.Unmarshal(line.EventData, &env); err != nil {
+			t.Fatalf("unmarshal the inreq event_data: %v", err)
+		}
+		if env.FinalStatus != FinalDropped {
+			t.Fatalf("the dropped command has final_status %q, want %q", env.FinalStatus, FinalDropped)
+		}
 	}
 }
 

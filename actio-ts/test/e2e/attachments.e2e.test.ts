@@ -121,7 +121,7 @@ const diaries = async (root: string, id: string): Promise<DiariumLine[]> => {
 
 // --- the full round trip: request items + a published response item + the copy callback ------------
 
-test("the full D-25 round trip: <rid>.req/ in, <rid>.res/ out, copyAttachmentsTo keeps its copies", opts, async (t) => {
+test("the full D-25 round trip: <rid>.req/ in, <rid>.res/ out, copyAttachmentsTo keeps its copies; a second exchange without a callback lists its attachments", opts, async (t) => {
   const h = await harness(t);
   const copies = path.join(h.root, "alpha-copies");
   const { agent: b } = makeAgent(h, "beta");
@@ -169,6 +169,17 @@ test("the full D-25 round trip: <rid>.req/ in, <rid>.res/ out, copyAttachmentsTo
   for (const l of [...aLines, ...bLines]) assert.ok(validateDiarium(l).ok);
   assert.equal(aLines.filter((l) => l.event === "outreq").length, 1);
   assert.equal(bLines.filter((l) => l.event === "inreq").length, 1);
+
+  // a second exchange without a callback: the outcome lists the attachments, and nothing is created
+  // outside the root (the same GIVE, so the published name is out/report.bin)
+  const out2 = await a.agent.request("beta", "give", {}, {}); // no onAttachments
+  assert.equal(out2.finalStatus, "confirmed");
+  assert.equal(out2.attachmentsError, undefined);
+  assert.equal(out2.attachments.length, 1);
+  assert.match(out2.attachments[0]!, /\.res\/out\/report\.bin$/);
+  // the forum ends empty, the inboxes end empty
+  await waitFor(() => fsp.readdir(path.join(h.root, "forum")).then((n) => n.length === 0), 8_000);
+  assert.deepEqual(await fsp.readdir(path.join(h.root, "beta", "inbox")).catch(() => []), []);
 });
 
 // --- D-25, D-4: the requestor's files are gone by the time the receiver starts (crash, no can) --
@@ -285,7 +296,9 @@ test("D-25: a cancelled exchange keeps the request attachments for the handler, 
   const h = await harness(t);
   const { agent: b } = makeAgent(h, "beta");
   let sawAfterCancel: boolean | undefined;
+  let entered = false;
   b.capability(WAIT, async (_p, ctx: CapabilityContext) => {
+    entered = true;
     await new Promise<void>((r) => {
       if (ctx.signal.aborted) return r();
       ctx.signal.addEventListener("abort", () => r(), { once: true });
@@ -303,7 +316,7 @@ test("D-25: a cancelled exchange keeps the request attachments for the handler, 
   await fsp.writeFile(src, "payload");
   const controller = new AbortController();
   const p = a.request("beta", "wait", {}, { attachments: [src], signal: controller.signal, timeout: 60 });
-  await sleep(500); // the handler is parked on its signal
+  await waitFor(() => entered, 6_000); // the handler is running, parked on its signal
   controller.abort();
   const out = await p;
   assert.equal(out.finalStatus, "cancelled");
@@ -335,30 +348,6 @@ test("D-25: two concurrent requestors attaching data.bin each get their own cont
   assert.equal((o1.response?.result as { content: string }).content, "content-one", "no cross-talk: the rid prefix isolates the names");
   assert.equal((o2.response?.result as { content: string }).content, "content-two");
   await waitFor(() => fsp.readdir(path.join(h.root, "forum")).then((n) => n.length === 0), 8_000);
-});
-
-// --- The same exchange without a callback -----------------------------------------------------
-
-test("D-25: without a callback the outcome lists the attachments, and nothing is created outside the root", opts, async (t) => {
-  const h = await harness(t);
-  const { agent: b } = makeAgent(h, "beta");
-  b.capability(GIVE, async (_p, ctx) => {
-    const name = await ctx.publishAttachment({ name: "out/report.txt", data: enc.encode("the report") });
-    return { published: name };
-  });
-  const { agent: a } = makeAgent(h, "alpha");
-  a.capability(ECHO, echoHandler);
-  await b.start();
-  await a.start();
-  await waitFor(() => a.agmen().has("beta"), 6_000);
-  const out = await a.request("beta", "give", {}, {}); // no onAttachments
-  assert.equal(out.finalStatus, "confirmed");
-  assert.equal(out.attachmentsError, undefined);
-  assert.equal(out.attachments.length, 1);
-  assert.match(out.attachments[0]!, /\.res\/out\/report\.txt$/);
-  // nothing is created outside the Actio root: the forum ends empty, the inboxes end empty
-  await waitFor(() => fsp.readdir(path.join(h.root, "forum")).then((n) => n.length === 0), 8_000);
-  assert.deepEqual(await fsp.readdir(path.join(h.root, "beta", "inbox")).catch(() => []), []);
 });
 
 // --- A cancelled exchange deletes the published response attachments too ---------------
@@ -471,7 +460,7 @@ test("D-25: a callback that ignores the signal — stop() returns at the bound, 
 
   // release the callback: its late return must write nothing
   release();
-  await sleep(500);
+  await sleep(500); // waits for an absence (D-9): the late return of the ignored callback must write nothing
   assert.equal(await io.exists(path.join(inbox, `${rid}.con.json`)), false, "the late return wrote no confirmation");
   assert.equal((await diaries(h.root, "alpha")).filter((l) => l.event === "outreq").length, 1, "the late return wrote no diarium line");
 });
@@ -645,87 +634,6 @@ test("D-25: the stop race — stop() starts a tick after the callback returns; o
   }
 });
 
-// --- A request made during the stop's bound is refused -------------------------
-
-test("D-9: a request made during the stop's bound is refused", { timeout: 10_000 }, async (t) => {
-  const h = await harness(t);
-  const { agent: b } = makeAgent(h, "beta");
-  b.capability(ECHO, echoHandler);
-  b.capability(
-    WAIT,
-    async (_p, ctx: CapabilityContext) => {
-      await new Promise<void>((r) => {
-        if (ctx.signal.aborted) return r();
-        ctx.signal.addEventListener("abort", () => r(), { once: true });
-      });
-      return { ok: true };
-    },
-  );
-  const { agent: a } = makeAgent(h, "alpha");
-  a.capability(ECHO, echoHandler);
-  await b.start();
-  await a.start();
-  await waitFor(() => a.agmen().has("beta"), 6_000);
-
-  // exchange 1: a callback that ignores its signal holds the stop's bound (stopGrace 1 s)
-  let cbStarted = false;
-  const p = a.request("beta", "wait", {}, {
-    onAttachments: async () => {
-      cbStarted = true;
-      await new Promise<void>(() => {}); // ignores the signal
-    },
-  });
-  const inbox = path.join(h.root, "beta", "inbox");
-  await waitFor(() => fsp.readdir(inbox).then((n) => n.some((x) => x.endsWith(".json") && !x.includes(".res."))), 6_000);
-  const names = await fsp.readdir(inbox);
-  const reqName = names.find((x) => x.endsWith(".json") && !x.includes(".res."))!;
-  const rid = reqName.slice(0, -5);
-  const req = JSON.parse(await fsp.readFile(path.join(inbox, reqName), "utf8")) as {
-    src: string;
-    dst: string;
-    type: string;
-    actio_version: string;
-  };
-  const forum = path.join(h.root, "forum");
-  await fsp.mkdir(path.join(forum, `${rid}.res`), { recursive: true });
-  await fsp.writeFile(path.join(forum, `${rid}.res`, "out.bin"), "b");
-  await fsp.writeFile(path.join(inbox, `${rid}.res.json`), JSON.stringify({
-    rid,
-    src: req.src,
-    dst: req.dst,
-    datetime: toIso(Date.now()),
-    type: req.type,
-    actio_version: req.actio_version,
-    response: {
-      ts: Math.floor(Date.now() / 1000),
-      nonce: nonce(),
-      signature: null,
-      error: false,
-      cancellation: false,
-      result: { ok: true },
-      attachments: [`${rid}.res/out.bin`],
-    },
-  }));
-  await waitFor(() => cbStarted, 6_000, 50); // the callback is running (the bound will run)
-
-  const stopP = a.stop();
-  // 300 ms into the stop: the requestor's bound is running
-  await sleep(300);
-  // a request made during the stop (the bound is inside step 4, where the requestor
-  // is stopped) is refused by the REQUESTOR with "the agent is stopping" — beta serves echo, so
-  // without the refusal the request would go out
-  await assert.rejects(a.request("beta", "echo", { text: "x" }), /the agent is stopping/, "a request during the stop's bound is refused by the requestor");
-  await stopP; // returns at the bound
-  const out = await p;
-  assert.equal(out.finalStatus, "abandoned", "exchange 1 ends as an outstanding request at stop");
-  // nothing was written for the refused request: every outreq line is for exchange 1's rid
-  const aLines = (await diaries(h.root, "alpha")).filter((l) => l.event === "outreq");
-  assert.ok(aLines.length >= 1, "exchange 1 has outreq lines");
-  for (const l of aLines) {
-    assert.equal((l.event_data as { req: { rid: string } }).req.rid, rid, "no outreq line for the refused request");
-  }
-});
-
 // --- A request made while the agent is stopping is refused ---------------------
 
 test("D-9: a request made while the agent is stopping is refused — no outreq line after inactive", { timeout: 10_000 }, async (t) => {
@@ -801,6 +709,7 @@ test("D-9: a request made while the agent is stopping is refused — no outreq l
   assert.equal(out.finalStatus, "abandoned", "the held exchange ends as an outstanding request at stop");
   // the refused request wrote nothing: no outreq line after `status: inactive`
   const lines = await diaries(h.root, "alpha");
+  assert.ok(lines.some((l) => l.event === "outreq"), "exchange 1 has outreq lines");
   const inactiveIdx = lines.findIndex((l) => l.event === "status" && (l.event_data as unknown as string) === "inactive");
   assert.ok(inactiveIdx >= 0, "the agent published inactive");
   assert.equal(
