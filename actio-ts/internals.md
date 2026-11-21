@@ -79,9 +79,8 @@ is not running, so a failed `start()` leaves nothing armed.
 
 **stop** (`stop()`, idempotent, D-9). Every step after step 2 is guarded: a failure is logged as
 `stop: <step> failed: ...` and the next step still runs.
-1. Heartbeat and pending scan off; a heartbeat tick already in flight is awaited, so its status
-   write lands before C1's and no late beat can overwrite `inactive` (after `stop()` returns the
-   agent writes nothing more).
+1. Heartbeat and pending scan off; a heartbeat tick already in flight is awaited (the heartbeat
+   handle's `drained()`), so its write lands before C1's.
 2. Grace wait: poll (10 ms steps, at most `stopGrace`) until no handler is `working`. `force: true` skips only
    this wait. The requestor is still open here: a handler may issue a request and get its answer.
 3. `receiver.stop()`: close the inbox watcher; every accepted, unanswered request gets one error response with
@@ -94,7 +93,10 @@ is not running, so a failed `start()` leaves nothing armed.
    attachments callback gets its deadline signal fired; in-flight completions get at most `stopGrace`; what is
    still unowned afterwards is abandoned; committed completions are awaited to the end (file I/O only). After
    `stop()` returns the agent writes nothing more.
-5. C1: `status.json` -> `inactive` and its diarium event, then the delayed announce, then `sync.flush()`.
+5. C1: every status write so far is drained first (the writes are serialized on a chain — beats, the
+   busy/idle changes, a D-22 error — and the stop awaits the chain), then `status.json` -> `inactive` and
+   its diarium event, so no status write lands after the `inactive` write or after the stop; then the
+   delayed announce, then `sync.flush()`.
    C2: close the nuntium watcher, drop view and bookkeeping, `sync.close()`.
 
 **restart** (D-10). The receiver archives the command, then `stop({ force })`, then waits `delay` seconds

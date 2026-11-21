@@ -361,9 +361,12 @@ export class ActioAgent {
         stepFailed("requestor.stop()", err);
       }
     }
-    // (5) C1: status first …
+    // (5) C1: the status writes so far are drained first — the chain holds every status write
+    // enqueued before this point (beats, busy/idle changes, a D-22 error) — so `inactive` is the
+    // last status write on disk (D-9: after stop() the agent writes nothing more).
+    await this.statusChain;
     await this.setStatus("inactive");
-    await this.reannounceAfterDelay(`agent ${this.options.id} is inactive`); // … then, delayed, the announce
+    await this.reannounceAfterDelay(`agent ${this.options.id} is inactive`); // the announce comes after the status, delayed (rule 2)
     try {
       await this.sync.flush(); // before C1 completes: the last writes must reach the shared tree
     } catch (err) {
@@ -468,10 +471,25 @@ export class ActioAgent {
     for (const entry of found.ignored) this.emit({ event: "ignored", path: entry.path, reason: entry.reason });
   }
 
+  /** The status writes are serialized: each waits for the previous one, so the last write enqueued
+   * is the last one on disk. The stop awaits the chain before C1, so no status write can land after
+   * the `inactive` write — or after the stop (D-9: after stop() the agent writes nothing more). The
+   * chain continues past a failed write: the failure is its caller's to log. */
+  private statusChain: Promise<void> = Promise.resolve();
+
+  private queueStatus(write: () => Promise<void>): Promise<void> {
+    const run = this.statusChain.then(write, write); // a failed predecessor does not skip this one
+    this.statusChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
   /** Heartbeat tick (rule 3): the same state, a fresh `datetime`, live `capability_status`. Never rejects. */
   private async beat(): Promise<void> {
     try {
-      await publishStatus(this.folders.agent, this.statusFor(this.current));
+      await this.queueStatus(() => publishStatus(this.folders.agent, this.statusFor(this.current)));
     } catch (err) {
       this.emit({ event: "log", message: `heartbeat: ${why(err)}` });
     }
@@ -493,8 +511,10 @@ export class ActioAgent {
     if (state === this.current) return;
     this.current = state; // set before the first await: concurrent hooks must not publish it twice
     try {
-      await publishStatus(this.folders.agent, this.statusFor(state));
-      await diarium.append(this.folders.agent, diarium.statusEvent(this.options.id, this.now(), state));
+      await this.queueStatus(async () => {
+        await publishStatus(this.folders.agent, this.statusFor(state));
+        await diarium.append(this.folders.agent, diarium.statusEvent(this.options.id, this.now(), state));
+      });
     } catch (err) {
       this.emit({ event: "log", message: `status "${state}": ${why(err)}` }); // the state stays as chosen
       return;
