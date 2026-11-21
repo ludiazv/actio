@@ -31,5 +31,7 @@ steps:
   - diarium:
       agent: rx
       match: {event: inreq, event_data.final_status: confirmed, event_data.req.request.parameters: {text: provider}}
-  # The debounced flush reached each side's own fake binary (bounded by within).
+  # The debounced flush reached each side's own fake binary (bounded by within). The CLI flushed
+  # and closed its provider before it returned (D-21), so the CLI-side fake logged too.
   - json: {file: flush-rx.json, expect: {flushed: true}, within: 10}
+  - json: {file: flush-cli.json, expect: {flushed: true}, within: 10}
