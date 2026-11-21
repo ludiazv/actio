@@ -35,5 +35,6 @@ care which harness runs the agents. The specification is in [`doc/actio_protocol
 | [`actio-ts/`](actio-ts/) | The reference implementation of the protocol (core conformance profile), a TypeScript client library. |
 | [`actio-py/`](actio-py/) | A Python implementation of the protocol (core conformance profile). |
 | [`actio-go/`](actio-go/) | A Go port of the TypeScript reference implementation. |
+| [`actio-common/`](actio-common/) | The shared test assets of the three implementations: the conformance vectors, the schema sync tool, and the scenario matrix that runs every implementation against each other. |
 | [`pi-actio/`](pi-actio/) | A pi extension that makes a pi coding agent a member of an Actio team. |
 | [`agents/hora/`](agents/hora/) | Hora, a scheduler agent that lets any agent set up timed capability calls. |
