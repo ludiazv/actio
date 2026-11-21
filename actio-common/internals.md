@@ -436,8 +436,9 @@ request written earlier, use `json` on `<inbox>/{<rid>}.res.json` with `valid: r
 
 **`writeFile`**: write a file under the root (atomically; creates folders). Fields: `path` (required),
 exactly one of `text` (verbatim) or `json` (serialised), `valid` (a schema kind that `json` must satisfy
-before it is written: `spec`, `status`, `announce`, ...). Use it for malformed files and for the files of
-a requestor that is not an agent.
+before it is written: `spec`, `status`, `announce`, ...), `mode` (octal string such as `"0755"`, applied
+after the write; use it for a fake executable, for example a `mutagen` script handed to an agent with
+`ACTIO_MUTAGEN_BIN`). Use it for malformed files and for the files of a requestor that is not an agent.
 
 ```yaml
 - writeFile: {path: junk/spec.json, text: "{ not json "}

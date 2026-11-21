@@ -26,10 +26,10 @@ steps:
         response.result: {text: hi}
       within: 30
 
-  # The text output prints the same status line in all three CLIs. A new call, so a new rid.
+  # The text output prints the same status line and the compact result line in all three CLIs. A new call, so a new rid.
   - cli:
       args: [call, cli, rx, echo, '{"text":"again"}', --timeout, "10"]
-      stdout: ["finalStatus: confirmed"]
+      stdout: ["finalStatus: confirmed", 'result: {"text":"again"}']
 
   # The requestor archives an `outreq` and the receiver an `inreq` event; both end `confirmed`.
   # The receiver archives only after it sees the confirmation, so the step polls up to its bound.

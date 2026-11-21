@@ -1,0 +1,38 @@
+# call-private-refused-103: the requestor's CLI calls `private`, which accepts only a source named
+# `nobody`. The receiver refuses the call with error 103, the exchange is confirmed, and the receiver
+# archives the refusal as confirmed. The CLI exits 0 because an answer arrived.
+#
+# Kind "pair": $requestor supplies the CLI, $receiver supplies the echo agent (9 cells).
+# Replaces the Python suite's two private-rejection checks (TS CLI and Python CLI calling `private`)
+# and the Go suite's two `private` checks (looking for code 103 in the output).
+name: call-private-refused-103
+about: A call to private from a source it does not accept is answered with error 103; the exchange is confirmed and archived as confirmed.
+kind: pair
+
+agents:
+  rx: {}
+
+steps:
+  # JSON form: the refusal is an error answer with code 103. The message is not asserted (the docs
+  # give the code only for this row).
+  - cli:
+      args: [--json, call, cli, rx, private, '{}', --timeout, "10"]
+      exit: 0
+      json:
+        finalStatus: confirmed
+        response.error: true
+        response.result.code: 103
+      within: 30
+
+  # Text form: the same answer as `error: 103 ...`.
+  - cli:
+      args: [call, cli, rx, private, '{}', --timeout, "10"]
+      exit: 0
+      stdout: ['finalStatus: confirmed', 'error: 103 ']
+
+  # The refusal is an answered exchange: the receiver archives its inreq as confirmed.
+  - diarium:
+      agent: rx
+      match: {event: inreq, event_data.final_status: confirmed, event_data.req.request.name: private}
+      count: 2
+      within: 10

@@ -1,0 +1,67 @@
+# call-sleep-timeout-cancels: the requestor's CLI calls `sleep` for 20 s with a 2 s timeout. The CLI
+# cancels the request, the receiver ends its sleep early and answers with a cancellation response, and
+# both diaria archive the exchange as cancelled. The CLI exits 0 because a response arrived. A plain
+# echo afterwards shows the receiver is still serving.
+#
+# Kind "pair": $requestor supplies the CLI, $receiver supplies the echo agent (9 cells).
+# Replaces the Python suite's two timeout checks (TS CLI and Python CLI calling `sleep`) and the Go
+# suite's two sleep checks (looking for "cancel" in the output). It asserts more than those: the final
+# status, the cancellation flag, both diaria, and that the sleep really ended early.
+name: call-sleep-timeout-cancels
+about: A call to sleep that outlasts its timeout ends cancelled on the requestor side, the receiver archives it as cancelled, the sleep ends early, and the receiver still answers afterwards.
+kind: pair
+
+agents:
+  rx: {}
+
+steps:
+  # The call: 20 s of sleeping and 2 s of patience. The timeout is 2 s and not 1 s because a timeout of
+  # 1 s is rejected with 108 (request_expired) about one call in twenty, when a second ticks between the
+  # request's timestamp and the receiver's clock.
+  - mark: {as: before}
+  - cli:
+      args: [--json, call, cli, rx, sleep, '{"seconds":20}', --timeout, "2"]
+      exit: 0
+      json:
+        finalStatus: cancelled
+        response.cancellation: true
+      within: 20
+
+  # Far below the 20 s of the sleep: the receiver's sleep ended early on the cancellation.
+  - elapsed: {since: before, atMost: 8}
+
+  # Text form: the same outcome, as `finalStatus: cancelled` and `cancellation: true`.
+  - cli:
+      args: [call, cli, rx, sleep, '{"seconds":20}', --timeout, "2"]
+      exit: 0
+      stdout: ["finalStatus: cancelled", "cancellation: true"]
+      within: 20
+
+  # Both diaria archive the two exchanges as cancelled. The receiver archives after the CLI's
+  # confirmation (or the cancellation), so each step polls up to its bound.
+  - diarium:
+      agent: cli
+      match: {event: outreq, event_data.final_status: cancelled}
+      count: 2
+      within: 10
+  - diarium:
+      agent: rx
+      match: {event: inreq, event_data.final_status: cancelled, event_data.req.request.name: sleep}
+      count: 2
+      within: 10
+
+  # The sleep slot is free again once the cancelled sleeps ended.
+  - json:
+      file: rx/status.json
+      expect: {"capability_status[name=sleep].running": 0}
+      within: 5
+
+  # The receiver still answers: an echo after the cancellations is confirmed.
+  - cli:
+      args: [call, cli, rx, echo, '{"text":"still here"}', --timeout, "10"]
+      exit: 0
+      stdout: ["finalStatus: confirmed"]
+      within: 30
+
+  - files: {dir: rx/inbox, equals: []}
+  - validateTree: {}

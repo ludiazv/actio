@@ -1,0 +1,38 @@
+# call-fail-code-1000: the requestor's CLI calls the receiver's `fail` capability. The answer is an
+# error (not a transport failure): code 1000 with the message of the reference example, the exchange
+# ends `confirmed`, and the receiver archives it as confirmed. The CLI exits 0 because an answer arrived.
+#
+# Kind "pair": $requestor supplies the CLI, $receiver supplies the echo agent (9 cells).
+# Replaces the Python suite's two error-code checks (TS CLI and Python CLI calling `fail`) and the Go
+# suite's two `fail` checks (Go CLI and TS CLI calling `fail`, looking for code 1000 in the output).
+name: call-fail-code-1000
+about: A call to fail is answered with error code 1000 and its message; the exchange is confirmed and archived as confirmed.
+kind: pair
+
+agents:
+  rx: {}
+
+steps:
+  # JSON form: the fields every CLI prints. An error answer is still an answer, so the exit is 0.
+  - cli:
+      args: [--json, call, cli, rx, fail, '{}', --timeout, "10"]
+      exit: 0
+      json:
+        finalStatus: confirmed
+        response.error: true
+        response.result.code: 1000
+        response.result.msg: "fail: requested failure"
+      within: 30
+
+  # Text form: the error line is `error: <code> <msg as JSON>`.
+  - cli:
+      args: [call, cli, rx, fail, '{}', --timeout, "10"]
+      exit: 0
+      stdout: ['finalStatus: confirmed', 'error: 1000 "fail: requested failure"']
+
+  # The receiver archived both exchanges as confirmed (the archive waits for the confirmation).
+  - diarium:
+      agent: rx
+      match: {event: inreq, event_data.final_status: confirmed, event_data.req.request.name: fail}
+      count: 2
+      within: 10

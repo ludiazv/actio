@@ -225,11 +225,12 @@ const exchange = {
 };
 
 const writeFile = {
-  fields: ["path", "text", "json", "valid"], required: ["path"],
+  fields: ["path", "text", "json", "valid", "mode"], required: ["path"],
   async run(a, cx) {
     if ((a.text === undefined) === (a.json === undefined)) throw new StepError(`writeFile needs exactly one of "text" or "json"`);
     if (a.valid) { const v = violation(a.valid, a.json); if (v) throw new StepError(`the file to write violates ${a.valid}.schema.json: ${v}`); }
     await writeAtomic(at(cx, a.path), a.text ?? a.json, cx.scratch);
+    if (a.mode !== undefined) await fsp.chmod(at(cx, a.path), parseInt(String(a.mode), 8));
   },
 };
 

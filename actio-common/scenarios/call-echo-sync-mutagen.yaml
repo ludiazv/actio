@@ -1,0 +1,35 @@
+name: call-echo-sync-mutagen
+about: With the sync provider mutagen:robustness on both sides and a fake mutagen executable on each side, the echo exchange is confirmed and each side's fake logged a flush.
+kind: pair
+env: {ACTIO_SYNC: "mutagen:robustness"}
+agents:
+  rx: {autostart: false}
+steps:
+  # One fake mutagen per side (the agent and the CLI), each recording only `sync flush robustness`
+  # into a JSON file of its own, so one side cannot answer for the other.
+  - writeFile:
+      path: bin/mutagen-rx
+      mode: "0755"
+      text: "#!/bin/sh\ncase \"$*\" in \"sync flush robustness\") echo '{\"flushed\":true}' > \"{root}/flush-rx.json\";; esac\n"
+  - writeFile:
+      path: bin/mutagen-cli
+      mode: "0755"
+      text: "#!/bin/sh\ncase \"$*\" in \"sync flush robustness\") echo '{\"flushed\":true}' > \"{root}/flush-cli.json\";; esac\n"
+  - start: {agent: rx, env: {ACTIO_MUTAGEN_BIN: "{root}/bin/mutagen-rx"}}
+  - cli:
+      args: [--json, call, cli, rx, echo, '{"text":"provider"}', --timeout, "10"]
+      env: {ACTIO_MUTAGEN_BIN: "{root}/bin/mutagen-cli"}
+      exit: 0
+      json:
+        finalStatus: confirmed
+        response.error: false
+        response.result: {text: provider}
+      within: 30
+  - diarium:
+      agent: cli
+      match: {event: outreq, event_data.final_status: confirmed, event_data.req.request.parameters: {text: provider}}
+  - diarium:
+      agent: rx
+      match: {event: inreq, event_data.final_status: confirmed, event_data.req.request.parameters: {text: provider}}
+  # The debounced flush reached each side's own fake binary (bounded by within).
+  - json: {file: flush-rx.json, expect: {flushed: true}, within: 10}

@@ -1,0 +1,37 @@
+# call-echo-sync-none: the echo exchange with the sync provider `none` set on both sides (the agent and
+# the CLI), through the scenario's environment. The answer is echoed, the exchange is confirmed, and both
+# diaria archive it as confirmed.
+#
+# Kind "pair": $requestor supplies the CLI, $receiver supplies the echo agent (9 cells).
+# Replaces the Python suite's `none` sync-provider check (its echo, run with
+# ACTIO_SYNC set to the same provider on both sides).
+name: call-echo-sync-none
+about: With the sync provider none on both sides, the echo exchange is confirmed, echoes its text, and both diaria archive it as confirmed.
+kind: pair
+env: {ACTIO_SYNC: "none"}
+
+agents:
+  rx: {}
+
+steps:
+  - cli:
+      args: [--json, call, cli, rx, echo, '{"text":"provider"}', --timeout, "10"]
+      exit: 0
+      json:
+        finalStatus: confirmed
+        response.error: false
+        response.result: {text: provider}
+      within: 30
+  - cli:
+      args: [call, cli, rx, echo, '{"text":"provider"}', --timeout, "10"]
+      exit: 0
+      stdout: ['finalStatus: confirmed', 'result: {"text":"provider"}']
+      within: 30
+  - diarium:
+      agent: cli
+      match: {event: outreq, event_data.final_status: confirmed, event_data.req.request.parameters: {text: provider}}
+      within: 10
+  - diarium:
+      agent: rx
+      match: {event: inreq, event_data.final_status: confirmed, event_data.req.request.parameters: {text: provider}}
+      within: 10

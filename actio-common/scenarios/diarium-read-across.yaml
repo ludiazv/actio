@@ -1,0 +1,68 @@
+# diarium-read-across: after one echo exchange, the requestor's CLI reads the receiver's diarium. Every
+# line parses (the CLI's own validator reads the same file), an `inreq` record of the confirmed exchange
+# is among the lines, and no line is an `ignored` placeholder (a line that a reader cannot interpret).
+#
+# Kind "files": the receiver's echo agent writes its diarium; the requestor's CLI reads it.
+# Replaces the Python suite's diarium check (each CLI reads the other side's diarium and finds an inreq)
+# and the Go suite's two diarium reads (the Go reader over the TS diarium, and the TS CLI over the Go
+# diarium, which must print something).
+name: diarium-read-across
+about: The requestor CLI reads the receiver diarium; its lines all validate, it prints a confirmed inreq record, and no line is an ignored placeholder.
+kind: files
+
+agents:
+  rx: {commanders: [cli]}
+
+steps:
+  # The announce is written after `idle`: wait for it before anything reads the agent's files.
+  - json: {file: nuntium/rx.n.json, valid: announce}
+
+  # One exchange, so the receiver's diarium has an archived inreq.
+  - cli:
+      args: [call, cli, rx, echo, '{"text":"diarium row"}', --timeout, "10"]
+      exit: 0
+      stdout: ["finalStatus: confirmed"]
+      within: 30
+  - diarium:
+      agent: rx
+      match: {event: inreq, event_data.final_status: confirmed}
+      within: 10
+
+  # Every line parses: the requestor's validator reads the receiver's diarium line by line.
+  - cli:
+      args: [validate, "{root}/rx/diarium.jsonl"]
+      exit: 0
+      stdout: ["OK diarium ("]
+
+  # JSON form of the CLI's diarium read: the inreq record of the exchange is printed, confirmed.
+  - cli:
+      args: [--json, diarium, rx, -n, "200"]
+      exit: 0
+      stdout: ['"event": "inreq"', '"final_status": "confirmed"']
+      within: 30
+
+  # The last line as the CLI prints it is one JSON document (a line that did not parse is printed raw).
+  - cli:
+      args: [--json, diarium, rx, -n, "1"]
+      exit: 0
+      json: {id: {$exists: true}, event: {$exists: true}, event_data: {$exists: true}}
+      within: 30
+  - cli:
+      args: [diarium, rx, -n, "1"]
+      exit: 0
+      json: {id: {$exists: true}, event: {$exists: true}, event_data: {$exists: true}}
+      within: 30
+
+  # Text form: the same record, as written by the receiver.
+  - cli:
+      args: [diarium, rx, -n, "200"]
+      exit: 0
+      stdout: ["inreq"]
+      within: 30
+
+  # No line is an `ignored` placeholder. The snapshot is taken after the confirmed inreq was read, when
+  # the receiver has written the lines of the exchange; a count of 0 is checked at once.
+  - diarium:
+      agent: rx
+      match: {event: ignored}
+      count: 0
