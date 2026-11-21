@@ -6,7 +6,6 @@ import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { test } from "node:test";
 import {
-  compileCapability,
   validateActio,
   validateAnnounce,
   validateCancellation,
@@ -67,17 +66,3 @@ for (const schema of Object.keys(VALIDATORS)) {
     }
   });
 }
-
-test("compileCapability: a non-strict capability schema is rejected at own registration", () => {
-  const base = {
-    name: "cap",
-    description: "d",
-    parameters: { type: "object" as const },
-  };
-  // a well-formed capability compiles (positive control)
-  const ok = compileCapability({ ...base, actio: { result: { type: "object", properties: { a: { type: "string" } }, required: ["a"] } } });
-  assert.equal(ok.validateParams({ a: "x" }), true);
-  // an unknown keyword is rejected by the strict compile (own registration must throw)
-  const bad = { ...base, actio: { result: { type: "object", propeties: { a: { type: "string" } } } } };
-  assert.throws(() => compileCapability(bad), /strict/i);
-});

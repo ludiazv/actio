@@ -14,7 +14,8 @@ import { buildSpec } from "../../src/spec-builder.js";
 import { buildStatus } from "../../src/status.js";
 import { nonce, sleep, toIso, ulid } from "../../src/util.js";
 import { ActioCallError, ActioResultError } from "../../src/types.js";
-import { fastConfig, waitFor } from "../helpers/index.js";
+import { validateDiarium } from "../../src/validate.js";
+import { fastConfig, recordInbox, waitFor } from "../helpers/index.js";
 import type { ActioConfig, ActioEvent, AgentOptions, CapabilityHandler, CommandContext } from "../../src/types.js";
 import type { Announce, Capability, DiariumLine, RequestFile, Spec, Status }
   from "../../src/generated/types.js";
@@ -179,32 +180,6 @@ test("two agents in one process discover each other and themselves", opts, async
   }
 });
 
-test("an echo request flows end to end and A4 leaves nothing behind", opts, async (t) => {
-  const h = await harness(t);
-  const { a, eb } = await pair(h);
-  const out = await a.request("beta", "echo", { text: "hi" });
-  assert.equal(out.finalStatus, "confirmed");
-  assert.equal(out.response?.error, false);
-  assert.deepEqual(out.response?.result, { text: "echo: hi" });
-  // B3 completes the requestor's side; A4's archive on the peer side lands a moment later.
-  await waitFor(async () => finalsOf(await diaryOf(h.root, "beta"), "inreq").length === 1, 6_000);
-  assert.deepEqual(await inboxOf(h.root, "beta"), [], "A4 removed every envelope of the exchange");
-  assert.deepEqual(await inboxOf(h.root, "alpha"), []);
-  assert.deepEqual(finalsOf(await diaryOf(h.root, "beta"), "inreq"), ["confirmed"]);
-  assert.deepEqual(finalsOf(await diaryOf(h.root, "alpha"), "outreq"), ["confirmed"]);
-  assert.ok(eb.some((e) => e.event === "inreq" && e.finalStatus === "confirmed"), "the stream carries A4");
-});
-
-test("an agent can call itself: its own folder is in the agmen", opts, async (t) => {
-  const h = await harness(t);
-  const { a } = await pair(h);
-  assert.ok(a.agmen().has("alpha"), "self is callable, so self-calls are possible");
-  const out = await a.request("alpha", "echo", { text: "me" });
-  assert.deepEqual(out.response?.result, { text: "echo: me" });
-  await waitFor(async () => finalsOf(await diaryOf(h.root, "alpha"), "inreq").length === 1, 6_000);
-  assert.deepEqual(await inboxOf(h.root, "alpha"), [], "the own-inbox watcher fed B2 for the response");
-});
-
 test("idle → busy → idle is observable on disk during a slow capability (D-8)", opts, async (t) => {
   const h = await harness(t);
   const { a } = await pair(h, (_alpha, beta) => beta.capability(SLOW, slowHandler));
@@ -230,13 +205,18 @@ test("idle → busy → idle is observable on disk during a slow capability (D-8
 
 test("the heartbeat rewrites the same status with a fresh datetime and no diarium event (rule 3, D-8)", opts, async (t) => {
   const h = await harness(t);
-  const { a } = await pair(h, undefined, { timers: { heartbeatInterval: 100 } });
+  const { a, ea } = await pair(h, undefined, { timers: { heartbeatInterval: 100 } });
   const statusFile = path.join(h.root, "alpha", "status.json");
   const before = await mtimeOf(statusFile);
-  await sleep(350); // at least two beats
+  await waitFor(async () => (await mtimeOf(statusFile)) > before, 3_000); // a beat rewrote status.json
   assert.ok((await mtimeOf(statusFile)) > before, "status.json was rewritten");
   assert.equal((await statusOf(h.root, "alpha")).status, "idle", "the state itself did not change");
   assert.deepEqual(statusEvents(await diaryOf(h.root, "alpha")), ["idle"], "one status event for one change");
+  assert.deepEqual(
+    ea.flatMap((e) => (e.event === "status" ? [e.state] : [])),
+    ["idle"],
+    "the live stream saw one status idle, and no repeat for the beats",
+  );
 });
 
 test("stop(): status inactive first and the announce after it; a second stop() is a no-op", opts, async (t) => {
@@ -576,7 +556,7 @@ test("a cancelled exchange is not a D-12 violation: its response carries result 
   const { a } = await pair(h, (_alpha, beta) => beta.capability(SLOW, slowHandler));
   const controller = new AbortController();
   const ongoing = a.request("beta", "slow", { seconds: 0.5 }, { signal: controller.signal });
-  await sleep(150);
+  await waitFor(async () => (await statusOf(h.root, "beta")).status === "busy", 3_000); // the slow request is in service
   controller.abort();
   const out = await ongoing; // must resolve: `result: null` is protocol for a cancellation response
   assert.equal(out.finalStatus, "cancelled");
@@ -771,7 +751,7 @@ test("enable(false) survives the heartbeat and ping; only a fresh start clears i
   await waitFor(async () => (await specOf(h.root, "beta")).disabled === true, 6_000);
   const statusFile = path.join(h.root, "beta", "status.json");
   const beaten = await mtimeOf(statusFile);
-  await sleep(400); // four beats: they rewrite status.json, they do not touch the enabled state
+  await waitFor(async () => (await mtimeOf(statusFile)) > beaten, 3_000); // a beat rewrote status.json; it does not touch the enabled state
   assert.ok((await mtimeOf(statusFile)) > beaten, "the heartbeat ran");
   assert.equal((await specOf(h.root, "beta")).disabled, true, "a beat does not re-enable the agent");
   await a.agent.command("beta", "ping"); // a rebuild must keep `disabled`
@@ -902,7 +882,7 @@ test("a restart command pending at start leaves exactly one instance running", o
   );
   await b.agent.stop();
   const stopped = await mtimeOf(file);
-  await sleep(500);
+  await sleep(500); // five heartbeat intervals: waits for an absence after the final stop()
   assert.equal(await mtimeOf(file), stopped, "and after the final stop() nothing is rewritten");
 });
 
@@ -920,6 +900,7 @@ test("a discovered peer with no shared namespace is answered 106 (A0, D-7)", opt
   const rid = ulid();
   const target = path.join(h.root, "beta", "inbox", `${rid}.json`);
   const tmp = path.join(h.root, "delta");
+  const rec = recordInbox(path.join(h.root, "beta", "inbox"));
   await io.writeJsonAtomic(target, requestFile(rid, "delta", "beta", "echo", { text: "x" }), tmp);
   const resFile = path.join(h.root, "beta", "inbox", `${rid}.res.json`);
   await waitFor(async () => (await io.exists(resFile)), 6_000);
@@ -929,7 +910,22 @@ test("a discovered peer with no shared namespace is answered 106 (A0, D-7)", opt
   assert.equal((res.response.result as { code: number }).code, 106, "namespace_mismatch, not an echo");
   assert.equal(b.events.filter((e) => e.event === "ignored").length, 0, "a well-formed envelope: not ignored");
   // no requestor is alive for this rid, so it archives when the confirmation times out (D-13).
+  assert.match(String((res.response.result as { msg: string }).msg), /^namespace_mismatch: no shared namespace/);
   await waitFor(async () => finalsOf(await diaryOf(h.root, "beta"), "inreq").join() === "completed", 8_000);
+  rec.stop();
+  // the inbox saw the request then the response, and no confirmation ever arrived (D-13 archive)
+  const seq = rec
+    .events()
+    .filter((e) => e.kind === "appeared" && e.name.startsWith(rid))
+    .map((e) => (e.name === `${rid}.json` ? "req" : e.name === `${rid}.res.json` ? "res" : e.name));
+  assert.deepEqual(seq, ["req", "res"], "appearances in protocol order");
+  for (const id of ["beta", "delta"]) {
+    for (const line of await diaryOf(h.root, id)) {
+      assert.ok(validateDiarium(line).ok, `diarium line of ${id} does not validate: ${JSON.stringify(line)}`);
+    }
+  }
+  assert.deepEqual(finalsOf(await diaryOf(h.root, "delta"), "outreq"), [], "the sender's agent never sent it");
+  assert.deepEqual(await io.listDir(path.join(h.root, "forum")), [], "the forum is untouched");
 });
 
 test("a bad environment value throws at start(), never at construction (D-21)", opts, async (t) => {

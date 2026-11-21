@@ -309,7 +309,9 @@ test("the heartbeat rewrites status.json with a fresh datetime and stays healthy
   const root = await makeRoot(t);
   const clock = fakeClock(T0);
   const published: string[] = []; // the datetime of every tick whose write completed
+  let started = 0; // ticks entered, so a tick still in flight is visible as started > published.length
   const beat = startHeartbeat(200, async () => {
+    started++;
     clock.advance(1000); // the fake clock only moves when the test moves it
     const status = buildStatus(ID, "idle", clock());
     await publishStatus(root, status);
@@ -319,7 +321,7 @@ test("the heartbeat rewrites status.json with a fresh datetime and stays healthy
 
   await waitFor(() => published.length >= 4, 3000); // 4 × 200 ms, well inside 3 s
   beat.stop();
-  await sleep(60); // let a tick that was already in flight finish its write
+  await waitFor(() => published.length === started, 2000); // a tick that was already in flight has finished its write
   assert.deepEqual(published, [...new Set(published)]); // every tick rewrote with a fresh datetime
   const onDisk = JSON.parse(await readFile(path.join(root, "status.json"), "utf8")) as Status;
   assert.equal(onDisk.datetime, published[published.length - 1]); // the last completed write is on disk
@@ -342,7 +344,7 @@ test("the heartbeat advances status.json' mtime and stop() halts it", async (t) 
   beat.stop();
   const stoppedAt = ticks;
   const stoppedMtime = await mtimeMs(path.join(root, "status.json"));
-  await sleep(400); // more than three intervals
+  await sleep(400); // more than three intervals: waits for an absence (nothing may run after stop())
   assert.equal(ticks, stoppedAt, "no tick may run after stop()");
   assert.equal(await mtimeMs(path.join(root, "status.json")), stoppedMtime, "status.json untouched after stop()");
   beat.stop(); // idempotent
@@ -378,9 +380,9 @@ test("stop() from inside a tick in flight schedules no further tick", async () =
     await gate;
   });
   try {
-    await sleep(60); // the first tick is in flight
+    await waitFor(() => ticks === 1, 2000); // the first tick is in flight
     release();
-    await sleep(120); // several intervals
+    await sleep(120); // several intervals: the absence of a second tick is the behaviour under test
     assert.equal(ticks, 1);
   } finally {
     beat.stop();
@@ -419,7 +421,7 @@ test("the first tick comes after one interval, not immediately (the caller publi
     ticks++;
   });
   try {
-    await sleep(150);
+    await sleep(150); // waits for an absence: the first tick is due after the 1000 ms interval, so none may run yet
     assert.equal(ticks, 0);
   } finally {
     beat.stop();

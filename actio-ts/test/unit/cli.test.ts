@@ -162,25 +162,20 @@ async function peerOf(h: Harness, acceptsCommandsFrom: string[]): Promise<ActioA
 
 // --- ls ---
 
-test("ls: an agent in the tree, with its status, health, and the capability hints", async (t) => {
+test("ls: rows with status and health (degraded, healthy, zombie), and the capability hints", async (t) => {
   const h = await harness(t);
   await publish(h.root, "beta", specOf("beta"), statusOf("beta", "idle", toIso(Date.now() - 150_000))); // 150 s: degraded
+  await publish(h.root, "gamma", specOf("gamma"), statusOf("gamma", "idle", toIso(Date.now()))); // fresh: healthy
+  await publish(h.root, "delta", specOf("delta"), statusOf("delta", "busy", ISO)); // 2023: far too old
   const r = await cli(h.root, ["ls"]);
   assert.equal(r.code, 0);
-  const [id, state, health, , folder] = r.out.split("\n")[0]!.split("  ");
+  const [id, state, health, , folder] = r.out.split("\n").find((l) => l.startsWith("beta  "))!.split("  ");
   assert.deepEqual([id, state, health, folder], ["beta", "idle", "degraded", path.join(h.root, "beta")]);
   assert.match(r.out, /^ {4}work$/m);
   assert.match(r.out, /^ {4}private \[accepts_from: someone\]$/m);
   assert.match(r.out, /^ {4}off \[disabled\]$/m);
-});
-
-test("ls: health comes from status.ts — fresh is healthy, an old age is zombie", async (t) => {
-  const h = await harness(t);
-  await publish(h.root, "beta", specOf("beta"), statusOf("beta", "idle", toIso(Date.now())));
-  await publish(h.root, "gamma", specOf("gamma"), statusOf("gamma", "busy", ISO)); // 2023: far too old
-  const r = await cli(h.root, ["ls"]);
-  assert.match(r.out, /^beta {2}idle {2}healthy {2}/m);
-  assert.match(r.out, /^gamma {2}busy {2}zombie {2}/m);
+  assert.match(r.out, /^gamma {2}idle {2}healthy {2}/m);
+  assert.match(r.out, /^delta {2}busy {2}zombie {2}/m);
 });
 
 test("ls --json: the agents plus the duplicates and ignores of the scan report", async (t) => {

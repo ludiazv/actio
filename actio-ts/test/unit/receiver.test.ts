@@ -459,35 +459,36 @@ test("100 agent_disabled: a disabled spec rejects new requests", async (t) => {
   assert.match(String(res?.response.result.msg ?? ""), /^agent_disabled/);
 });
 
-test("102 capability_disabled: a disabled capability rejects", async (t) => {
-  const env = await makeEnv(t, { entries: [makeEntry("echo", async () => ({ ok: true }), { disabled: true })] });
-  await env.receiver.start(() => {});
-  const rid = ulid();
-  await writeJson(env.inbox, `${rid}.json`, makeRequest(rid));
-  await waitFor(() => readRes(env.inbox, rid).then((r) => r !== undefined), 3_000);
-  const res = await readRes(env.inbox, rid);
-  assert.equal(res?.response.result.code, 102);
-});
-
-test("103 requestor_not_allowed: accepts_from not listing the requestor rejects", async (t) => {
-  const env = await makeEnv(t, { entries: [makeEntry("echo", async () => ({ ok: true }), { accepts_from: ["gamma"] })] });
-  await env.receiver.start(() => {});
-  const rid = ulid();
-  await writeJson(env.inbox, `${rid}.json`, makeRequest(rid, { src: "beta" }));
-  await waitFor(() => readRes(env.inbox, rid).then((r) => r !== undefined), 3_000);
-  const res = await readRes(env.inbox, rid);
-  assert.equal(res?.response.result.code, 103);
-});
-
-test("105 invalid_parameters: parameters failing the capability schema reject", async (t) => {
+test("102/103/105 acceptance codes: a disabled capability, a requestor not listed, bad parameters", async (t) => {
   const params = { type: "object", properties: { n: { type: "integer" } }, required: ["n"], additionalProperties: false };
-  const env = await makeEnv(t, { entries: [makeEntry("calc", async () => ({ ok: true }), {}, params)] });
+  const env = await makeEnv(t, {
+    entries: [
+      makeEntry("off", async () => ({ ok: true }), { disabled: true }),
+      makeEntry("private", async () => ({ ok: true }), { accepts_from: ["gamma"] }),
+      makeEntry("calc", async () => ({ ok: true }), {}, params),
+    ],
+  });
   await env.receiver.start(() => {});
-  const rid = ulid();
-  await writeJson(env.inbox, `${rid}.json`, makeRequest(rid, { name: "calc", parameters: { n: "x" } }));
-  await waitFor(() => readRes(env.inbox, rid).then((r) => r !== undefined), 3_000);
-  const res = await readRes(env.inbox, rid);
-  assert.equal(res?.response.result.code, 105);
+  // 102 capability_disabled: a disabled capability rejects
+  const rid102 = ulid();
+  await writeJson(env.inbox, `${rid102}.json`, makeRequest(rid102, { name: "off" }));
+  await waitFor(() => readRes(env.inbox, rid102).then((r) => r !== undefined), 3_000);
+  const res102 = await readRes(env.inbox, rid102);
+  assert.equal(res102?.response.result.code, 102);
+  assert.match(String(res102?.response.result.msg ?? ""), /^capability_disabled/);
+  // 103 requestor_not_allowed: accepts_from not listing the requestor (beta) rejects
+  const rid103 = ulid();
+  await writeJson(env.inbox, `${rid103}.json`, makeRequest(rid103, { name: "private", src: "beta" }));
+  await waitFor(() => readRes(env.inbox, rid103).then((r) => r !== undefined), 3_000);
+  const res103 = await readRes(env.inbox, rid103);
+  assert.equal(res103?.response.result.code, 103);
+  assert.match(String(res103?.response.result.msg ?? ""), /^requestor_not_allowed/);
+  // 105 invalid_parameters: parameters failing the capability schema reject
+  const rid105 = ulid();
+  await writeJson(env.inbox, `${rid105}.json`, makeRequest(rid105, { name: "calc", parameters: { n: "x" } }));
+  await waitFor(() => readRes(env.inbox, rid105).then((r) => r !== undefined), 3_000);
+  const res105 = await readRes(env.inbox, rid105);
+  assert.equal(res105?.response.result.code, 105);
 });
 
 test("106 namespace_mismatch: only when the requestor was discovered and shares no namespace", async (t) => {
@@ -617,7 +618,7 @@ test("D-11: a confirmation with a mismatched header is ignored; the exchange kee
   await writeJson(env.inbox, `${rid}.json`, req);
   await waitFor(() => readRes(env.inbox, rid).then((r) => r !== undefined), 3_000);
   await writeJson(env.inbox, `${rid}.con.json`, makeConfirmation(req, { src: "gamma" }));
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  await waitFor(() => logLines(env).length > 0, 2_000); // the receiver read the mismatched confirmation and logged it
   assert.equal(inreqs(env).length, 0, "the mismatched confirmation is not applied");
   assert.match(logLines(env)[0] ?? "", new RegExp(`ignored ${rid}\\.con\\.json: header mismatch`));
   await writeJson(env.inbox, `${rid}.con.json`, makeConfirmation(req));
@@ -640,7 +641,7 @@ test("D-5: a repeated request file is ignored while tracked and after the archiv
   assert.equal(inreqs(env).length, 1);
   await writeJson(env.inbox, `${rid}.json`, req); // seen again after the archive (this run)
   await env.receiver.processFile(`${rid}.json`);
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  await new Promise((resolve) => setTimeout(resolve, 100)); // waits for an absence (D-5): a repeated file starts no second exchange
   assert.equal(inreqs(env).length, 1, "no second exchange");
   assert.equal(await readRes(env.inbox, rid), undefined, "no second response");
   assert.deepEqual(await inboxNames(env.inbox), [`${rid}.json`], "the repeated file is ignored, not archived");
@@ -846,7 +847,7 @@ test("stop() leaves a queued command in the inbox: it waits for the next start (
   await waitFor(() => started, 3_000);
   await env.receiver.stop();
   gate.resolve();
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  await new Promise((resolve) => setTimeout(resolve, 100)); // waits for an absence: the queued command must never start
   assert.equal(secondRan, false, "the queued command never runs after stop()");
   assert.deepEqual(await io.listDir(env.inbox), [`${second}.json`], "its envelope stays for the next start");
   assert.deepEqual(inreqs(env).map((d) => d.req!.rid), [first], "only the executed command is archived");
@@ -1128,7 +1129,7 @@ test("D-5: one command rid is executed once, while it is in flight and after the
   await waitFor(() => inreqs(env).length === 1, 3_000);
   await writeJson(env.inbox, `${rid}.json`, cmd); // the same envelope appears again after the archive
   await env.receiver.processFile(`${rid}.json`);
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  await new Promise((resolve) => setTimeout(resolve, 100)); // waits for an absence (D-5): the repeated command must not run again
   assert.equal(runs, 1, "never executed twice");
   assert.equal(inreqs(env).length, 1, "never archived twice");
 });
@@ -1166,7 +1167,7 @@ test("D-4: the initial scan runs every pending command (all complete; the rid se
     commands: {
       slow: async (params) => {
         const ms = (params as { ms: number }).ms;
-        await new Promise((resolve) => setTimeout(resolve, ms));
+        await new Promise((resolve) => setTimeout(resolve, ms)); // a handler that works for a time
       },
     },
   });
