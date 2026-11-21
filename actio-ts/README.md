@@ -8,7 +8,7 @@ server to run: a peer you cannot reach is a folder that has not been updated rec
 
 You get one library: `ActioAgent` (run an agent — receive, answer, publish, log), the calling side
 (`request`, `command`), discovery (`agmen`, `scan`, `health`) and the protocol log reader
-(`readDiarium`). How the package works inside is in [`internals.md`](internals.md).
+(`readDiarium`).
 
 ## Before you use it
 
@@ -26,8 +26,7 @@ The protocol is public, and it is still a **draft**.
 - **Capability descriptions are untrusted text.** They exist to be read by an LLM planner; in this profile
   they carry no signature and no isolation.
 - **Schemas are shapes, not the specification.** Ownership, lifecycle semantics and the callability rules
-  are prose in the protocol document. This package implements them; [`CONFORMANCE.md`](CONFORMANCE.md)
-  lists every protocol requirement with the code that satisfies it and the test that proves it.
+  are prose in the protocol document, and this package implements them.
 
 ## Install
 
@@ -83,7 +82,7 @@ await echo.stop();
 
 Two runnable examples are in the repository:
 [`examples/echo-agent.ts`](https://github.com/ludiazv/actio/blob/master/actio-ts/examples/echo-agent.ts) (a
-standalone agent process, the conformance target) and
+standalone agent process) and
 [`examples/planner.ts`](https://github.com/ludiazv/actio/blob/master/actio-ts/examples/planner.ts) (a minimal
 caller).
 
@@ -109,7 +108,8 @@ returns that forum-relative name. It fails (writing nothing) on a name that brea
 (`..`, absolute, backslash, NUL, empty segment) and on a name already published in this exchange; the
 generator runs inside the handler's own time. Return the result, or throw `ActioError(code, msg)`
 for a **capability** error (`code ≥ 1000`); the peer receives it as an error response (`error: true`, the
-`{ code, msg, details }` in `result`) and the exchange still confirms. Names must be unique per agent, and
+`{ code, msg, details }` in `result`) and the exchange still confirms. Any other thrown error is answered the same
+way with its message only. Names must be unique per agent, and
 they are also the names peers call you by.
 
 To check a payload against a capability you discovered **before** calling it, use
@@ -120,7 +120,7 @@ To check a payload against a capability you discovered **before** calling it, us
 
 ```ts
 const outcome = await alpha.request("echo", "echo", { text: "hello" }, {
-  timeout: 60,          // seconds; 0 waits forever (until the peer answers or `signal` aborts)
+  timeout: 60,          // seconds; default 0 waits forever (until the peer answers or `signal` aborts)
   attachments: [
     "/tmp/report.pdf",                        // a local file: copied under its basename, into <rid>.req/
     { path: "/tmp/data.csv", name: "data.csv" }, // an explicit forum-relative name
@@ -151,10 +151,9 @@ published `report.bin` lands at `<dir>/<rid>/<rid>.res/report.bin` (creating fol
 file, then throws one error naming the ones it could not copy; the library never deletes the copies.
 
 One caution: the protocol guarantees nothing about the response attachments **after** the
-confirmation — by the protocol's own order the receiver deletes them (A4) before the requestor
-consumes the result (B5 after B3), and in practice the caller only wins that race. The callback is
-the way to consume them while they exist; `outcome.attachments` is a record of what was listed, not
-a handle to files that are guaranteed to survive.
+confirmation, because the receiver deletes them once the exchange is archived. The callback is the way
+to consume them while they exist; `outcome.attachments` is a record of what was listed, not a handle to
+files that are guaranteed to survive.
 
 `outcome.finalStatus` is `"confirmed"`, `"cancelled"` or `"abandoned"`; `response` is present whenever a
 response was received and confirmed; `outcome.attachments` lists the forum-relative names the captured
@@ -172,7 +171,8 @@ answer. Two things throw instead:
 `enable` (`{ enabled }`, which sets or clears `disabled` in `spec.json`), `stop` (`{ force }`) and
 `restart` (`{ delay, force }`, with `delay` in seconds clamped to `0…60` — a commander cannot keep the
 agent down for as long as it likes); a peer you do not list in `acceptsCommandsFrom` cannot send you any of
-them.
+them. Add your own with `agent.onCommand(name, handler)`; the four built-in names cannot be replaced. A
+`restart` stops and starts the agent in the same process: registrations survive, an `enable` state does not.
 
 ## Who can I talk to
 
@@ -258,24 +258,20 @@ therefore one storage behavior.
 
 ## Stopping
 
-`stop()` is graceful: in-flight work gets `stopGrace` to finish (handlers may still issue calls), then the
-remaining inbound exchanges are answered with code 300; the stop then waits up to one second for the
-confirmation (or cancellation) of every answered exchange — so a caller can still read its 300 answer —
-and archives them. Once the requestor itself is stopped (the last shutdown step), it refuses new
-`request()` and `command()` calls with `ActioCallError` ("the agent is stopping") — before a byte is
-written — and a request whose attachment items are still being written when the stop starts ends
-`abandoned` (its exchange is not tracked and gets no watcher); a command whose envelope write was
-already running keeps its envelope and its `outreq` sent line (the peer may already be processing it). Outbound exchanges are abandoned; a running attachments callback gets its
-deadline signal fired and at most `stopGrace` to finish. A completion whose callback returns within the
-bound goes on as normal and confirms (one owner per exchange, decided once at the post-callback check);
-when the bound runs out, the exchange is abandoned the way an outstanding request ends at stop (`outreq`
-`abandoned`, its request attachments deleted, NO confirmation, the call resolves `abandoned` keeping the
-captured response and attachments), and a callback that ignores its signal cannot make the stop wait past
-the bound — its late return is ignored. The agent then publishes `inactive`
-and announces. Every
-step is guarded: a failing step is logged and the steps after it still run, so `inactive` is written
-whatever happened. `stop({ force: true })` skips only the grace wait, not the order.
-`fail(message)` is terminal (`error` + announce). A stopped agent keeps its `diarium.jsonl` readable.
+`stop()` is graceful and safe to call twice.
+
+1. In-flight handlers get up to `stopGrace` to finish (they may still issue calls of their own). Requests
+   still unanswered after that are answered with error code 300, and the stop waits up to one second for
+   callers to confirm what it answered, so a caller can still read its 300.
+2. From this point `request()` and `command()` throw `ActioCallError` ("the agent is stopping") before
+   writing anything, and outbound requests still waiting are abandoned (`finalStatus: "abandoned"`). A
+   running `onAttachments` callback has its `signal` fired and at most `stopGrace` to return; a callback
+   that returns in time confirms as usual, one that does not is abandoned and its late return is ignored.
+3. The agent publishes `inactive` and announces. Every step is guarded: a failing step is logged and the
+   steps after it still run, so `inactive` is written whatever happened.
+
+`stop({ force: true })` skips only the grace wait. A stopped agent keeps its `diarium.jsonl` readable and can
+be started again. `fail(message)` is terminal: it publishes `error` and announces, with no recovery.
 
 ## Not in this version
 
@@ -283,16 +279,16 @@ whatever happened. `stop({ force: true })` skips only the grace wait, not the or
   (base64) body received is ignored and logged, never answered.
 - Code **104** (`version_not_supported`) is not implemented; **105–108** are.
 - **No queueing**: at `max_parallel` a request is rejected (107), not held.
-- **No CLI binary**: the package exports the library only.
+- **No CLI binary is published**: the package exports the library only. A diagnostic CLI exists in the
+  repository (`npm run actio` from a checkout).
 
-## Conformance, testing, license
+## License and more
 
-- **Provenance**: releases are built and published by CI with an npm provenance attestation, so an
-  installed tarball can be checked against the commit that produced it.
-- [`CONFORMANCE.md`](CONFORMANCE.md): every MUST row of the protocol, with the code and the test.
 - [`CHANGELOG.md`](CHANGELOG.md): what each release changed, and the schema digests of the protocol
   revision it implements.
-- [`internals.md`](internals.md): how the package works, the decisions behind it, and how to run the tests.
+- [`internals.md`](internals.md): how the package works, for development and testing.
+- **Provenance**: releases are built and published by CI with an npm provenance attestation, so an
+  installed tarball can be checked against the commit that produced it.
 - **License**: BSD 3-Clause — see `LICENSE`. It covers the code **and** the schemas embedded verbatim in it,
   which are part of the published artifact. Two gaps worth knowing for a protocol rather than a library:
   BSD-3-Clause has **no explicit patent grant**, and its third clause reserves nothing about the name
