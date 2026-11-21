@@ -236,6 +236,7 @@ class DiariumTest(CliTest):
 
 class CallTest(CliTest):
     async def test_a_roundtrip_to_a_live_agent(self) -> None:
+        """One live peer answers two calls: the text outcome, then the `--json` outcome of the same kind."""
         with actio_tree() as root:
             with no_leftovers():
                 agent = self.peer(root)
@@ -244,25 +245,16 @@ class CallTest(CliTest):
                     code, out_txt, err_txt = await self.run_cli(
                         "call", "cli", "peer", "echo", '{"x": 1}', root=root
                     )
-                finally:
-                    await agent.stop()
-            self.assertEqual(code, 0)
-            self.assertEqual(out_txt, 'finalStatus: confirmed\nresult: {"echo":{"x":1}}\n')
-            self.assertEqual(err_txt, "cli: outreq\n")
-
-    async def test_the_json_outcome(self) -> None:
-        with actio_tree() as root:
-            with no_leftovers():
-                agent = self.peer(root)
-                await agent.start()
-                try:
-                    code, out_txt, _ = await self.run_cli(
+                    json_code, json_txt, _ = await self.run_cli(
                         "--json", "call", "cli", "peer", "echo", "{}", root=root
                     )
                 finally:
                     await agent.stop()
             self.assertEqual(code, 0)
-            doc = json.loads(out_txt)
+            self.assertEqual(out_txt, 'finalStatus: confirmed\nresult: {"echo":{"x":1}}\n')
+            self.assertEqual(err_txt, "cli: outreq\n")
+            self.assertEqual(json_code, 0)
+            doc = json.loads(json_txt)
             self.assertEqual(doc["finalStatus"], "confirmed")
             self.assertEqual(doc["response"]["result"], {"echo": {}})
 

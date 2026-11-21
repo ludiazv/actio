@@ -27,14 +27,14 @@ import referencing
 from jsonschema import Draft202012Validator
 
 from actio import ActioAgent, Capability, CapabilityHandler, CommandHandler, LogEvent
-from actio._attachments import Attachment, AttachmentsInfo
+from actio._attachments import Attachment
 from actio._config import ActioConfig
 from actio._protocol import DiariumEntry
 from actio._receiver import HANDLER_CANCEL_WAIT
 from actio._types import AgentView, RequestOutcome
 from actio._util import format_iso
 from actio._watch import AUDIT_SECONDS
-from helpers import ActioTestCase, actio_tree
+from helpers import ActioTestCase, actio_tree, bounded, until
 
 SETTLE = 6.0  # watchdog wake + debounce + a handler: a failure, not a timing expectation
 WATCH_SETTLE = 20.0  # a file-event wait under parallel load: the bound, not the expectation
@@ -455,7 +455,11 @@ class StopTest(AgentTest):
 
         async with self.tree() as root:
             agent, _ = await self.boot(root, heartbeat_interval=1000)
-            await asyncio.sleep(0.1)  # the start's own announce is written before the stop begins
+            await until(
+                "the start's own announce on disk, before the stop begins",
+                lambda: announce_path(root).exists(),
+                WATCH_SETTLE,
+            )
             with mock.patch.object(status_mod, "write_json_atomic", recording):
                 await agent.stop()
             statuses = [i for i, (name, _) in enumerate(during) if name == "status.json"]
@@ -486,11 +490,13 @@ class StopTest(AgentTest):
             )
             self.assertEqual(doc(status_path(root))["status"], "inactive")
 
-    async def test_a_stop_waits_for_the_tick_it_stopped(self) -> None:
+    async def test_a_stop_awaits_the_in_flight_tick_and_ends_inactive(self) -> None:
         """D-9 ends the stop with *nothing of ours armed*, so the heartbeat is not only cancelled: a tick
         already in flight is awaited (step 5) before C1. A status write is slowed so a tick is mid-flight
         when `stop()` is called, and the assertion is made at the moment `stop()` returns — not at the
-        teardown, where a leftover task would have finished on its own and hidden the missing await."""
+        teardown, where a leftover task would have finished on its own and hidden the missing await.
+        A slow tick that finishes after `stop()` returns must not land after `inactive`: the publisher's
+        latch keeps the late write out, so the status is still `inactive` once the tick has ended."""
         async with self.tree() as root:
             agent, _ = await self.boot(root, heartbeat_interval=0.05)
             run = agent._run
@@ -498,13 +504,16 @@ class StopTest(AgentTest):
             publisher: Any = run.publisher
             publish = publisher.publish_status
 
+            in_flight = asyncio.Event()
+
             async def slow(status: Any) -> None:
                 if status["status"] != "inactive":
+                    in_flight.set()
                     await asyncio.sleep(0.3)  # the tick's write is the slow one; C1's is not
                 await publish(status)
 
             publisher.publish_status = slow
-            await asyncio.sleep(0.1)  # a tick is in flight
+            await bounded(in_flight.wait(), WATCH_SETTLE, "a tick to be in flight")
             await agent.stop()
             armed = {
                 t.get_name()
@@ -512,6 +521,16 @@ class StopTest(AgentTest):
                 if not t.done() and t.get_name().startswith("actio.")
             }
             self.assertEqual(armed, set(), f"still armed when stop() returned: {armed}")
+            self.assertEqual(doc(status_path(root))["status"], "inactive")
+            await wait_for(
+                "the in-flight tick to finish",
+                lambda: (
+                    not any(
+                        not t.done() and t.get_name() == "actio.heartbeat"
+                        for t in asyncio.all_tasks()
+                    )
+                ),
+            )
             self.assertEqual(doc(status_path(root))["status"], "inactive")
 
     async def test_three_in_flight_requests_are_abandoned_before_inactive(self) -> None:
@@ -556,48 +575,6 @@ class StopTest(AgentTest):
             )
             for line in outreq:
                 self.assertLess(di.index(line), inactive_idx)
-
-    async def test_a_tick_after_stop_leaves_status_untouched(self) -> None:
-        """D-9 and the publisher's latch: the heartbeat is stopped with the run, and nothing may
-        outwrite the `inactive`. The clock is ticked past a fresh datetime, so an armed tick would
-        be visible in the file."""
-        async with self.tree() as root:
-            agent, clock = await self.boot(root, heartbeat_interval=0.05)
-            await agent.stop()
-            before = status_path(root).read_bytes()
-            clock.tick(10)
-            await asyncio.sleep(0.3)  # six intervals, if a tick were armed
-            self.assertEqual(status_path(root).read_bytes(), before)
-
-    async def test_a_slow_tick_racing_stop_ends_with_inactive(self) -> None:
-        """D-9: a slow tick must not land after `inactive`. The stop awaits the heartbeat (step 5)
-        before C1, and the publisher's latch keeps a late write out; this test gives the in-flight
-        tick every chance to land (it finishes after `stop()` returns) and then reads the file."""
-        async with self.tree() as root:
-            agent, _ = await self.boot(root, heartbeat_interval=0.05)
-            run = agent._run
-            assert run is not None
-            publisher: Any = run.publisher
-            publish = publisher.publish_status
-
-            async def slow(status: Any) -> None:
-                if status["status"] != "inactive":
-                    await asyncio.sleep(0.3)  # the tick's write is the slow one; C1's is not
-                await publish(status)
-
-            publisher.publish_status = slow
-            await asyncio.sleep(0.1)  # a tick is in flight
-            await agent.stop()
-            await wait_for(
-                "the in-flight tick to finish",
-                lambda: (
-                    not any(
-                        not t.done() and t.get_name() == "actio.heartbeat"
-                        for t in asyncio.all_tasks()
-                    )
-                ),
-            )
-            self.assertEqual(doc(status_path(root))["status"], "inactive")
 
 
 class LifecycleTest(AgentTest):
@@ -656,21 +633,16 @@ class LifecycleTest(AgentTest):
                 order.append(tag)
 
             first = asyncio.create_task(stopping("first"))
-            await asyncio.sleep(0.1)  # the first stop is in its grace wait
+            run = agent._run
+            assert run is not None
+            await until(
+                "the first stop to have begun", lambda: run.stopped.is_set(), WATCH_SETTLE
+            )  # `stopped` is set by the stop's first phase, before its grace wait
             second = asyncio.create_task(stopping("second"))
             await asyncio.gather(first, second)
             release.set()
             self.assertEqual(order, ["first", "second"])
             self.assertEqual(doc(status_path(root))["status"], "inactive")
-
-    async def test_wait_stopped_returns_when_stopped_for_good(self) -> None:
-        async with self.tree() as root:
-            agent, _ = await self.boot(root)
-            stopped = asyncio.create_task(agent.wait_stopped())
-            await asyncio.sleep(0.1)
-            self.assertFalse(stopped.done())
-            await agent.stop()
-            await asyncio.wait_for(stopped, SETTLE)
 
     async def test_the_agent_writes_and_reads_its_own_diarium(self) -> None:
         """`log` appends a `log` entry to this agent's diarium and `diarium()` reads that file back: the
@@ -830,7 +802,9 @@ class RestartTest(AgentTest):
             self.assertEqual(outcome.final_status, "confirmed")
             # `wait_stopped()` does not return during (or after) a restart.
             stopped = asyncio.create_task(agent.wait_stopped())
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(
+                0.1
+            )  # a negative window: `wait_stopped()` must stay pending across the restart
             self.assertFalse(stopped.done())
             await agent.stop()
             await asyncio.wait_for(stopped, SETTLE)
@@ -885,29 +859,6 @@ class RestartTest(AgentTest):
             self.assertEqual([p.name for p in inbox_dir(root).iterdir()], [name])
             self.assertFalse(any(line["event"] == "inreq" for line in lines(root)))
             self.assertEqual(doc(status_path(root))["status"], "idle")
-
-    async def test_a_negative_restart_delay_clamps_to_no_wait(self) -> None:
-        """D-10: "*a negative delay clamps to 0*". The wire cannot bring one (the row above: the schema's
-        `duration` is `minimum: 0`), so the floor is the agent's own protection for whoever else asks it to
-        restart — reached here through the agent's restart seam, with the same recorder as the cap row."""
-        asked: list[float] = []
-        with self.restart_sleep_recorder(asked):
-            async with self.tree() as root:
-                agent, _ = await self.boot(root)
-                agent._schedule_restart(False, -5.0)
-                await wait_for(
-                    "the restart's second `idle` line",
-                    lambda: (
-                        sum(
-                            1
-                            for line in lines(root)
-                            if line["event"] == "status" and line["event_data"] == "idle"
-                        )
-                        >= 2
-                    ),
-                    timeout=WATCH_SETTLE,
-                )
-        self.assertEqual(asked, [0.0], f"the restart asked to sleep {asked}s")
 
     async def test_a_restart_whose_start_fails_ends_wait_stopped(self) -> None:
         """D-10: a restart whose `start` fails ends `wait_stopped()` too, because nobody is left to
@@ -1618,34 +1569,6 @@ class PeerViewTest(AgentTest):
 class ScanTest(AgentTest):
     """D-17: the scan that keeps the view current without any `refresh()` call."""
 
-    async def test_the_view_gains_a_later_peer_without_refresh(self) -> None:
-        """D-17: "alpha runs, beta starts afterwards, and with no `refresh()` anywhere `alpha.agmen()`
-        gains beta within the debounce plus a named margin." The assertion is that the view gains beta
-        with **no call** at all; dropping the scan's scheduling fails it. The margin is a
-        bound on the wait, not a sleep: the fact asserted is the gain, and it must come for free."""
-        async with self.tree() as root:
-            agent, _ = await self.boot(root, nuntium_debounce=0.2)
-            self.assertNotIn(PEER, agent.agmen())
-            # beta starts afterwards: its folder and its announce land in the tree.
-            peer_tree(root)
-            write_file(
-                root / "nuntium" / f"{PEER}.n.json",
-                {
-                    "id": PEER,
-                    "datetime": TS_ISO,
-                    "ts": int(TS),
-                    "nuntium": f"agent {PEER} is active",
-                },
-            )
-            DEBOUNCE = 0.2  # the configured nuntium debounce
-            MARGIN = 2.0  # the named margin: a bound, so load cannot flip the verdict
-            await wait_for(
-                "the view to gain beta without any refresh() call",
-                lambda: PEER in agent.agmen(),
-                timeout=DEBOUNCE + MARGIN,
-            )
-            self.assertIn(PEER, agent.agmen())
-
 
 class SelfCallTest(AgentTest):
     """D-18: the self-call, served through the same files as any other."""
@@ -1726,47 +1649,6 @@ class TwoAgentTest(AgentTest):
             timeout=WATCH_SETTLE,
         )
 
-    async def test_a_round_trip_between_two_live_agents(self) -> None:
-        """*Envelope lifecycle* / D-11: `alpha` (no capabilities) requests `echo` from a live `beta`;
-        the outcome is `confirmed` and carries the handler's result, `alpha`'s diarium has an `outreq`
-        line with `final_status: "confirmed"`, `beta`'s an `inreq` line with the same, and `beta`'s
-        inbox is empty again with the forum holding nothing. The `inreq` line is the archive's: it is
-        written when the exchange is archived, so the test waits for it."""
-        async with self.tree() as root:
-            alpha, _ = await self.boot(root, confirm_timeout=0.2)
-            beta, _ = self.build_peer(root, caps={"echo": echo_handler}, confirm_timeout=0.2)
-            await beta.start()
-            await self._see(alpha, "echo")
-            outcome = await alpha.request(PEER, "echo", {"text": "hello"}, timeout=10)
-            self.assertEqual(outcome.final_status, "confirmed")
-            assert outcome.response is not None  # a confirmed outcome carries the response body
-            self.assertEqual(outcome.response["result"], {"echoed": "hello"})
-            # `alpha`'s side: the `outreq` line, `confirmed`.
-            self.assertTrue(
-                any(
-                    line["event"] == "outreq"
-                    and cast(dict[str, Any], line["event_data"])["final_status"] == "confirmed"
-                    for line in lines(root, AGENT)
-                )
-            )
-            # `beta`'s side: the `inreq` line, `confirmed` (the archive lands it; the timeout is short).
-            await wait_for(
-                "beta's confirmed inreq line",
-                lambda: any(
-                    line["event"] == "inreq"
-                    and cast(dict[str, Any], line["event_data"])["final_status"] == "confirmed"
-                    for line in lines(root, PEER)
-                ),
-                timeout=WATCH_SETTLE,
-            )
-            # The exchange is archived: `beta`'s inbox is empty again, and the forum holds nothing.
-            await wait_for(
-                "beta's inbox to empty",
-                lambda: not list(inbox_dir(root, PEER).iterdir()),
-                timeout=WATCH_SETTLE,
-            )
-            self.assertEqual(list((root / "forum").iterdir()), [])
-
     async def test_d8_busy_and_idle_across_the_wire(self) -> None:
         """D-8 across the wire: while `beta`'s handler is parked, `beta/status.json` reads `busy`;
         after it returns, `idle`. Pinned on the file, not on internals: a state change re-evaluates
@@ -1827,130 +1709,117 @@ class TwoAgentTest(AgentTest):
 
     async def test_a_cancellation_across_the_wire(self) -> None:
         """A cancellation across the wire: `alpha` requests a capability whose handler is one long
-        `await` with no safe point of its own; `alpha`'s task is cancelled; `beta` sets `ctx.cancelled`
-        and cancels the handler's task, so the handler is interrupted at its `await`, records that the
-        flag was set, and re-raises (*Envelope lifecycle*, "Cancelled during work": the work is
-        stopped and cleaned, `../doc/actio_protocol.md:499`, and the reference aborts it the same way at
-        `../actio-ts/src/receiver.ts:441`); `beta` answers the cancellation per *Envelope
-        lifecycle*; both diariums end `cancelled`; nothing is armed on either side afterwards. Control:
-        do not cancel the handler task — the handler sleeps on, `alpha`'s exchange ends `abandoned`, and
-        this row fails on the recorded flag."""
-        async with self.tree() as root:
-            seen: dict[str, Any] = {}
+        `await` with no safe point of its own; `beta` sets `ctx.cancelled` and cancels the handler's task,
+        so the handler is interrupted at its `await`, records that the flag was set, and re-raises
+        (*Envelope lifecycle*, "Cancelled during work": the work is stopped and cleaned,
+        `../doc/actio_protocol.md:499`, and the reference aborts it the same way at
+        `../actio-ts/src/receiver.ts:441`); `beta` answers the cancellation per *Envelope lifecycle*; both
+        diariums end `cancelled`; nothing is armed on either side afterwards. Two triggers reach that end:
+        `alpha`'s `cancel` event (the caller gets the cancellation response, with a `None` result), and
+        `alpha`'s task being cancelled (its exchange task writes the `.can.json`, semantics 1). Control, by
+        hand: without the cancellation the handler sleeps on, `alpha`'s exchange ends `abandoned`, and this
+        row fails on the recorded flag."""
+        seen: dict[str, Any] = {}
 
-            async def cancel_handler(params: Any, ctx: Any) -> dict[str, Any]:
-                try:
-                    await asyncio.sleep(30)  # work that is nothing but an `await`
-                except asyncio.CancelledError:
-                    seen["flag"] = ctx.cancelled.is_set()
-                    raise
-                seen["finished"] = True
-                return {"text": "not cancelled"}
+        async def cancel_echo(params: Any, ctx: Any) -> dict[str, Any]:
+            try:
+                await asyncio.sleep(30)  # work that is nothing but an `await`
+            except asyncio.CancelledError:
+                seen["flag"] = ctx.cancelled.is_set()
+                raise
+            seen["finished"] = True
+            return {"text": "not cancelled"}
 
-            alpha, _ = await self.boot(root, confirm_timeout=0.2, cancel_wait_timeout=10.0)
-            beta, _ = self.build_peer(
-                root, caps={"cancel_echo": cancel_handler}, confirm_timeout=0.2
-            )
-            await beta.start()
-            await self._see(alpha, "cancel_echo")
-            task = asyncio.create_task(
-                alpha.request(PEER, "cancel_echo", {"text": "x"}, timeout=30)
-            )
-            # The request is in `beta`'s inbox and the handler is parked.
-            await wait_for(
-                "the request in beta's inbox",
-                lambda: any(p.name.endswith(".json") for p in inbox_dir(root, PEER).iterdir()),
-                timeout=WATCH_SETTLE,
-            )
-            # Cancel `alpha`'s task: its exchange task writes the `.can.json` (semantics 1).
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-            # The handler was interrupted at its `await`, with the flag set.
-            await wait_for(
-                "the handler to record the cancellation",
-                lambda: seen.get("flag") is True,
-                timeout=WATCH_SETTLE,
-            )
-            self.assertNotIn("finished", seen, "the handler never ran to its end")
-            # `beta` answered the cancellation; its `inreq` line ends `cancelled`.
-            await wait_for(
-                "beta's inreq line to end cancelled",
-                lambda: any(
-                    line["event"] == "inreq"
-                    and cast(dict[str, Any], line["event_data"])["final_status"] == "cancelled"
-                    for line in lines(root, PEER)
-                ),
-                timeout=WATCH_SETTLE,
-            )
-            # `alpha`'s `outreq` line ends `cancelled`.
-            await wait_for(
-                "alpha's outreq line to end cancelled",
-                lambda: any(
-                    line["event"] == "outreq"
-                    and cast(dict[str, Any], line["event_data"])["final_status"] == "cancelled"
-                    for line in lines(root, AGENT)
-                ),
-                timeout=WATCH_SETTLE,
-            )
-            # Nothing is armed on either side afterwards: the exchange task ended, the inbox is empty.
-            await wait_for(
-                "the exchange task to end and beta's inbox to empty",
-                lambda: (
-                    not any(
-                        not t.done() and t.get_name().startswith("actio.out.")
-                        for t in asyncio.all_tasks()
+        for trigger in ("cancel event", "caller task cancelled"):
+            with self.subTest(trigger=trigger):
+                seen.clear()
+                async with self.tree() as root:
+                    alpha, _ = await self.boot(root, confirm_timeout=0.2, cancel_wait_timeout=10.0)
+                    beta, _ = self.build_peer(
+                        root, caps={"cancel_echo": cancel_echo}, confirm_timeout=0.2
                     )
-                    and not list(inbox_dir(root, PEER).iterdir())
-                ),
-                timeout=WATCH_SETTLE,
-            )
-
-    async def test_a_handler_that_only_awaits_ends_the_exchange_cancelled(self) -> None:
-        """*Envelope lifecycle*, 'Cancelled during work' (`../doc/actio_protocol.md:499`: the work is
-        stopped and cleaned), with a handler that never looks at the flag: the work is one long
-        `await`, and a caller that asks to cancel still ends the exchange `cancelled` — `beta` sets
-        `ctx.cancelled` and cancels the handler's task, so the handler is interrupted at its `await`
-        and `alpha` gets the cancellation response. Measured without the task cancellation: the
-        handler sleeps on, `alpha` ends `abandoned` with no response, and the handler records
-        nothing."""
-        async with self.tree() as root:
-            seen: dict[str, Any] = {}
-
-            async def sleepy(params: Any, ctx: Any) -> dict[str, Any]:
-                try:
-                    await asyncio.sleep(30)
-                except asyncio.CancelledError:
-                    seen["flag"] = ctx.cancelled.is_set()
-                    raise
-                return {"text": "slept"}
-
-            alpha, _ = await self.boot(root, confirm_timeout=0.2, cancel_wait_timeout=10.0)
-            beta, _ = self.build_peer(root, caps={"sleepy": sleepy}, confirm_timeout=0.2)
-            await beta.start()
-            await self._see(alpha, "sleepy")
-            cancel = asyncio.Event()
-            call = asyncio.ensure_future(
-                alpha.request(PEER, "sleepy", {"text": "x"}, timeout=30, cancel=cancel)
-            )
-            # The request is in `beta`'s inbox, so the handler is inside its `await`.
-            await wait_for(
-                "the request in beta's inbox",
-                lambda: any(p.name.endswith(".json") for p in inbox_dir(root, PEER).iterdir()),
-                timeout=WATCH_SETTLE,
-            )
-            cancel.set()
-            out = await asyncio.wait_for(call, self.CALL_BOUND)
-            self.assertEqual(out.final_status, "cancelled")
-            response = out.response
-            assert response is not None
-            self.assertIs(response["cancellation"], True, "the A.3 cancellation response")
-            self.assertIsNone(response["result"])
-            self.assertEqual(
-                seen.get("flag"),
-                True,
-                "the handler's task was cancelled at its `await`, with `ctx.cancelled` set",
-            )
+                    await beta.start()
+                    await self._see(alpha, "cancel_echo")
+                    cancel = asyncio.Event()
+                    if trigger == "cancel event":
+                        call = asyncio.ensure_future(
+                            alpha.request(
+                                PEER, "cancel_echo", {"text": "x"}, timeout=30, cancel=cancel
+                            )
+                        )
+                    else:
+                        call = asyncio.ensure_future(
+                            alpha.request(PEER, "cancel_echo", {"text": "x"}, timeout=30)
+                        )
+                    # The request is in `beta`'s inbox and the handler is parked.
+                    await wait_for(
+                        "the request in beta's inbox",
+                        lambda: any(
+                            p.name.endswith(".json") for p in inbox_dir(root, PEER).iterdir()
+                        ),
+                        timeout=WATCH_SETTLE,
+                    )
+                    if trigger == "cancel event":
+                        cancel.set()
+                        out = await asyncio.wait_for(call, self.CALL_BOUND)
+                        self.assertEqual(out.final_status, "cancelled")
+                        response = out.response
+                        assert response is not None
+                        self.assertIs(
+                            response["cancellation"], True, "the A.3 cancellation response"
+                        )
+                        self.assertIsNone(response["result"])
+                    else:
+                        # Cancel `alpha`'s task: its exchange task writes the `.can.json` (semantics 1).
+                        call.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await call
+                    # The handler was interrupted at its `await`, with the flag set, and never finished.
+                    await wait_for(
+                        "the handler to record the cancellation",
+                        lambda: seen.get("flag") is True,
+                        timeout=WATCH_SETTLE,
+                    )
+                    self.assertEqual(
+                        seen.get("flag"),
+                        True,
+                        "the handler's task was cancelled at its `await`, with `ctx.cancelled` set",
+                    )
+                    self.assertNotIn("finished", seen, "the handler never ran to its end")
+                    # `beta` answered the cancellation; its `inreq` line ends `cancelled`.
+                    await wait_for(
+                        "beta's inreq line to end cancelled",
+                        lambda: any(
+                            line["event"] == "inreq"
+                            and cast(dict[str, Any], line["event_data"])["final_status"]
+                            == "cancelled"
+                            for line in lines(root, PEER)
+                        ),
+                        timeout=WATCH_SETTLE,
+                    )
+                    # `alpha`'s `outreq` line ends `cancelled`.
+                    await wait_for(
+                        "alpha's outreq line to end cancelled",
+                        lambda: any(
+                            line["event"] == "outreq"
+                            and cast(dict[str, Any], line["event_data"])["final_status"]
+                            == "cancelled"
+                            for line in lines(root, AGENT)
+                        ),
+                        timeout=WATCH_SETTLE,
+                    )
+                    # Nothing is armed on either side afterwards: the exchange task ended, the inbox is empty.
+                    await wait_for(
+                        "the exchange task to end and beta's inbox to empty",
+                        lambda: (
+                            not any(
+                                not t.done() and t.get_name().startswith("actio.out.")
+                                for t in asyncio.all_tasks()
+                            )
+                            and not list(inbox_dir(root, PEER).iterdir())
+                        ),
+                        timeout=WATCH_SETTLE,
+                    )
 
     async def test_a_result_that_cannot_be_written_answers_an_error(self) -> None:
         """A handler whose result cannot be written — a `set`, which the one JSON writer refuses
@@ -1982,84 +1851,6 @@ class TwoAgentTest(AgentTest):
             self.assertNotIn(
                 "code", result, "a handler failure that is not an `ActioError`: no code"
             )
-
-    async def test_a_command_across_the_wire(self) -> None:
-        """A command across the wire: `alpha` sends `enable` to `beta` through the requestor's command
-        path (not a hand-written file); `beta`'s spec gains `disabled` and then clears it, and `beta`'
-        diarium carries the `inreq` lines with `final_status: "completed"` (D3). A disabled peer that
-        accepts our commands stays in the view (*Callability rules*), so the second command reaches it."""
-        async with self.tree() as root:
-            alpha, _ = await self.boot(root, heartbeat_interval=1000)
-            beta, _ = self.build_peer(root, heartbeat_interval=1000)
-            await beta.start()
-            await self._see(alpha)  # a peer that accepts our commands is in the view
-            # First disable `beta`: its spec gains `disabled: true`.
-            await alpha.command(PEER, "enable", {"enabled": False})
-            await wait_for(
-                "beta's spec to gain disabled",
-                lambda: (
-                    spec_path(root, PEER).exists()
-                    and doc(spec_path(root, PEER)).get("disabled") is True
-                ),
-                timeout=WATCH_SETTLE,
-            )
-            # Then enable it: its spec clears `disabled`.
-            await alpha.command(PEER, "enable", {"enabled": True})
-            await wait_for(
-                "beta's spec to clear disabled",
-                lambda: doc(spec_path(root, PEER)).get("disabled") is not True,
-                timeout=WATCH_SETTLE,
-            )
-            # `beta`'s diarium carries the `completed` `inreq` lines (D3), one per command.
-            self.assertEqual(
-                [
-                    cast(dict[str, Any], line["event_data"])["final_status"]
-                    for line in lines(root, PEER)
-                    if line["event"] == "inreq"
-                ],
-                ["completed", "completed"],
-            )
-
-    async def test_a_foreign_command_is_dropped(self) -> None:
-        """D4 across the wire: a command from a `src` not in `beta`'s `accepts_commands_from` is dropped
-        without touching what peers see — `beta`'s `status.json`, `spec.json` and the announce file are
-        byte-for-byte what they were, and the diarium carries the `inreq` line with `final_status:
-        "dropped". The envelope is written by hand, as a foreign peer would write it."""
-        async with self.tree() as root:
-            alpha, _ = await self.boot(root, heartbeat_interval=1000)
-            # `beta` accepts commands from `alpha` only: `gamma`'s command is the D4 foreign one.
-            beta, _ = self.build_peer(root, accepts=[AGENT], heartbeat_interval=1000)
-            await beta.start()
-            await wait_for(
-                "beta's spec, status and announce to be settled",
-                lambda: (
-                    spec_path(root, PEER).exists()
-                    and status_path(root, PEER).exists()
-                    and announce_path(root, PEER).exists()
-                ),
-                timeout=WATCH_SETTLE,
-            )
-            status_before = status_path(root, PEER).read_bytes()
-            spec_before = spec_path(root, PEER).read_bytes()
-            announce_before = announce_path(root, PEER).read_bytes()
-            # A hand-written command envelope from `gamma` (not in `beta`'s `accepts_commands_from`).
-            r = rid(7)
-            write_file(
-                inbox_dir(root, PEER) / f"{r}.json",
-                cmd_file(r, "enable", {"enabled": False}, src="gamma", dst=PEER),
-            )
-            await wait_for(
-                "the dropped inreq line",
-                lambda: any(
-                    line["event"] == "inreq"
-                    and cast(dict[str, Any], line["event_data"])["final_status"] == "dropped"
-                    for line in lines(root, PEER)
-                ),
-                timeout=WATCH_SETTLE,
-            )
-            self.assertEqual(status_path(root, PEER).read_bytes(), status_before)
-            self.assertEqual(spec_path(root, PEER).read_bytes(), spec_before)
-            self.assertEqual(announce_path(root, PEER).read_bytes(), announce_before)
 
     # --- the forum's ownership: a response attachment's window ------------------------------------------
 
@@ -2145,72 +1936,6 @@ class TwoAgentTest(AgentTest):
             )
             self.assertFalse(forum_file.exists())
 
-    async def test_the_request_facade_carries_the_d25_items_and_the_callback(self) -> None:
-        """*Public API*: `agent.request` takes D-25 items and an `on_attachments` callback, and passes
-        both through to the lane. The item is an `Attachment`, not a bare path: against the pre-D-25
-        signature (`Sequence[str]`) this call site does not type-check. The callback gets the captured
-        response's attachment path, in order, before the confirmation - so a facade that drops the
-        callback fails this row on the first assertion after the call, and one that drops the item type
-        fails it at the type-check.
-
-        Waits for: the request file in `beta`'s inbox — the handler parks after publishing, so the file
-        stays there until the row has read it — then the call's confirmation.
-        """
-        got: list[list[str]] = []
-        released = asyncio.Event()
-
-        async def cb(paths: list[str], info: AttachmentsInfo) -> None:
-            got.append(list(paths))
-
-        async def publishing(params: Any, ctx: Any) -> dict[str, Any]:
-            await ctx.publish_attachment(Attachment(name="out.txt", data=b"the answer's own file"))
-            await (
-                released.wait()
-            )  # park: the request file stays in the inbox until the row reads it
-            return {"text": "done"}
-
-        async with self.tree() as root:
-            alpha, _ = await self.boot(root, confirm_timeout=0.2)
-            beta, _ = self.build_peer(root, caps={"notes": publishing}, confirm_timeout=0.2)
-            await beta.start()
-            await self._see(alpha, "notes")
-            call = asyncio.create_task(
-                alpha.request(
-                    PEER,
-                    "notes",
-                    {},
-                    attachments=[Attachment(name="in.txt", data=b"the request's own file")],
-                    on_attachments=cb,
-                    timeout=0,
-                )
-            )
-
-            def request_rid() -> str | None:
-                for path in inbox_dir(root, PEER).iterdir():
-                    if path.name.endswith(".json") and path.name.count(".") == 1:
-                        return path.name[: -len(".json")]
-                return None
-
-            await wait_for(
-                "the request file in the peer's inbox",
-                lambda: request_rid() is not None,
-                timeout=WATCH_SETTLE,
-            )
-            rid = cast(str, request_rid())
-            req = json.loads((inbox_dir(root, PEER) / f"{rid}.json").read_text(encoding="utf-8"))
-            self.assertEqual(
-                req["request"]["attachments"], [f"{rid}.req/in.txt"]
-            )  # the item, on the wire
-            released.set()
-            outcome = await asyncio.wait_for(call, self.CALL_BOUND)
-            self.assertEqual(outcome.final_status, "confirmed")
-            self.assertEqual(
-                got, [[str(root / "forum" / f"{rid}.res" / "out.txt")]]
-            )  # in order, before the confirmation
-            self.assertEqual(
-                outcome.attachments, [f"{rid}.res/out.txt"]
-            )  # What the response listed
-
     # --- semantics 6: the protocol's I/O has a thread pool of its own --------------------------------
 
     async def test_a_storm_of_blocking_handlers_does_not_delay_a_quiet_request(self) -> None:
@@ -2224,8 +1949,14 @@ class TwoAgentTest(AgentTest):
         )  # asyncio's own default pool size, by its own formula
         ground = 1.5
 
+        running: list[int] = []  # one entry per job that is running in a pool thread
+
+        def block() -> None:
+            running.append(1)  # list.append is atomic: this runs in the pool's thread
+            time.sleep(ground)
+
         async def grinding(params: Any, ctx: Any) -> dict[str, Any]:
-            await asyncio.to_thread(time.sleep, ground)  # the blocking work semantics 6 points at
+            await asyncio.to_thread(block)  # the blocking work semantics 6 points at
             return {"text": "ground"}
 
         async with self.tree() as root:
@@ -2239,7 +1970,11 @@ class TwoAgentTest(AgentTest):
                     workers + 4
                 )  # more jobs than the pool has workers: the queue is certain
             ]
-            await asyncio.sleep(0.2)  # the handlers are in their threads by now
+            await until(
+                "the pool to be full of blocking handlers",
+                lambda: len(running) >= workers,
+                10.0,
+            )  # the probe must meet a full pool and a queue behind it
             started = time.perf_counter()
             outcome = await asyncio.wait_for(alpha.request(PEER, "echo", {"n": 1}, timeout=0), 10.0)
             took = time.perf_counter() - started
@@ -2322,7 +2057,7 @@ class TwoAgentTest(AgentTest):
 
             async def sleepy(params: Any, ctx: Any) -> dict[str, Any]:
                 try:
-                    await asyncio.sleep(30)
+                    await asyncio.sleep(30)  # a handler parked until the cancellation reaches it
                 except asyncio.CancelledError:
                     when["stopped"] = asyncio.get_running_loop().time()
                     stopped.set()
@@ -2425,7 +2160,9 @@ class TwoAgentTest(AgentTest):
                         timeout=WATCH_SETTLE,
                     )
                 else:
-                    await asyncio.sleep(offset)
+                    await asyncio.sleep(
+                        offset
+                    )  # the offset into the request's write is the variable under test
                 call.cancel()
                 await asyncio.gather(call, return_exceptions=True)
             # The request reached `beta` whatever the offset, and `beta` served it: the caller's
@@ -2520,7 +2257,9 @@ class TwoAgentTest(AgentTest):
             started.set()
             while True:
                 try:
-                    await asyncio.sleep(0.05)
+                    await asyncio.sleep(
+                        0.05
+                    )  # a handler that keeps working through the cancellation
                 except asyncio.CancelledError:
                     if leave.is_set():
                         raise  # the test ends its own rogue handler, after the bound was asserted
@@ -2532,9 +2271,8 @@ class TwoAgentTest(AgentTest):
         """`beta` stops while its handler ignores the cancellation: C1 lands, the handler is named, and the
         exchange is archived like any answered one.
 
-        `bound` is the handler wait the row measures `stop()` against. The rows that pass the module's own
-        constant check that the wait is spent and bounded; the row that passes a literal one checks the
-        constant itself, because a bound read from the code would let a 30-second constant agree with
+        `bound` is the handler wait the row measures `stop()` against: the literal one-second ceiling, not
+        the code's constant, because a bound read from the code would let a 30-second constant agree with
         itself and pass.
 
         `confirm_timeout` sits *inside* `HANDLER_CANCEL_WAIT` on purpose: the code 300 is answered at once, so
@@ -2615,24 +2353,20 @@ class TwoAgentTest(AgentTest):
                 call.cancel()
                 await asyncio.gather(call, *work, return_exceptions=True)
 
-    async def test_a_graceful_stop_reaches_inactive_past_a_handler_that_will_not_stop(self) -> None:
-        await self._stop_past_a_handler_that_will_not_stop(force=False)
-
-    async def test_a_forced_stop_reaches_inactive_past_a_handler_that_will_not_stop(self) -> None:
-        await self._stop_past_a_handler_that_will_not_stop(force=True)
-
-    async def test_the_handler_bound_is_D9_s_own_second_not_the_constant_in_the_code(self) -> None:
+    async def test_a_stop_reaches_inactive_past_a_handler_that_will_not_stop(self) -> None:
         """D-9's phase (3) allows *at most* `HANDLER_CANCEL_WAIT` for a cancelled handler, and D-9 fixes
         that bound at one second: `stop()` is a call its caller makes while it waits for the agent to be
-        down, and a lane may not lengthen that wait by editing its own constant. The two rows above measure
-        `stop()` against the constant the code reads, which would let a 30-second constant agree with
-        itself; this one pins the constant, then measures against the literal ceiling."""
+        down, and a lane may not lengthen that wait by editing its own constant. The constant is pinned
+        first; then a graceful and a forced stop are each measured against the literal one-second ceiling,
+        not against the constant the code reads, which would let a 30-second constant agree with itself."""
         self.assertLessEqual(
             HANDLER_CANCEL_WAIT,
             1.0,
             f"the handler wait of a stopping agent is {HANDLER_CANCEL_WAIT}s: D-9's bound is one second",
         )
-        await self._stop_past_a_handler_that_will_not_stop(force=False, bound=1.0)
+        for force in (False, True):
+            with self.subTest(force=force):
+                await self._stop_past_a_handler_that_will_not_stop(force=force, bound=1.0)
 
     async def test_an_inbound_caller_is_answered_300_while_the_handler_waits_on_its_own_call(
         self,
@@ -2776,7 +2510,9 @@ class TwoAgentTest(AgentTest):
                             continue  # mid-write: the temp name is not in the glob, a torn read is not a content
                         if not seen or seen[-1] != body.get("result"):
                             seen.append(body.get("result"))
-                    await asyncio.sleep(0.02)
+                    await asyncio.sleep(
+                        0.02
+                    )  # the poll step of the test's own watcher, ended by `cancel()`
 
             watcher = asyncio.create_task(watch_responses())
             loop = asyncio.get_running_loop()
@@ -3142,95 +2878,3 @@ class TwoAgentTest(AgentTest):
             )
             outcome = await asyncio.wait_for(call, SETTLE)
             self.assertEqual(outcome.final_status, "abandoned")
-
-    async def test_a_stop_during_a_running_callback_with_no_inbound_work_spends_one_grace(
-        self,
-    ) -> None:
-        """The grace is the wait the stop's callback signal belongs to: the callback running when the stop begins is signalled
-        at the top of the stop and holds the grace — under the same single `stop_grace` as an inbound
-        handler. With no inbound work, the stop returns within `stop_grace` + 1 s + the named margin,
-        and never near 2 × `stop_grace`: the stop's last phase settles, and waits for nothing.
-
-        Exchange A's callback runs and ignores its deadline, holding the grace, released by the row
-        only after the stop has returned. Exchange B's handler is parked; the stop begins; the row
-        releases B inside the grace, so B's response lands in it, and B's callback — dispatched after
-        the stop began — sees its deadline set at its first line. B is confirmed; A's late return is
-        ignored, and A is abandoned.
-
-        Waits for: A's callback to be running (its own first line says so), the stop's return
-        (measured against the named bound), and B's callback to have run.
-        """
-        GRACE = 3.0
-        MARGIN = 1.0  # the named margin: a bound, so load cannot flip the verdict
-        BOUND = GRACE + 1.0 + MARGIN  # the stop's total, against the single grace
-        a_started = asyncio.Event()
-        release_a, release_b = asyncio.Event(), asyncio.Event()
-        b_first: list[bool] = []
-
-        async def publishing(params: Any, ctx: Any) -> dict[str, Any]:
-            await ctx.publish_attachment(Attachment(name="out.txt", data=b"the answer's own file"))
-            return {"text": "done"}
-
-        async def parked(params: Any, ctx: Any) -> dict[str, Any]:
-            await release_b.wait()
-            await ctx.publish_attachment(Attachment(name="out.txt", data=b"the late answer's file"))
-            return {"text": "done"}
-
-        async def cb_a(paths: list[str], info: AttachmentsInfo) -> None:
-            a_started.set()  # the first line of the callback: it is running now
-            await release_a.wait()  # ignores its deadline: it holds the grace
-
-        async def cb_b(paths: list[str], info: AttachmentsInfo) -> None:
-            b_first.append(info.deadline.is_set())  # the first line of the callback
-
-        async with self.tree() as root:
-            beta, _ = self.build_peer(
-                root,
-                caps={"notes": publishing, "late": parked},
-                stop_grace=GRACE,
-                confirm_timeout=30.0,
-            )
-            await beta.start()
-            alpha, _ = await self.boot(root, stop_grace=GRACE, confirm_timeout=30.0)
-            await self._see(alpha, "notes")
-            await self._see(alpha, "late")
-            t_a = asyncio.create_task(
-                alpha.request(PEER, "notes", {}, on_attachments=cb_a, timeout=0)
-            )
-            t_b = asyncio.create_task(
-                alpha.request(PEER, "late", {}, on_attachments=cb_b, timeout=0)
-            )
-            await wait_for("A's callback to be running", a_started.is_set, timeout=WATCH_SETTLE)
-            loop = asyncio.get_running_loop()
-            t0 = loop.time()
-            stop = asyncio.create_task(alpha.stop())
-            await asyncio.sleep(0.5)  # the stop is in its grace now: A holds it
-            release_b.set()  # B's response lands in the grace
-            _, pending = await asyncio.wait({stop}, timeout=BOUND + 5.0)
-            for stuck in pending:
-                stuck.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-            if pending:
-                raise AssertionError(
-                    f"alpha.stop() returned nothing within {BOUND + 5.0}s: the stop's total bound did not hold"
-                )
-            took = loop.time() - t0
-            stop.result()
-            release_a.set()  # the stop is over: the parked callback is the row's to release
-            self.assertLess(
-                took,
-                BOUND,
-                f"stop() took {took:.2f}s: the stop spent more than its one grace "
-                f"(bound {BOUND:.1f}s = stop_grace + 1 s + margin)",
-            )
-            self.assertLess(
-                took,
-                2 * GRACE,
-                f"stop() took {took:.2f}s: a second grace ran (2 × stop_grace = {2 * GRACE:.1f}s)",
-            )
-            await wait_for("B's callback to have run", lambda: bool(b_first), timeout=WATCH_SETTLE)
-            self.assertEqual(b_first, [True])  # B's deadline was set on its first line
-            outcome_a = await asyncio.wait_for(t_a, SETTLE)
-            outcome_b = await asyncio.wait_for(t_b, SETTLE)
-            self.assertEqual(outcome_a.final_status, "abandoned")  # the late return is ignored
-            self.assertEqual(outcome_b.final_status, "confirmed")

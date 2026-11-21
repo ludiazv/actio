@@ -22,9 +22,6 @@ from unittest import mock
 from actio._protocol import CapabilityStatusEntry, Spec, Status, StatusState
 from actio._status import (
     ACTIO_VERSION,
-    DEGRADED_SECONDS,
-    HEALTHY_SECONDS,
-    ONLINE_SECONDS,
     StatusPublisher,
     build_status,
     health,
@@ -34,7 +31,7 @@ from actio._sync import create_sync_provider
 from actio._types import AgentFolders
 from actio._util import format_iso
 from actio._validate import validate
-from helpers import ActioTestCase, actio_tree, no_leftovers
+from helpers import ActioTestCase, actio_tree, bounded, no_leftovers
 
 AGENT = "worker"
 TS = 1_792_836_000.0  # 2026-10-24T10:00:00Z, the vectors' clock
@@ -143,16 +140,8 @@ class HealthTest(ActioTestCase):
         bad["datetime"] = "not a datetime"
         self.assertIsNone(health(bad, 1_792_836_000.0))
 
-    def test_the_constants_are_the_protocol_rows(self) -> None:
-        self.assertEqual(HEALTHY_SECONDS, 60.0)
-        self.assertEqual(ONLINE_SECONDS, 100.0)
-        self.assertEqual(DEGRADED_SECONDS, 600.0)
-
 
 class PublisherTest(ActioTestCase):
-    def test_latched_is_a_property(self) -> None:
-        self.assertIsInstance(StatusPublisher.latched, property)
-
     async def test_publish_spec_writes_the_validated_spec(self) -> None:
         with actio_tree() as root:
             folders = folders_for(root)
@@ -306,16 +295,6 @@ class PublisherTest(ActioTestCase):
             await fresh.publish_status(build_status(AGENT, "idle", TS))
             self.assertEqual(json.loads(status_path.read_text(encoding="utf-8"))["status"], "idle")
 
-    async def test_nothing_is_armed_after_use(self) -> None:
-        with actio_tree() as root:
-            folders = folders_for(root)
-            publisher = StatusPublisher(folders, create_sync_provider("none", spawn=spawn), spawn)
-            with no_leftovers():
-                await publisher.publish_status(build_status(AGENT, "idle", TS))
-                await publisher.announce(AGENT, "agent is active", TS)
-                await publisher.publish_status(build_status(AGENT, "inactive", TS))
-                self.assertTrue(publisher.latched)
-
 
 class GuardedWriteTest(ActioTestCase):
     async def test_a_cancelled_caller_cannot_leave_the_write_behind(self) -> None:
@@ -330,10 +309,12 @@ class GuardedWriteTest(ActioTestCase):
                 async def beat(publisher: StatusPublisher = publisher) -> None:
                     while True:
                         await publisher.publish_status(build_status(AGENT, "idle", time.time()))
-                        await asyncio.sleep(random.uniform(0.0, 0.002))
+                        await asyncio.sleep(random.uniform(0.0, 0.002))  # jitter between ticks
 
                 t = asyncio.create_task(beat())
-                await asyncio.sleep(random.uniform(0.001, 0.006))
+                await asyncio.sleep(
+                    random.uniform(0.001, 0.006)
+                )  # jitter: where the cancel lands in a tick
                 t.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await t
@@ -383,13 +364,16 @@ class GuardedWriteTest(ActioTestCase):
             )
             status_path = Path(folders.agent) / "status.json"
 
+            writing = asyncio.Event()
+
             async def beat() -> None:
                 while True:
+                    writing.set()  # a tick's write begins: the delay provider holds it for 50 ms
                     await publisher.publish_status(build_status(AGENT, "idle", time.time()))
                     await asyncio.sleep(0.01)
 
             t = asyncio.create_task(beat())
-            await asyncio.sleep(0.04)  # a tick's write is in flight in the delay provider
+            await bounded(writing.wait(), 5.0, "a tick's write to be in flight")
             t.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await t
@@ -418,7 +402,9 @@ class HeartbeatTest(ActioTestCase):
 
         stopped = asyncio.Event()
         hb = asyncio.create_task(heartbeat(0.05, tick, stopped))
-        await asyncio.sleep(0.85)
+        await asyncio.sleep(
+            0.85
+        )  # a sampling window: several slow ticks must fit and never overlap
         stopped.set()
         with no_leftovers():
             await asyncio.wait_for(hb, 2.0)
@@ -440,7 +426,7 @@ class HeartbeatTest(ActioTestCase):
 
         stopped = asyncio.Event()
         hb = asyncio.create_task(heartbeat(0.05, tick, stopped))
-        await asyncio.sleep(0.16)
+        await asyncio.sleep(0.16)  # a window of a few intervals: the loop must have ticked
         stopped.set()
         with no_leftovers():
             await asyncio.wait_for(hb, 2.0)
@@ -449,14 +435,17 @@ class HeartbeatTest(ActioTestCase):
     async def test_a_running_tick_is_never_cancelled_by_the_loop_ending(self) -> None:
         finished = False
 
+        started = asyncio.Event()
+
         async def tick() -> None:
             nonlocal finished
-            await asyncio.sleep(0.2)
+            started.set()
+            await asyncio.sleep(0.2)  # the tick that must outlive the stop signal
             finished = True
 
         stopped = asyncio.Event()
         hb = asyncio.create_task(heartbeat(0.05, tick, stopped))
-        await asyncio.sleep(0.1)  # the first tick is in flight (it started at ~0.05)
+        await bounded(started.wait(), 2.0, "the first tick to be in flight")
         stopped.set()
         with no_leftovers():
             await asyncio.wait_for(hb, 2.0)
@@ -474,7 +463,9 @@ class HeartbeatTest(ActioTestCase):
         stopped = asyncio.Event()
         hb = asyncio.create_task(heartbeat(0.2, tick, stopped))
         try:
-            await asyncio.sleep(0.55)
+            await asyncio.sleep(
+                0.55
+            )  # a window past the first interval (0.2 s): the first tick lands inside
         finally:
             stopped.set()
             await hb

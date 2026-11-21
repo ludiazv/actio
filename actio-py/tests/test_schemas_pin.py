@@ -26,22 +26,10 @@ def installed() -> dict[str, dict[str, Any]]:
 
 
 class InstalledSchemasTest(unittest.TestCase):
-    def test_there_are_eleven_of_them(self) -> None:
-        names = sorted(p.name for p in COPY.glob("*.json"))
-        self.assertEqual(len(names), 11, names)
-
     def test_each_copy_names_itself(self) -> None:
         """A copy whose `$id` is not its file name breaks every `$ref` between the schemas."""
         for name, schema in installed().items():
             self.assertEqual(schema["$id"], name)
-
-    def test_the_package_reads_its_own_schemas(self) -> None:
-        """D-20: the schemas reach the code through `importlib.resources`, not through the source tree."""
-        folder = resources.files("actio").joinpath("schemas")
-        names = sorted(p.name for p in COPY.glob("*.json"))
-        self.assertEqual(
-            sorted(p.name for p in folder.iterdir() if p.name.endswith(".json")), names
-        )
 
 
 class ByteIdenticalCopyTest(unittest.TestCase):

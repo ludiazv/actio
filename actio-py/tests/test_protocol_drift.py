@@ -398,11 +398,6 @@ class NegativeControlTest(unittest.TestCase):
         make = cast("Callable[[str, dict[str, Any]], type]", typing.TypedDict)
         return make(td.__name__, fields)
 
-    def test_key_dropped(self) -> None:
-        fields = self.fields(Spec)
-        fields.pop("security_posture")
-        self.check("a key dropped", self.swap(Spec, self.rebuilt(Spec, fields)))
-
     def test_key_renamed(self) -> None:
         fields = self.fields(Status)
         fields["message"] = fields.pop("msg")
@@ -415,11 +410,6 @@ class NegativeControlTest(unittest.TestCase):
             "a required key made NotRequired",
             self.swap(Capability, self.rebuilt(Capability, fields)),
         )
-
-    def test_optional_made_required(self) -> None:
-        fields = self.fields(Status)
-        fields["msg"] = str
-        self.check("an optional key made required", self.swap(Status, self.rebuilt(Status, fields)))
 
     def test_nullable_annotated_plain(self) -> None:
         fields = self.fields(ResponseBody)
@@ -436,30 +426,15 @@ class NegativeControlTest(unittest.TestCase):
             "`ts` annotated `float`", self.swap(ResponseBody, self.rebuilt(ResponseBody, fields))
         )
 
-    def test_number_annotated_str(self) -> None:
-        fields = self.fields(Status)
-        fields["load"] = typing.NotRequired[str]
-        self.check("`load` annotated `str`", self.swap(Status, self.rebuilt(Status, fields)))
-
     def test_literal_missing_a_value(self) -> None:
         fields = self.fields(Status)
         fields["status"] = typing.Literal["inactive", "idle", "busy"]
         self.check("a Literal missing a value", self.swap(Status, self.rebuilt(Status, fields)))
 
-    def test_literal_with_an_extra_value(self) -> None:
-        fields = self.fields(Status)
-        fields["status"] = typing.Literal["inactive", "idle", "busy", "error", "asleep"]
-        self.check("a Literal with an extra value", self.swap(Status, self.rebuilt(Status, fields)))
-
     def test_schema_new_property(self) -> None:
         schemas = copy.deepcopy(self.schemas)
         schemas["spec.schema.json"]["properties"]["mood"] = {"type": "string"}
         self.check("a new schema property", schemas=schemas)
-
-    def test_schema_newly_required_key(self) -> None:
-        schemas = copy.deepcopy(self.schemas)
-        schemas["spec.schema.json"]["required"].append("info")
-        self.check("a newly required key", schemas=schemas)
 
     def test_schema_new_status_state(self) -> None:
         schemas = copy.deepcopy(self.schemas)

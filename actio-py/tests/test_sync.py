@@ -110,7 +110,9 @@ class MutagenTest(unittest.IsolatedAsyncioTestCase):
                 provider.notify()
                 provider.notify()
                 provider.notify()
-                await asyncio.sleep(MUTAGEN_DEBOUNCE_MS / 1000 + 1.0)
+                await asyncio.sleep(
+                    MUTAGEN_DEBOUNCE_MS / 1000 + 1.0
+                )  # wait out the debounce: the protocol timer under test
             self.assertEqual(log.read_text(encoding="utf-8").splitlines(), ["run"])
             provider.close()
 
