@@ -96,7 +96,11 @@ is not running, so a failed `start()` leaves nothing armed.
    C2: close the nuntium watcher, drop view and bookkeeping, `sync.close()`.
 
 **restart** (D-10). The receiver archives the command, then `stop({ force })`, then waits `delay` seconds
-(clamped 0..60), then `start()` in process. Registrations survive; `enabledState` does not.
+(clamped 0..60), then `start()` in process. Registrations survive; `enabledState` does not. A caller's `stop()`
+or `start()` during the delay, or a caller's `stop()` during the restart's own stop phase, cancels the restart:
+it never starts, and one `log` line says "restart cancelled by stop" or "by start" (the restart's own stop is an
+internal `stopImpl`, not a caller's). A restart command that arrives while a caller's `stop()` is still running is
+cancelled the same way (`stopWanted`).
 **enable** rewrites `spec.json` with `disabled`, then announces; **ping** rewrites spec and status with a fresh
 `datetime`, then announces. Both are archived first. **fail(message)** sets `error` and announces; it is
 terminal (no recovery, no teardown) and a second call is a no-op. `syncBusy()` never overrides `inactive` or `error`.
@@ -203,7 +207,14 @@ processing it.
 
 **D-10 Restart and enable.** Restart archives the command first, stops (honouring `force`), waits `delay`
 seconds clamped to 0..60 (`RESTART_DELAY_MAX_SECONDS`, so a commander cannot hold the agent down), and starts
-again in process. `disabled` is agent state set only by `enable`, re-applied by every spec rebuild (`ping`
+again in process, unless a caller's `stop()` or `start()` cancels it first: `pendingRestart` (an
+`AbortController`) is set from the restart's stop phase until its own `start()`, `sleep` is abortable, and the
+restart checks the signal and `stopWanted` (set by a caller's `stop()`, cleared by a caller's `start()`) before
+starting, with no await between that check and the start's `running = true`. A failed stop phase leaves nothing
+pending. A caller's `stop()` that lands during the restart's stop phase resolves before the agent is `inactive`, as
+any second stop does (D-9). A caller's `start()` only cancels when the agent is stopped (during the
+delay); while the restart's stop phase still runs it throws "already started" and the restart goes on. A newer
+restart replaces an older pending one. `disabled` is agent state set only by `enable`, re-applied by every spec rebuild (`ping`
 included) and cleared by a fresh `start()`; the options never carry it.
 
 **D-11 Header consistency.** Every cancellation, response and confirmation must equal the tracked request's header

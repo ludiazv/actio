@@ -12,6 +12,7 @@
 package actio
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -104,10 +105,12 @@ func (r *requestor) request(ctx context.Context, dst AgentID, name string, param
 		r.inflight.Add(1)
 	}
 	r.mu.Unlock()
+	r.st.kickBusy() // D-8: busy at once; never under r.mu
 	defer func() {
 		r.mu.Lock()
 		r.out--
 		r.mu.Unlock()
+		r.st.kickBusy() // D-8: idle at once
 		if tracked {
 			r.inflight.Done()
 		}
@@ -289,6 +292,11 @@ func (r *requestor) capture(ex *outbound) (resRaw []byte, body *ResponseBody, ok
 		r.reportIgnored(path, raw, "header mismatch (D-11)")
 		return nil, nil, false
 	}
+	// D-14: a body that is a JSON string is an encrypted (base64) body. The peer answered, so the
+	// exchange is confirmed with no body to present.
+	if trimmed := bytes.TrimLeft(file.Response, " \t\r\n"); len(trimmed) > 0 && trimmed[0] == '"' {
+		return raw, nil, true
+	}
 	body, err = validateResponseBody(file.Response)
 	if err != nil {
 		return nil, nil, false
@@ -337,7 +345,7 @@ func (r *requestor) confirm(ex *outbound, resRaw []byte, body *ResponseBody, fin
 	// The callback runs strictly before the outreq line and the .con.json write, on its own
 	// goroutine, with the stop bound: the stopGraceTimer in runCallback, then abandon.
 	// Not called for no callback, an empty list, or a cancelled request.
-	if opts.OnAttachments != nil && len(cbNames) > 0 && final != FinalCancelled {
+	if opts.OnAttachments != nil && body != nil && len(cbNames) > 0 && final != FinalCancelled {
 		ctx, cancel := r.callbackCtx(ex, body) // The deadline signal; Stop fires it
 		abandonedOut, abandoned := runCallback(st, ctx, cancel, opts.OnAttachments, r.stopCh, st.config.StopGrace, ex, body, &out, cbNames, cbPaths)
 		if abandoned {

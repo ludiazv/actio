@@ -281,6 +281,91 @@ test("restart (D-10): archive, stop, delay, and a fresh start that announces act
   assert.deepEqual(out.response?.result, { text: "echo: again" }, "the agent works again after the restart");
 });
 
+/** Resolves once `ms` of wall time have passed, polling with a bound: for "nothing happens after the delay". */
+const waitPast = (ms: number): Promise<void> => {
+  const until = Date.now() + ms;
+  return waitFor(() => Date.now() >= until, ms + 2_000);
+};
+
+const logsOf = (lines: DiariumLine[]): string[] => lines.filter((l) => l.event === "log").map((l) => String(l.event_data));
+
+/** Private on purpose: no observable tells that the restart is already in its stop phase (D-10). */
+const restartPending = (a: ActioAgent): boolean => (a as unknown as { pendingRestart: unknown }).pendingRestart !== null;
+
+test("D-10: a stop during the restart delay cancels the restart and returns promptly", opts, async (t) => {
+  const h = await harness(t);
+  const { a, b } = await pair(h);
+  await a.command("beta", "restart", { force: false, delay: 2 });
+  await waitFor(async () => statusEvents(await diaryOf(h.root, "beta")).join(">") === "idle>inactive", 8_000);
+  const started = Date.now();
+  await b.stop();
+  assert.ok(Date.now() - started < 1_000, "stop() does not wait out the 2 s delay");
+  await waitPast(2_500); // the delay has passed
+  assert.deepEqual(statusEvents(await diaryOf(h.root, "beta")), ["idle", "inactive"], "no start after the delay");
+  assert.equal((await statusOf(h.root, "beta")).status, "inactive");
+  assert.ok(logsOf(await diaryOf(h.root, "beta")).includes("restart cancelled by stop"), "the cancellation is logged");
+});
+
+test("D-10: a stop during the restart's own stop phase wins", opts, async (t) => {
+  const h = await harness(t);
+  const { a, b } = await pair(h, (_alpha, beta) => beta.capability(SLOW, slowHandler), {
+    timers: { stopGrace: 3_000 },
+  });
+  const slow = a.request("beta", "slow", { seconds: 1 }).catch(() => undefined);
+  await waitFor(async () => (await statusOf(h.root, "beta")).status === "busy", 6_000);
+  await a.command("beta", "restart", { force: false, delay: 1 });
+  await waitFor(async () => finalsOf(await diaryOf(h.root, "beta"), "inreq").includes("completed"), 6_000); // archived
+  await waitFor(() => restartPending(b), 4_000); // the restart is in its stop phase, held by the handler
+  assert.equal((await statusOf(h.root, "beta")).status, "busy", "the grace is still waiting for the handler");
+  await b.stop(); // the caller's stop lands now
+  await waitFor(async () => (await statusOf(h.root, "beta")).status === "inactive", 8_000);
+  await waitPast(1_500);
+  assert.equal((await statusOf(h.root, "beta")).status, "inactive", "the restart never started");
+  assert.ok(logsOf(await diaryOf(h.root, "beta")).includes("restart cancelled by stop"));
+  await slow;
+});
+
+test("D-10: a start during the restart delay wins, and the restart does not start a second time", opts, async (t) => {
+  const h = await harness(t);
+  const { a, b, eb } = await pair(h);
+  await a.command("beta", "restart", { force: false, delay: 2 });
+  // start() throws while the restart's stop phase still runs; it succeeds once the agent is stopped.
+  await waitFor(async () => {
+    try {
+      await b.start();
+      return true;
+    } catch (err) {
+      if (!/already started/.test(String(err))) throw err; // only "still running" means try again
+      return false;
+    }
+  }, 8_000);
+  await waitPast(2_500); // the delay has passed
+  assert.deepEqual(statusEvents(await diaryOf(h.root, "beta")), ["idle", "inactive", "idle"], "one start only");
+  assert.ok(logsOf(await diaryOf(h.root, "beta")).includes("restart cancelled by start"));
+  assert.ok(!eb.some((e) => e.event === "log" && /already started/.test(e.message)), "no 'already started' error");
+  await waitFor(() => a.agmen().get("beta")?.health === "healthy", 6_000);
+  const out = await a.request("beta", "echo", { text: "once" });
+  assert.deepEqual(out.response?.result, { text: "echo: once" }, "the agent that the caller started serves");
+});
+
+test("D-10: a restart command that arrives while a caller's stop is still running never starts", opts, async (t) => {
+  const h = await harness(t);
+  const { a, b } = await pair(h, (_alpha, beta) => beta.capability(SLOW, slowHandler), {
+    timers: { stopGrace: 3_000 },
+  });
+  const slow = a.request("beta", "slow", { seconds: 1 }).catch(() => undefined);
+  await waitFor(async () => (await statusOf(h.root, "beta")).status === "busy", 6_000);
+  const stopping = b.stop(); // not awaited: the grace waits for the handler
+  await a.command("beta", "restart", { force: false, delay: 1 });
+  await waitFor(async () => logsOf(await diaryOf(h.root, "beta")).includes("restart cancelled by stop"), 6_000);
+  await stopping;
+  await waitPast(1_500); // the delay has passed
+  const events = statusEvents(await diaryOf(h.root, "beta"));
+  assert.equal(events[events.length - 1], "inactive", `no start after the stop: ${events.join(">")}`);
+  assert.equal((await statusOf(h.root, "beta")).status, "inactive");
+  await slow;
+});
+
 test("a deleted own inbox is a watch error: log event, status error, announce (D-22)", opts, async (t) => {
   const h = await harness(t);
   const { a, ea } = await pair(h);

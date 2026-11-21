@@ -59,7 +59,8 @@ type CommandContext struct {
 }
 
 // Outcome is the end of a request (lane B). FinalStatus is "confirmed", "cancelled" or "abandoned";
-// Response is nil when no response was received. A peer's error answer is not a Go error: check
+// Response is nil when no response was received, or when the response body was encrypted (base64,
+// D-14). A peer's error answer is not a Go error: check
 // Response.Error. Attachments is the forum-relative names the response listed, in order, and []
 // when there is none; a caller without a callback still learns what it missed. AttachmentsError
 // is the callback's error message, or none.

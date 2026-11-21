@@ -213,18 +213,11 @@ The differences we know of are listed here. Why Go does what it does is in `inte
 - **A `stop` command always finishes.** It is bounded by `StopGrace` + 30 s, and `Stop` by its context. In `actio-ts`
   the command lane and the stop path wait for a handler that never returns, so such a handler leaves the agent unable to
   stop.
-- **A stop or a start during a `restart` delay cancels the restart.** Both implementations clamp the delay at 60 s. In
-  `actio-ts` nothing cancels the wait: a `stop` during it is ignored, and a start during it makes the restart's own start fail.
 - **Commands can overlap.** Each custom command handler runs on its own goroutine. `actio-ts` runs commands one at a
   time, in rid order.
-- **`busy` is published at the next status write, not at once.** `actio-ts` writes the status when work starts or ends;
-  here a peer sees `busy` on a state change, the heartbeat or `ping`, so by up to `HeartbeatInterval` late, and no
-  `status` diarium line or event is made for it.
 - **A stop does not wait for confirmations.** `actio-ts` gives answered exchanges up to one second to receive their
   confirmation before archiving. Here they are archived at once, so such an exchange can end `completed` instead of
   `confirmed` in the diarium.
-- **A base64 (encrypted) response is not an answer.** `actio-ts` treats it as received and confirms the exchange; here
-  it is ignored, and the exchange waits out its timeout.
 - **Invalid UTF-8 is accepted.** `actio-ts` ignores a protocol file that is not valid UTF-8; here the JSON decoder
   replaces the bad bytes with U+FFFD and the file is used.
 - **Attachment paths may not leave `forum` through a symlink.** Both implementations apply the same name rule; only
