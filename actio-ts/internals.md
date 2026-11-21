@@ -333,6 +333,7 @@ Choices the protocol text leaves open, or readings that are not obvious from the
   `Date.now()` (real timers are for waits only).
 - Peer-supplied schemas and specs are data: skip, log once, or ignore; never let them break the agent (D-19).
 - Public surface only through `index.ts`; a new export goes there (`test/unit/index.test.ts` covers the entry).
+- `scripts/code-rules.mjs` (part of `npm run check`) greps what no linter does: no bare fs write outside `io.ts`.
 - A choice the protocol leaves open, or a deliberate deviation, gets a `D-<n>` entry here and is cited in the
   code comment next to it. Keep numbers stable: the sibling ports reference them.
 
@@ -347,7 +348,7 @@ Choices the protocol text leaves open, or readings that are not obvious from the
 
 ```sh
 npm ci
-npm run check            # gen:check + tsc --noEmit + unit, vectors and e2e
+npm run check            # gen:check + tsc --noEmit + the code-rules lint + unit, vectors and e2e
 npm test                 # gen:check + the node:test suite only
 node ../actio-common/run.mjs --impl ts   # the cross-implementation scenarios, ts only
 npm run check:publish    # check + those scenarios + build + scripts/pack-smoke.mjs
