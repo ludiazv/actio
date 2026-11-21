@@ -229,6 +229,11 @@ uv run python -X dev -W error -m unittest discover -s tests -p 'test_receiver.py
 - Do not test implementation details the code may change: task names, internal tables (`_exchanges`, `_markers`), number of thread hops, which pool ran a call, wording of non-protocol log messages, relative order of independent events.
 - A new behaviour that touches a rule in this file gets a test at the lowest layer that can fail for it; ordering rules (line before file, items before envelope) get an agent or e2e test.
 - Tests cite the protocol section or a D-id, never a process id.
+- The chaos run (`scripts/chaos.py`, outside the unit suite) is the stress driver for the outbound
+  lane: seeded random cancels, restarts mid-request and inbox removals, every wait bounded, the
+  ledger and the no-leftover checks after every round. Run `uv run python scripts/chaos.py
+  [--seed N] [--rounds N] [--duration S]` from `actio-py/`; exit 0 is a pass, 1 a failure with the
+  round's report. It is not part of the standing checks: run it when the outbound lane changes.
 
 ## Known gaps
 
