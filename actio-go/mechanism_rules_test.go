@@ -1,7 +1,7 @@
 package actio
 
-// Mechanism rules: the numbers of an exchange reach the handler byte-exact (T-4), a peer
-// capability schema with an external $ref is refused at compile without any read (T-8), and an
+// Mechanism rules: the numbers of an exchange reach the handler byte-exact (D-19), a peer
+// capability schema with an external $ref is refused at compile without any read (D-19), and an
 // answer that was not written leaves the exchange unsettled with one log line naming the rid (D-22).
 
 import (
@@ -70,7 +70,7 @@ func TestRecvAnswerNotWrittenLeftUnsettled(t *testing.T) {
 	}
 }
 
-// T-4: a request whose parameters carry a 20-digit integer and a fractional number arrives at
+// Numbers (D-19): a request whose parameters carry a 20-digit integer and a fractional number arrives at
 // the handler's json.RawMessage with exactly those bytes: the parameters are stored as exchanged,
 // and no decode re-codes a number to a float64.
 func TestHandlerSeesBigNumbersByteExact(t *testing.T) {
@@ -107,7 +107,7 @@ func TestHandlerSeesBigNumbersByteExact(t *testing.T) {
 	}
 }
 
-// T-4: a peer's status.json with a count too large for a float64 to carry exactly (2^53+1)
+// Numbers (D-19): a peer's status.json with a count too large for a float64 to carry exactly (2^53+1)
 // passes validation, and the decoded count is the file's value, not a re-coded float.
 func TestPeerStatusWithBigCountPassesValidation(t *testing.T) {
 	root := t.TempDir()
@@ -132,7 +132,7 @@ func TestPeerStatusWithBigCountPassesValidation(t *testing.T) {
 	}
 }
 
-// T-4: a number in free content (the spec's `info`, a map[string]any) must keep the exact digits
+// Numbers (D-19): a number in free content (the spec's `info`, a map[string]any) must keep the exact digits
 // of the file: the decode carries it as a json.Number, not a float64. This is the leg a decode
 // that drops UseNumber turns red on: without it, the number lands as a float64 and the digits
 // beyond 2^53 are gone.
@@ -151,7 +151,7 @@ func TestBigNumberInFreeContentKeepsExactDigits(t *testing.T) {
 	}
 }
 
-// T-8: a peer spec.json whose capability schema carries an external $ref is schema-valid (the
+// External $ref (D-19): a peer spec.json whose capability schema carries an external $ref is schema-valid (the
 // spec does not compile the sub-schemas), and the compile of the capability refuses the
 // reference: no file, no network. The loader's refusal reason is in the error, and the no-read
 // half is proven by a sentinel: a file at a temp path that holds a valid schema document, which
