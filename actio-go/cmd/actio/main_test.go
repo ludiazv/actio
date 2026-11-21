@@ -439,7 +439,7 @@ func TestRunValidate(t *testing.T) {
 	// "no validator". Each row asserts the exit code AND the word the CLI prints, so a rename of
 	// the .json → request fallback cannot hide behind an exit code.
 	t.Run("the seven reference rows", func(t *testing.T) {
-		requestBody, err := os.ReadFile("../../testdata/vectors/request/valid/01-a1-request.json")
+		requestBody, err := os.ReadFile("../../../actio-common/vectors/request/valid/01-a1-request.json")
 		if err != nil {
 			t.Fatal(err)
 		}

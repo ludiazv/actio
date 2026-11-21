@@ -496,7 +496,7 @@ func TestValidateResolvesNameThenBytes(t *testing.T) {
 		return p
 	}
 	// A valid request envelope (wrapped) body, from the library's own test vectors.
-	requestBody, err := os.ReadFile(filepath.Join("testdata", "vectors", "request", "valid", "01-a1-request.json"))
+	requestBody, err := os.ReadFile(filepath.Join(vectorsDir, "request", "valid", "01-a1-request.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -749,7 +749,7 @@ func TestPvReasonHasNoFileURI(t *testing.T) {
 // whitespace removed. The diarium test compacts it further, because a diarium line is one line.
 func writtenRequestVector(t *testing.T) []byte {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("testdata", "vectors", "request", "valid", "01-a1-request.json"))
+	raw, err := os.ReadFile(filepath.Join(vectorsDir, "request", "valid", "01-a1-request.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,4 +1,4 @@
-// Conformance vector runner: walks test/vectors/<schema>/{valid,invalid} and asserts
+// Conformance vector runner: walks ../actio-common/vectors/<schema>/{valid,invalid} and asserts
 // each file against the matching validate.ts validator. One test() per schema folder; an unknown
 // folder (or a missing one) fails the suite, so new schemas cannot slip in untested.
 import assert from "node:assert/strict";
@@ -33,7 +33,7 @@ const VALIDATORS: Record<string, (x: unknown) => Validated<unknown>> = {
   status: validateStatus,
 };
 
-const VECTORS_DIR = path.join(import.meta.dirname, "..", "vectors");
+const VECTORS_DIR = path.join(import.meta.dirname, "..", "..", "..", "actio-common", "vectors");
 
 test("vectors: the folder contains exactly the known schema folders", async () => {
   const folders = (await readdir(VECTORS_DIR, { withFileTypes: true }))

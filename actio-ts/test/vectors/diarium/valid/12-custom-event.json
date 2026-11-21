@@ -1,8 +1,0 @@
-{
-  "id": "summarizer",
-  "datetime": "2026-10-24T10:02:01Z",
-  "event": "gc_done",
-  "event_data": {
-    "freed": 128
-  }
-}

@@ -207,7 +207,7 @@ Layers (`tests/`, `unittest` only):
 | agent | `test_agent.py` | A live `ActioAgent` on a real watcher and temp tree: lifecycle, heartbeat, seams. |
 | e2e | `test_e2e.py` | Two live agents in one tree, public API only; asserts file order in the inbox, empty inbox after archive, valid diarium lines, attachments cleaned. |
 | example, cli | `test_example.py`, `test_cli.py` | The echo agent as a child process; the CLI in-process. |
-| vectors | `test_vectors.py`, `vectors/<kind>/{valid,invalid}` | Copied schema vectors for the ten kinds; every reason is one line, at most 200 characters, quotes no value. |
+| vectors | `test_vectors.py`, `../actio-common/vectors/<kind>/{valid,invalid}` | The shared schema vectors for the ten kinds; every reason is one line, at most 200 characters, quotes no value. |
 | drift | `test_protocol_drift.py`, `test_schemas_pin.py` | `_protocol.py` against the schemas (with negative controls); `schemas/` byte-identical to `../doc/schemas/`. |
 | api | `test_api.py` | The public surface is pinned. |
 | interop | `interop/test_interop.py` | This agent and the TS reference on one tree; needs `../actio-ts` and Node; slow, so not part of the per-commit run. |

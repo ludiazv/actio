@@ -332,7 +332,7 @@ Choices the protocol text leaves open, or readings that are not obvious from the
 | Layer | Location | Purpose |
 | --- | --- | --- |
 | Unit | `test/unit/*.test.ts` | One file per module (receiver, requestor, agent, io, watch, sync, status, discovery, validate, diarium, attachments, CLI, public exports). Fake clock, temp root, no real peers. |
-| Vectors | `test/vectors/<schema>/{valid,invalid}/*.json`, runner `test/unit/vectors.test.ts` | Protocol samples run through `validate.ts`; one test per schema folder, and an unknown or missing folder fails the suite. Add a vector with every schema rule. |
+| Vectors | `../actio-common/vectors/<schema>/{valid,invalid}/*.json` (the shared copy), runner `test/unit/vectors.test.ts` | Protocol samples run through `validate.ts`; one test per schema folder, and an unknown or missing folder fails the suite. Add a vector with every schema rule. |
 | End to end | `test/e2e/*.e2e.test.ts` | Several agents in one process over a real temp root, through the public API; attachments through the public API only; a child-process run of `examples/echo-agent.ts` and a CLI smoke test. |
 | Black box | `test/blackbox/blackbox.mjs` | Imports no actio-ts code: spawns the echo example, writes envelopes by hand, validates every file the agent produces with its own Ajv built from `../doc/schemas/`. An optional argument (`npm run blackbox -- <checkout>`) probes another implementation. Trust it for protocol behaviour. |
 

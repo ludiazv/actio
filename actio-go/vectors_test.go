@@ -1,4 +1,4 @@
-// The conformance vector runner: walks testdata/vectors/<kind>/{valid,invalid} and asserts each
+// The conformance vector runner: walks ../actio-common/vectors/<kind>/{valid,invalid} and asserts each
 // file against the matching validator, mirroring the reference harness. One subtest per kind and
 // per file, so a failure names the file. The folder must hold exactly the ten known kind
 // folders, and the valid vectors must round-trip through the pinned structs.
@@ -17,8 +17,8 @@ import (
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
-// vectorsDir is the committed copy of the reference vectors.
-const vectorsDir = "testdata/vectors"
+// vectorsDir is the shared conformance vectors in ../actio-common, the one copy every implementation runs.
+const vectorsDir = "../actio-common/vectors"
 
 // vectorKinds is the ten kind folders the vector tree must hold, each mapped to the validator of
 // its file shape. A diarium vector is one line, validated with validateDiariumLine, not a whole

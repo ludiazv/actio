@@ -34,7 +34,6 @@ disagree, fix this file.
 | `cmd/actio` | CLI: `ls`, `diarium`, `call`, `cmd`, `broadcast`, `validate`. Uses only the public API (`Scan`, `HealthOf`, `Call`, `SendCommand`, `Broadcast`, `Validate`, `KindOf`). |
 | `internal/schema` | `go:embed` of the eleven protocol schemas, byte-identical to `../doc/schemas`. |
 | `examples/echo` | The conformance target agent (echo, sleep, fail, disabled and private capabilities). It installs the signal handler; the library never does. |
-| `testdata/vectors` | Schema conformance vectors, a byte-identical copy of `../actio-ts/test/vectors`. |
 | `scripts/` | `stress.sh` (repeat the lifecycle, flake-prone and attachment test groups under `-race`) and `flake-repro.sh`; see Testing rules. |
 
 Entry points by owner: agent lifecycle and exchanges from an agent in `agent.go`; agent-less exchanges (`Call`,
@@ -392,9 +391,9 @@ Layout:
 | Cross-cutting | `envelope_writes_test.go`, `mechanism_rules_test.go` | Rules that no one source file owns: each envelope name is created once and never written in place (the test's own fsnotify watcher on the inbox), numbers keep their bytes, a peer schema's external `$ref` is refused without a read, an answer that could not be written leaves the exchange unsettled. |
 | Public-API | `attachments_api_test.go` (package `actio_test`) | The attachment flows through exported identifiers only; if one needs an internal, the API is incomplete. |
 | End to end | `e2e_a_test.go`, `e2e_b_test.go` | Multi-agent scenarios through the public API on real folders: files, diarium final statuses, events, answer codes. |
-| Vectors | `vectors_test.go`, `testdata/vectors` | Each valid/invalid vector per kind against its validator; valid ones round-trip through the structs. |
+| Vectors | `vectors_test.go`, `../actio-common/vectors` (the shared copy) | Each valid/invalid vector per kind against its validator; valid ones round-trip through the structs. |
 | Drift | `protocol_drift_test.go`, `scaffold_test.go` | Structs match schemas by reflection; every embedded schema compiles. |
-| Pin | `pin_test.go` | Embedded schemas and vector copies are byte-identical to `../doc/schemas` and `../actio-ts/test/vectors`. |
+| Pin | `pin_test.go` | The embedded schemas are byte-identical to `../doc/schemas`. |
 | Interop | `interop_test.go`, build tag `interop` | Go and the TS agent in one root, calling each other and validating each other's files. Needs `actio-ts` checked out beside the module. |
 | CLI | `cmd/actio/main_test.go` | Argument parsing, exit codes, output of each subcommand on a fixture root. |
 
