@@ -203,7 +203,7 @@ test("mutagen: close() cancels the debounce but never drops a promised follow-up
   assert.equal(count(await logLines(log), "run"), 2);
 });
 
-test("mutagen: a failing binary still reports onError once per run, coalesced runs included (I-1)", async (t) => {
+test("mutagen: a failing binary still reports onError once per run, coalesced runs included", async (t) => {
   const log = await slowFake(t, 0.3, 1); // every run fails
   const errors: Error[] = [];
   const p = createSyncProvider("mutagen:s1", (err) => errors.push(err));
