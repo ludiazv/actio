@@ -394,7 +394,6 @@ Layout:
 | Vectors | `vectors_test.go`, `../actio-common/vectors` (the shared copy) | Each valid/invalid vector per kind against its validator; valid ones round-trip through the structs. |
 | Drift | `protocol_drift_test.go`, `scaffold_test.go` | Structs match schemas by reflection; every embedded schema compiles. |
 | Pin | `pin_test.go` | The embedded schemas are byte-identical to `../doc/schemas`. |
-| Interop | `interop_test.go`, build tag `interop` | Go and the TS agent in one root, calling each other and validating each other's files. Needs `actio-ts` checked out beside the module. |
 | CLI | `cmd/actio/main_test.go` | Argument parsing, exit codes, output of each subcommand on a fixture root. |
 
 Commands (environment: `GOTOOLCHAIN=local`, `CGO_ENABLED=1` for the race detector):
@@ -403,7 +402,6 @@ Commands (environment: `GOTOOLCHAIN=local`, `CGO_ENABLED=1` for the race detecto
 gofmt -l . && go vet ./... && GOOS=windows go vet ./...
 go test -race -count=1 ./...
 GOMAXPROCS=1 go test -race -count=1 ./...
-go test -tags interop -race -count=1 -run TestInterop .
 for p in 4 16 1; do GOMAXPROCS=$p go test -race -count=40 -run '^TestAgent' .; done   # lifecycle flakes
 scripts/stress.sh   # lifecycle (x40 at GOMAXPROCS 4, 16, 1), flake-prone (x25) and attachment (x20) groups at 4 and 1; tens of minutes
 scripts/flake-repro.sh [N]   # the flake-prone group at GOMAXPROCS=1, x25, N times (default 3), one log per run in a temp dir

@@ -1,6 +1,6 @@
 // The end-to-end suite, part 2: the robustness scenarios E14–E21, through the public API, on
 // t.TempDir() roots, with the protocol's timers shrunk. The request/command scenarios E1–E13 are in
-// e2e_a_test.go. The interop half is in interop_test.go, behind the interop build tag.
+// e2e_a_test.go. Runs against the other implementations live in ../actio-common.
 package actio
 
 import (
