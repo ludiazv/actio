@@ -1,0 +1,8 @@
+{
+  "impl": "ts",
+  "dir": "../actio-ts",
+  "build": [],
+  "echo": { "cwd": "{dir}", "argv": ["{node}", "--import", "tsx", "examples/echo-agent.ts"] },
+  "cli": { "cwd": "{dir}", "argv": ["{node}", "--import", "tsx", "src/cli.ts"] },
+  "env": {}
+}
