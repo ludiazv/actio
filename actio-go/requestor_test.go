@@ -963,6 +963,76 @@ func TestRequestMalformedResponseThenValidIsConfirmed(t *testing.T) {
 	settleGoroutines(t, before)
 }
 
+// D-14: a schema-valid response whose body is a base64 string (an encrypted body) is a received
+// answer with no body: the exchange confirms well inside its timeout, the outcome has no
+// response and no attachments, and the attachments callback is not run.
+func TestRequestBase64ResponseIsReceived(t *testing.T) {
+	events := make(chan Event, 64)
+	x := newReqTest(t, "me", "peer", events)
+	before := runtime.NumGoroutine()
+
+	called := make(chan struct{}, 1)
+	type result struct {
+		out Outcome
+		err error
+	}
+	res := make(chan result, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() {
+		out, err := x.r.request(ctx, "peer", "cap", nil, RequestOptions{
+			Timeout: 30 * time.Second,
+			OnAttachments: func(context.Context, RID, []string, []string) error {
+				called <- struct{}{}
+				return nil
+			},
+		})
+		res <- result{out, err}
+	}()
+	rid := waitForRequest(t, x.inbox)
+	file := ResponseFile{
+		Header:   Header{RID: rid, Src: x.src, Dst: x.dst, Datetime: formatISO(time.Now()), Type: TypeRequest, ActioVersion: ProtocolVersion},
+		Response: json.RawMessage(`"ZW5jcnlwdGVkIGJvZHk="`),
+	}
+	raw, err := json.Marshal(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFileAtomic(t, filepath.Join(x.inbox, string(rid)+".res.json"), raw)
+
+	var got result
+	select {
+	case got = <-res:
+	case <-time.After(answerBound):
+		t.Fatalf("the exchange never came back within %s (bound: answerBound)", answerBound)
+	}
+	if got.err != nil {
+		t.Fatalf("request returned an error: %v", got.err)
+	}
+	if got.out.FinalStatus != FinalConfirmed {
+		t.Fatalf("final status: %s, want %s", got.out.FinalStatus, FinalConfirmed)
+	}
+	if got.out.Response != nil {
+		t.Fatalf("outcome response: %+v, want nil", got.out.Response)
+	}
+	if got.out.Attachments == nil || len(got.out.Attachments) != 0 {
+		t.Fatalf("outcome attachments: %#v, want an empty non-nil list", got.out.Attachments)
+	}
+	select {
+	case <-called:
+		t.Fatal("the attachments callback ran for a response with no body")
+	default:
+	}
+	x.assertDiariumStatus(t, rid, FinalConfirmed)
+	if _, err := os.Stat(filepath.Join(x.inbox, string(rid)+".con.json")); err != nil {
+		t.Fatalf("the confirmation file is missing: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(x.inbox, string(rid)+".can.json")); err == nil {
+		t.Fatal("a cancellation was written for an answered exchange")
+	}
+	settleGoroutines(t, before)
+}
+
 // assertDiariumStatus finds the exchange's outreq line and checks its final status.
 func (x *reqTest) assertDiariumStatus(t *testing.T, rid RID, want string) {
 	t.Helper()

@@ -260,8 +260,8 @@ Numbers are the project's decision ids and match `actio-ts`; deviations from it 
   the reference writes `confirmed`. Status goes before the announce at start as well as at stop, so a `Start` that ends
   inside the announce delay still leaves `inactive` on disk.
 - **D-10, restart and enable.** `restart` = stop, wait the delay, start fresh in the same object, `Done` unchanged.
-  The delay is clamped to 60 s, as in the reference. Deviation: a stop or a start cancels a pending restart (the
-  reference's sleep cannot be cancelled): `startLocked` closes `restartAbort`, so an operator `Start` inside the delay
+  The delay is clamped to 60 s, as in the reference. A stop or a start cancels a pending restart, as in the
+  reference: `startLocked` closes `restartAbort`, so an operator `Start` inside the delay
   leaves one live run and `Done` open, and a stop closes `Done` because nobody is left to restart. `enable` sets
   `disabled` on the built spec held by the run; a restart clears it, `ping` keeps it.
 - **D-11, header match.** A cancellation, response or confirmation whose header differs from the tracked request (all
@@ -272,9 +272,9 @@ Numbers are the project's decision ids and match `actio-ts`; deviations from it 
   request file is still in the destination inbox; if the receiver already archived it, no confirmation is written but the
   `outreq` line is. `requestor.confirm`.
 - **D-14, no encryption.** A request, cancellation, response or confirmation whose body is a base64 string is ignored and
-  logged by the receiver and never answered. Deviation: on the requestor side a captured response that does not
-  validate as an object is simply not an answer, so the exchange waits out its timeout (the reference treats it as
-  received and confirmed).
+  logged by the receiver and never answered. On the requestor side a captured response whose body is a base64 string
+  is received: the exchange is confirmed and the outcome has no response, no attachments and no callback (as in the
+  reference).
 - **D-15, malformed files.** Ignored, never answered, reported once as `ignored <path>: <reason>`. Reason: the JSON
   parser's words (`malformed JSON: ...`) when the bytes do not parse, else the first line of the schema failure. An
   ignored request file also drops the envelopes already deferred for its rid, so a confirmation for a request that was
@@ -430,12 +430,11 @@ Conventions:
 ## Known gaps
 
 - Security features: no signatures, no encryption, no issuer signatures, `security_support: []`, posture `trusted`. A peer
-  with any other posture is discarded by `callable`; base64 bodies are ignored. Codes 200 to 299 are never produced.
+  with any other posture is discarded by `callable`; a base64 body is ignored by the receiver (a base64 response is received without a body, D-14). Codes 200 to 299 are never produced.
 - Acceptance check 104 (`version_not_supported`) is not made; the version is informative.
 - No queueing: a request over `max_parallel` is rejected with 107; `capability_status.queue` is always 0.
 - No housekeeping beyond the protocol: no stale-file sweep, no diarium rotation.
 - Local storage must deliver change notifications; there is no polling fallback. Linux is the tested platform.
 - A zero timer in `Config` means "not set"; an explicit zero cannot be expressed.
-- A response whose body is a base64 string is not treated as an answer: the exchange waits out its timeout (D-14).
 - No strict UTF-8 check on protocol files (D-15).
 - Attachment containment does not cover a hard link, or a file swapped between the check and its use (D-25).
