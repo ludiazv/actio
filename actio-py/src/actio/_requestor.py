@@ -544,7 +544,7 @@ class Requestor:
                 self._arm_deadline(deadline, due, clock), f"actio.attach.{ex.rid}"
             )
         else:
-            deadline.set()  # A3: at once, if that moment has passed - or the lane is stopping
+            deadline.set()  # the due moment has passed, or the lane is stopping: fires at once (D-25)
         callback = cast("Callable[[list[str], AttachmentsInfo], object]", ex.on_attachments)
         info = AttachmentsInfo(ex.rid, kept, deadline)
         paths = [forum_path(self._ctx.folders.forum, n) for n in kept]
@@ -559,7 +559,7 @@ class Requestor:
                 await cast(
                     "Awaitable[None]", result
                 )  # a callable that returns a coroutine is the coroutine
-        except Exception as err:  # A4: the protocol goes on; the message lands on the outcome
+        except Exception as err:  # a failure is isolated: logged, kept in the outcome, the exchange confirms as usual (D-25)
             message = f"attachments callback of {ex.rid} failed: {err}"
             self._ctx.emit(LogEvent(message=message))
             await self._ctx.append_diarium(log_event(self._ctx.id, self._ctx.now(), message))
