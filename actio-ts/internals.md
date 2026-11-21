@@ -354,7 +354,10 @@ npm run check:publish    # check + those scenarios + build + scripts/pack-smoke.
 ```
 
 - Runner: `node --import tsx --test`; the suite needs real Node >= 22 (it spawns `process.execPath --import tsx`).
-- Use `test/helpers/index.ts`: `makeRoot(t)` (temp root removed in `t.after`), `fakeClock()`, `fastConfig()`
+- Use `test/helpers/index.ts`: `makeRoot(t)` (temp root removed in `t.after`; a file-level `after`
+  then fails the file when a root it created still exists — a root that comes back was recreated by
+  an agent whose write was in flight at the removal; only the paths the helper created are judged,
+  so the shared temp dir's other tenants are nobody's business), `fakeClock()`, `fastConfig()`
   (shrunk timers), `recordInbox()`, `waitFor(predicate, timeoutMs)`. Never touch the real `~/.actio`.
 - Waits are bounded polls (`waitFor`) with an explicit timeout, never bare sleeps tuned to a machine. Time-dependent
   protocol decisions (108, health, callback deadline) use the fake clock.
