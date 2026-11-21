@@ -1,0 +1,19 @@
+{
+  "name": "actio-common",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Shared test assets of the Actio implementations: conformance vectors, schema sync, and the cross-implementation scenario matrix.",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "matrix": "node run.mjs",
+    "vectors": "node tools/check-vectors.mjs",
+    "sync-schemas": "node tools/sync-schemas.mjs"
+  },
+  "dependencies": {
+    "ajv": "^8.20.0",
+    "yaml": "^2.9.1"
+  }
+}
