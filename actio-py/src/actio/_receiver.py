@@ -545,7 +545,8 @@ class Receiver:
 
     async def _accept(self, ex: _Exchange, body: RequestBody) -> tuple[int, str] | None:
         # A0, in the protocol's table order; the first failure found is answered. There is no 104:
-        # a foreign `actio_version` fails the schema first, with a schema reason.
+        # any well-formed `actio_version` passes the schema and is served; a malformed one fails the
+        # schema first, with a schema reason.
         if self._ctx.spec().get("disabled") is True:
             return 100, "agent_disabled: the agent is disabled"
         entry = self._entries.get(body["name"])

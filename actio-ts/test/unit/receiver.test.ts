@@ -312,7 +312,7 @@ test("normal exchange: request → response → confirmation → archive as `con
   await waitFor(() => readRes(env.inbox, rid).then((r) => r !== undefined), 3_000);
   const res = await readRes(env.inbox, rid);
   assert.ok(res);
-  assert.ok(validateResponse(res).ok, "the response is schema-valid (self-validated before writing, I-2)");
+  assert.ok(validateResponse(res).ok, "the response is schema-valid (self-validated before writing)");
   assert.equal(res.response.error, false);
   assert.equal(res.response.cancellation, false);
   assert.deepEqual(res.response.result, { ok: true });

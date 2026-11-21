@@ -158,6 +158,8 @@ is a ready `onAttachments` callback copying to `<dir>/<rid>/<name>`.
 
 ## Key decisions
 
+Ids are never renumbered; D-20, D-23 and D-24 have no entry in this project.
+
 **D-1 Folder = agent id.** The agent folder is always `<root>/<id>/`; peers are addressed as `<root>/<dst>/inbox`.
 
 **D-2 Match by content, not file name.** The recommended names are written. Dispatch classifies by body key and
@@ -177,8 +179,9 @@ command rid. A command archived earlier left no file; a leftover envelope means 
 runs again after a restart.
 
 **D-6 Requestor timeout.** `timeout > 0`: at expiry write the cancellation, wait up to `cancelWaitTimeout`, then
-abandon (`outreq` `abandoned`). `timeout: 0` waits forever (or until `signal`). The CLI never sends 0 because it
-has no heartbeat.
+abandon (`outreq` `abandoned`). `timeout: 0` (the default) waits forever (or until `signal`). The CLI never sends 0
+because it has no heartbeat. Once a cancellation was written the exchange ends `cancelled` whatever response
+arrives, a result that raced the cancellation included, and the attachments callback does not run.
 
 **D-7 Optional acceptance checks.** 105, 106, 107 and 108 are implemented; **104 is not** (the version is
 informative). 106 uses the requestor's spec as *discovered* by the last scan, before the callability filter (a
@@ -193,8 +196,10 @@ fail, `enable` and `ping`.
 **D-9 Stop order and bounds.** Heartbeat/scan off, grace (work only), receiver (300 plus bounded confirmation
 wait, then archive), requestor (abandon, refuse new calls and commands), C1, C2; details under Lifecycle. The
 requestor stays open during the grace so a handler can finish a nested call. A stop during `start()` leaves
-nothing armed. A command whose envelope write was already running when the requestor stops keeps its envelope and
-its `outreq` `sent` line, because the peer may already be processing it.
+nothing armed. A request whose attachment items were still being written when the requestor stops ends `abandoned`
+(its envelope is already in the peer's inbox and stays there, D-16). A command whose envelope write was already
+running when the requestor stops keeps its envelope and its `outreq` `sent` line, because the peer may already be
+processing it.
 
 **D-10 Restart and enable.** Restart archives the command first, stops (honouring `force`), waits `delay`
 seconds clamped to 0..60 (`RESTART_DELAY_MAX_SECONDS`, so a commander cannot hold the agent down), and starts
@@ -206,7 +211,8 @@ except `datetime` (`sameHeader`); a mismatch is ignored and logged. Applies on b
 
 **D-12 Result schema is checked by the caller.** A non-error, non-cancellation response whose `result` breaks the
 peer's `result` schema makes `agent.request()` throw `ActioResultError` carrying the response; the exchange itself
-is already confirmed on both sides.
+is already confirmed on both sides. A peer's error response (`error: true`) is an answer, not an exception: the
+exchange confirms and `request()` resolves with it. Cancellation responses are exempt (`result` is `null`).
 
 **D-13 Confirmation guard.** Before writing a confirmation the requestor checks the request file still exists; if
 the peer already archived, the `outreq` line records the final status and no confirmation is written.
@@ -252,6 +258,37 @@ cutoff; `signal` fires at `response.ts + confirmTimeout - 15 s` (`ATTACHMENTS_DE
 config) and at `stop()`. One owner per exchange (`committed` / `stoppedOut`): a callback that ignores its signal
 cannot hold the stop past `stopGrace`; its late return is ignored. Cleanup: the requestor deletes `<rid>.req/` on
 completion or give-up (never on cancellation); the receiver deletes `<rid>.res/` at archive.
+*Why a callback:* the protocol gives the requestor no hold on response attachments after the confirmation (the
+receiver deletes them at A4, the requestor's B5 comes after its B3), so the only safe moment to read them is
+before the confirmation is written. The `signal` is a warning only: past `response.ts + confirmTimeout` the receiver
+archives and deletes the files even unconfirmed. `copyAttachmentsTo` never deletes its copies. Commands carry an
+empty attachment list.
+
+### Protocol interpretations
+
+Choices the protocol text leaves open, or readings that are not obvious from the code.
+
+- **Namespaces.** Absent, `null` and `[]` are the `null` namespace; a filled list does not include it unless `null`
+  is listed explicitly; `"*"` is every namespace; the string `"null"` is an ordinary name. Two agents are
+  compatible when they share one. The same rule gates discovery (callability rule 2) and code 106.
+- **Callability.** Only `trusted` peers survive (rules 3 and 4; the core profile has no other path). A disabled peer
+  stays in the view with no capabilities, and with commands when it accepts ours, so it can be enabled again
+  (one that does not accept our commands is discarded by rule 6); work it already accepted continues. An empty `accepts_commands_from` means nobody. Our own folder is in the
+  view, so an agent can call itself. Health (`degraded`, `zombie`) is a flag, never a filter.
+- **Health.** Age below 60 s is `healthy`, below 100 s `online`, up to and including 600 s `degraded`, beyond that
+  `zombie`. `inactive` and `error` have no health. A `datetime` in the future counts as fresh; an unparsable one
+  has no health. The default heartbeat is 30 s, so a live peer stays within the first two classes (the protocol
+  requires an update at least every 90 s).
+- **Folders.** `tools`, `forum`, `nuntium` and dot-folders are never agent folders; non-directories are skipped.
+  A folder without both `spec.json` and `status.json` is silently ignored; unparsable or non-conforming files are
+  ignored and reported. A spec that repeats a capability name is non-conforming for a peer (ignored, reported
+  with the name) and a throw for our own registrations. `actio.json` is never written, and the scan does not read it
+  (only the CLI `validate` knows its schema).
+- **Acceptance order.** The first failing check is answered; a pending cancellation wins over every check; 109
+  is checked after the others, once nothing else refused the request.
+- **Commands.** A disabled agent still processes commands. A command is never answered: a rejected one is archived
+  `dropped` and nothing else (spec, status, announce) is touched. `stop`, `enable`, `restart` and `ping` cannot be
+  shadowed by `onCommand`.
 
 ## Coding rules
 

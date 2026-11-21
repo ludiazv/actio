@@ -22,3 +22,5 @@ orchestra/
 \bmutants?\b
 # Process file names.
 \b(master_plan|dashboard|change)\.md\b
+# Hyphenated short ids (T-4, I-12); D-n decision ids are allowed.
+\b[A-CE-Z]-[0-9]+\b

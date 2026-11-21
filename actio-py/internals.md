@@ -2,7 +2,7 @@
 
 `actio-py` (import name `actio`) is a Python 3.13+ implementation of the Actio protocol v0.1, **core conformance profile**: agents publish `spec.json` / `status.json` / `diarium.jsonl` in a shared folder tree and exchange JSON envelopes through each other's `inbox/`. An agent is a library object (`ActioAgent`) running on the caller's asyncio loop; there is no daemon and no network. Runtime dependencies are exactly `jsonschema` and `watchdog`; adding one is a design decision, not a detail. It does not implement the security profile (signing, encryption, postures other than `trusted`, issuer rules, codes 200-299), acceptance code 104, queueing at `max_parallel`, or any transport other than the folder tree. See Known gaps. Sibling implementations: `actio-ts` (reference) and `actio-go`; the protocol is `doc/actio_protocol.md` plus `doc/schemas/`.
 
-The source, its comments and its tests are the truth. This file says how the code is organised and which rules to keep when changing it. `README.md` is the user guide.
+The source, its comments and its tests are the truth. This file says how the code works today, the key decisions (including where the protocol leaves a choice open or the code deliberately differs from `actio-ts`), and the coding and testing rules to keep when changing it. `README.md` is the user guide.
 
 ## Code map
 
@@ -98,7 +98,7 @@ Names are the protocol's steps. "Line" means a diarium event.
 | A3 | `_apply_later` | Sets `ctx.cancelled`, cancels the handler task; the answer is the cancellation response. After the response, the `can` is only recorded and the archive ends `cancelled`. |
 | A4 | `_archive` | `archived` marked before the first await; the `inreq` line, **then** deletes `.json`, `.can.json`, `.res.json`, `.con.json`, **then** the response attachments by name. `final_status`: `cancelled` if a `can` exists, else `confirmed` if a `con` exists, else `completed`. |
 
-Commands (lane D) are queued and drained one at a time in `rid` order. `_accept_command` checks `accepts_commands_from` (read fresh) and the name. Standard commands (`stop`, `restart`, `enable`, `ping`): archive `completed` **before** the hook runs. Custom commands: handler first, then archive `completed` whatever it did (a failure is a log line). Rejected: archive `dropped`. Commands are never answered.
+Commands (lane D) are queued and drained one at a time in `rid` order. `_accept_command` checks `accepts_commands_from` (read fresh) and the name; `disabled` is not checked, so a disabled agent still takes `enable`, `ping` and `stop`. Standard commands (`stop`, `restart`, `enable`, `ping`): archive `completed` **before** the hook runs. Custom commands: handler first, then archive `completed` whatever it did (a failure is a log line). Rejected: archive `dropped`. Commands are never answered.
 
 **Outbound (`_requestor.py`).** `request()` spawns one exchange task and awaits it through `shield`. `_exchange` registers it in the table, subscribes to the destination inbox **before** writing (D-18), runs B1-B5, unsubscribes at the end.
 
@@ -130,7 +130,7 @@ Numbering is the project's; source comments cite these ids. (D-14, encrypted bod
 
 **D-6 Requestor timeout.** `timeout > 0`: at expiry send B4, wait up to `cancel_wait_timeout`, then abandon. `timeout == 0`: wait for the answer or a `cancel` event. A cancelled caller task does not stop the exchange: it ends in the background (B4, then settle) with the same subscription.
 
-**D-7 Optional acceptance checks.** 105, 106, 107, 108 are implemented; 104 is not (a foreign `actio_version` fails the schema and is ignored). 106 is judged against the *unfiltered* discovered spec, so a peer we would not call is still recognised; with no spec known it passes. 107 refuses rather than queues.
+**D-7 Optional acceptance checks.** 105, 106, 107, 108 are implemented; 104 is not implemented, so any well-formed `actio_version` (`<major>.<minor>`) passes the schema and is served; only a malformed one fails the schema and is ignored. 106 is judged against the *unfiltered* discovered spec, so a peer we would not call is still recognised; with no spec known it passes. 107 refuses rather than queues. The protocol imposes no order on the checks; the first failure found is answered, in the order of the A0 row above (109 sits before 106-108; `actio-ts` checks it last, so a request failing both gets different codes).
 
 **D-8 Busy/idle.** Busy while any inbound handler runs or any outbound exchange is in the table. Every state change schedules a re-evaluation as its own task (`_sync_busy`); no transition out of `inactive`/`error`.
 
@@ -150,9 +150,9 @@ Numbering is the project's; source comments cite these ids. (D-14, encrypted bod
 
 **D-17 Nuntium.** Any change under `nuntium/` schedules one debounced (`nuntium_debounce`, 1 s) full scan, so peers that start later are found without `refresh()`.
 
-**D-18 Destination watch.** The exchange subscribes before writing and releases the subscription only when it settles, whoever is awaiting it. Releasing it early would let the peer's answer arrive unseen and the exchange end `abandoned`.
+**D-18 Destination watch.** The exchange subscribes before writing and releases the subscription only when it settles, whoever is awaiting it. Releasing it early would let the peer's answer arrive unseen and the exchange end `abandoned`. This matches `actio-go` (one folder subscription per exchange on the agent's one watcher, taken before the write). `actio-ts` differs: it keeps one reference-counted watcher per destination, arms it after writing the request, and relies on the watcher's initial scan to see an answer that landed in between; both release at settlement.
 
-**D-19 Capability schemas.** One validator per capability on an empty registry: a repeated `$id` is harmless and no `$ref` resolves outside it. Own capabilities: a failing `check_schema` or an unknown keyword (the reference's strict mode) is a registration error. A peer schema that will not run here skips that check, logs once, and the peer decides. Patterns use Python `re`, not JS.
+**D-19 Capability schemas.** One validator per capability on an empty registry: a repeated `$id` is harmless and no `$ref` resolves outside it. Own capabilities: a failing `check_schema` or an unknown keyword (the reference's strict mode) is a registration error. A peer schema that will not run here skips that check, logs once, and the peer decides. Patterns use Python `re`, not JS, so a JS-only pattern in an own capability fails registration. Only those two strict-mode checks are ported (the jsonschema `check_schema` failure and the unknown keyword), not Ajv's other strict options.
 
 **D-20 No generator.** `schemas/` is a byte-identical copy of `doc/schemas/`; `_protocol.py` is hand-written; two tests fail if either drifts.
 
@@ -160,11 +160,23 @@ Numbering is the project's; source comments cite these ids. (D-14, encrypted bod
 
 **D-22 Watch loss is fatal for own folders.** No retry, no re-arm. A lost own inbox (or a failed inbox scan) or `nuntium/` logs `watch lost <dir>: <error>` and calls `fail`. A lost destination watch abandons that exchange with a log line. A response that cannot be written during stop leaves the exchange unsettled with one log line naming its rid.
 
-**D-23 Watcher.** One non-recursive observer per agent; events only wake subscribers; the audit tick covers events the observer never delivered and renamed folders (see Runtime model).
+**D-23 Watcher.** One non-recursive observer per agent; events only wake subscribers; the audit tick covers events the observer never delivered and renamed folders (see Runtime model). `actio-ts` has no audit: each `fs.watch` event there triggers a scan and nothing polls.
 
 **D-24 Announce order.** Every announcement (start, `enable`, `ping`, `fail`, stop) goes through `StatusPublisher.announce`: the `announce` line (`event_data: null`), then `nuntium/<id>.n.json`. The CLI `broadcast` writes no line.
 
-**D-25 Attachments.** Items in, paths out. An item is a local path, `Attachment(name, bytes)` or `Attachment(name, callable returning bytes)` (sync or async, called once). Names are unique within an exchange and pass the containment rule (no `..`, empty segment, backslash, NUL); a violation, a path that is not a regular file, a failing generator or a caller cancellation refuses the call with `ValueError` before the envelope and removes what was written. At acceptance each listed request attachment must resolve (symlinks followed) to a regular file inside `forum`, else 109 and the handler is not called. The `on_attachments` callback runs between the response and the confirmation, with a `deadline` event set 15 s before the receiver's confirmation timeout (a warning) and at stop; a failure lands in `outcome.attachments_error` and the exchange confirms as usual. Duplicate names are refused; a response attachment stays valid until the confirmation.
+**D-25 Attachments.** Items in, paths out. An item is a local path, `Attachment(name, bytes)` or `Attachment(name, callable returning bytes)` (sync or async, called once). Names are unique within an exchange and pass the containment rule (no `..`, `.` or empty segment, no backslash, no NUL; stricter than the schema, which forbids only a leading `/`); a violation, a path that is not a regular file, a failing generator or a caller cancellation refuses the call with `ValueError` before the envelope and removes what was written. At acceptance each listed request attachment must resolve (symlinks followed) to a regular file inside `forum`, else 109 and the handler is not called. The `on_attachments` callback runs between the response and the confirmation, with a `deadline` event set 15 s before the receiver's confirmation timeout (a warning) and at stop; a failure lands in `outcome.attachments_error` and the exchange confirms as usual. Duplicate names are refused; a response attachment stays valid until the confirmation. A callback still running past the grace is abandoned and its late return ignored. The layout `forum/<rid>.req/` and `forum/<rid>.res/` is the protocol's recommendation, taken as this tree's own (the protocol's lifecycle table says only "in `forum`"); with it every name is unique and each owner removes the folder it created.
+
+### Protocol interpretations
+
+Points where the protocol text leaves room and the code picks one reading.
+
+- **`actio.json` and `nuntium.json`.** An agent never writes either. `actio.json` is team metadata: `scan` reads and validates it and reports a broken one as an ignored file. `nuntium.json` is the broadcast signal; the only writer is the CLI `broadcast`, a tool. The `nuntium/<id>.n.json` files are signals only: the agent reacts to the folder event and rescans the publications, never reading the signal's content (D-17).
+- **Heartbeat.** The protocol asks for a status refresh at least every 90 s and on every change; the default interval is 30 s and a state change is written at once, not at the next tick. Health is derived from `datetime` on read and never written.
+- **`timeout: 0`** means no timeout on both sides: the requestor arms no deadline and the receiver skips 108 (D-6, D-7).
+- **Core-profile spec.** `security_support` is `[]`, `security_posture` is `trusted`, and there is no `security` key; a peer whose posture is not `trusted` is not callable.
+- **Capability names** are unique per agent. The schema cannot see across the list, so `build_spec` refuses a duplicate in an own spec and `scan` ignores a peer's.
+- **Cancellation response wait.** After the requestor writes its cancellation it waits for the response up to `cancel_wait_timeout`, which is how the protocol's "bounded by the requestor's timeout" is read; then the exchange is abandoned.
+- **Cancellation.** A cancellation that arrives while work runs ends in the cancellation response whatever the handler then does; one that arrives after the response is only recorded and the exchange ends `cancelled` (the response is never rewritten).
 
 ## Coding rules
 

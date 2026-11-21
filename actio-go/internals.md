@@ -6,7 +6,9 @@ folder, and every protocol file is validated against the protocol schemas before
 network code: a peer is a folder. It is a port of the TypeScript reference `actio-ts` and keeps its API shape and its
 decision numbers (`D-<n>`). It does **not** implement the security features (signatures, encryption, issuer
 signatures, postures other than `trusted`), the optional acceptance check 104, or queueing at `max_parallel`; see
-Known gaps. Spec: `../doc/actio_protocol.md`; schemas: `../doc/schemas` (embedded copy in `internal/schema`).
+Known gaps. Spec: `../doc/actio_protocol.md`; schemas: `../doc/schemas` (embedded copy in `internal/schema`). `README.md` is the
+user documentation; this file is for maintainers and agents. The source code is the truth: when this file and the code
+disagree, fix this file.
 
 ## Code map
 
@@ -15,13 +17,13 @@ Known gaps. Spec: `../doc/actio_protocol.md`; schemas: `../doc/schemas` (embedde
 | `agent.go` | `Agent`: `New`, `Capability`, `OnCommand`, `OnEvent`, `Start`, `Stop`, `Done`, `Request`, `Command`, `Fail`, `Agmen`, `Refresh`, `Diarium`, `Log`. Lifecycle, lane C commands (`cmdStop`, `cmdEnable`, `cmdRestart`, `cmdPing`), status publication, event dispatch, discovery loop. Owns `agentState` (one run) and `agentShared` (survives restarts). |
 | `receiver.go` | Lanes A and D (inbound): one loop goroutine owns all inbound exchange state; acceptance checks (`accept`), work goroutines, responses, archive, command lane. |
 | `requestor.go` | Lane B (outbound): `request`, `command`, `beginOutbound`, `confirm`, `cancelAndWait`, `abandon`; also `Call` and `SendCommand` (agent-less "vehicle" used by the CLI). |
-| `attachments.go` | Attachment rules in one place: containment (`attachmentNameOk`), item resolution (`attachmentNameOf`), item writer, handler paths, callback runner and deadline signal, `CopyAttachmentsTo`. |
+| `attachments.go` | Attachment rules in one place: the name rule (`attachmentNameOk`), item resolution (`attachmentNameOf`), item writer, handler paths, response-name filter (`attachmentsOutcome`), callback runner and deadline signal, `CopyAttachmentsTo`. The resolved-path half of containment is `fileIO.resolvedInside` in `io.go`. |
 | `discovery.go` | `Scan` (read the root, pair `spec.json`/`status.json`, duplicates) and `callable` (callability rules 1 to 8). Pure functions, no agent needed. |
 | `watch.go` | `watcher`: one fsnotify instance per agent, folder subscriptions, `scanFolder` marker diff. `marker_unix.go` / `marker_other.go`: `markerOf` per-file marker. |
 | `status.go` | `buildStatus`, `publishSpec`, `publishStatus`, `publishAnnounce`, `Broadcast`, `HealthOf`, `heartbeat`. |
 | `specbuilder.go` | `buildSpec`: options and registrations to `spec.json` (core profile security fields, optional fields only when given). |
 | `diarium.go` | `diaria` (validated append of one line), the five event constructors, `ReadDiarium` (tolerant reader). |
-| `io.go` | `fileIO`: the only writer: atomic write (temp file in the agent folder, then rename), one-`Write` JSONL append, `copyFile`, `removePath`, sync-provider hooks; `marshalJSON`. |
+| `io.go` | `fileIO`: the only writer: atomic write (temp file in the agent folder, then rename; a failed write removes the temp file), one-`Write` JSONL append, `copyFile`, `removePath`, sync-provider hooks; `resolvedInside` (symlink containment of an attachment path); `marshalJSON`. |
 | `sync.go` | `syncProvider` (`none`, `delay[:ms]`, `fsync+delay[:ms]`, `mutagen:<session>`) and `newSyncProvider`. |
 | `validate.go` | Compiled protocol schemas (`compiledSchemas`), the `validate*` functions, `Validate`, `KindOf`, `envelopeKind`, `sameHeader`, capability schema compile (`compileCapability`, `checkParams`, `checkResult`, `CheckParams`). |
 | `config.go` | `Config`, `LoadConfig` (defaults, then `ACTIO_*` env in seconds, then overrides), the clock. |
@@ -33,6 +35,7 @@ Known gaps. Spec: `../doc/actio_protocol.md`; schemas: `../doc/schemas` (embedde
 | `internal/schema` | `go:embed` of the eleven protocol schemas, byte-identical to `../doc/schemas`. |
 | `examples/echo` | The conformance target agent (echo, sleep, fail, disabled and private capabilities). It installs the signal handler; the library never does. |
 | `testdata/vectors` | Schema conformance vectors, a byte-identical copy of `../actio-ts/test/vectors`. |
+| `scripts/` | `stress.sh` (repeat the lifecycle, flake-prone and attachment test groups under `-race`) and `flake-repro.sh`; see Testing rules. |
 
 Entry points by owner: agent lifecycle and exchanges from an agent in `agent.go`; agent-less exchanges (`Call`,
 `SendCommand`) in `requestor.go`; `Scan` in `discovery.go`; `Broadcast`, `HealthOf` in `status.go`; `ReadDiarium` in
@@ -62,7 +65,7 @@ Entry points by owner: agent lifecycle and exchanges from an agent in `agent.go`
 - watcher (`watcher.run`): the single fsnotify goroutine.
 - per `Request`: the caller's goroutine, plus a callback goroutine while an attachments callback runs.
 
-**Mutexes** (the complete list; each guards the named thing only)
+**Mutexes** (the complete list: eight declarations in non-test code, and a ninth needs a decision recorded here; the comment on each declaration says what it guards and which are leaves)
 
 | Mutex | Guards | Notes |
 |---|---|---|
@@ -70,8 +73,8 @@ Entry points by owner: agent lifecycle and exchanges from an agent in `agent.go`
 | `requestor.mu` | outbound count, `stopped`, dedup sets, deadline-signal registry | Taken under `pubMu` by `Agent.busy`. Never held across I/O or a send that can block. |
 | `agentShared.dispatchMu` | the `OnEvent` queue and listener list | Never nested with another lock; never held across a callback. |
 | `watcher.mu` | the folder table and the wake/loss sends | Leaf. Sends are non-blocking (loss channel: once, capacity 1). |
-| per-exchange `attsMu` (`receiver.startWork`) | names published by one handler | Leaf. Never held across a write or user code. |
-| `heartbeat.mu`, `mutagenProvider.mu`, `mutagenRun.mu` | their own start/stop flags and run slots | Leaves. |
+| per-exchange `attsMu` (`receiver.startWork`) | names published by one handler | Leaf. One per exchange, created in the handler goroutine's closure, not reachable from the receiver loop. Held only to check and reserve a name before its write, to release it after a failed write, and to take the snapshot (`slices.Clone`) for the completion; never across the write or user code. |
+| `heartbeat.mu`, `mutagenProvider.mu`, `mutagenRun.mu` | the heartbeat's start/stop flags; the provider's closed flag, timer and run slots; one run's process handle | Leaves. |
 
 Order: `pubMu` then `requestor.mu` (and sync-provider leaves, because writes happen under `pubMu`). There is no
 lifecycle mutex: the lifecycle gate is `agentShared.life`, a channel of capacity 1.
@@ -86,7 +89,8 @@ may call any API. Events: `StatusEvent`, `AnnounceEvent`, `InreqEvent`, `OutreqE
 means "look at this folder again": the watcher does no file I/O and never interprets the op, except that a remove or
 rename of a watched folder is a loss. An overflow wakes every subscriber. The consumer calls `scanFolder` (marker
 `mtime-ns:size:inode`, dot files and non-regular files skipped) after a wake-up. There is no polling fallback and no
-re-arm.
+re-arm. The order everywhere is arm then look: `subscribe` first, then the owner's first `scanFolder`, so a file created
+between the two is not missed.
 
 **Clock seam.** `Config.Clock` (default `time.Now`) becomes `agentState.now`. Every protocol timestamp, `work_time`,
 request expiry (108), health age and the attachments deadline signal read it. Timers and waits (`time.After`,
@@ -104,7 +108,8 @@ faking time.
 4. `a.run.Store(st)`: from here the run is visible. Start the discovery loop, the receiver (subscribes the inbox, one
    initial `scanFolder`, then the loop), the heartbeat.
 5. Publish `spec.json`; `setState(idle)` (status file, then `status` diarium line, then `StatusEvent`); first
-   `rescan`; announce after `AnnounceDelay`.
+   `rescan`; announce after `AnnounceDelay`. Status always precedes the announce. The delay is bounded by ctx: a `Start`
+   whose ctx ends inside it fails through `abortStart`, which republishes `inactive`.
 Any failure runs `abortStart`: heartbeat stopped, `inactive` published if `idle` was, receiver and requestor stopped,
 discovery stopped, watcher and provider closed, `running` cleared. Waits are bounded by ctx. `Start` returns an error
 if the agent is already started. A restart still in its delay is cancelled by a start.
@@ -150,7 +155,8 @@ Request, step by step:
   first failure is the answer: 100 agent disabled, 101 unknown capability, 102 capability disabled, 103 requestor not in
   `accepts_from`, 105 parameters schema, 106 no shared namespace (against the requestor's **discovered** spec; skipped
   when unknown), 107 `max_parallel` reached, 108 expired (`ts + timeout < now`), 109 a listed attachment is not a
-  regular file inside `forum` (containment rule first). `respondError` writes it.
+  regular file inside `forum`: the name rule, then `resolvedInside` (symlinks), then the regular-file check. `respondError`
+  writes it.
 - `startWork` (A1): handler on its own goroutine, context derived from the receiver's stop context, panic recovered and
   answered as an error. The handler's `PublishAttachment` writes `forum/<rid>.res/<name>` while it runs. The result comes
   back over `completions`.
@@ -200,22 +206,26 @@ timeout), then the `outreq` line `sent`.
 **Attachment callback contract** (`runCallback`, `callbackCtx`, `deadlineSignal`): the callback's context ends at
 `response.ts + ConfirmTimeout - 15 s` (agent clock; at once if already past) and at stop; after a stop signal the callback
 gets `StopGrace` more, then the exchange abandons and the late return is ignored. A callback error is one `LogEvent` plus
-`Outcome.AttachmentsError`; it never changes the exchange. Response attachment names that break the containment rule are
-left out of the outcome and the callback and logged once.
+`Outcome.AttachmentsError`; it never changes the exchange. A response attachment name that breaks the name rule,
+resolves outside `forum`, or is a broken link is left out of the outcome and the callback and logged once.
 
 ## Key decisions
 
 Numbers are the project's decision ids and match `actio-ts`; deviations from it are stated per entry.
 
 - **D-2, match by rid and body key.** The kind of a file is its body key and the exchange is its `rid`; file names are
-  never trusted. Only `*.json` files in an inbox are considered. `processName`, `envelopeKind`, `dispatch*`.
+  never trusted. Only `*.json` files in an inbox are considered. `processName`, `envelopeKind`, `dispatch*`. Commands are
+  never cancelled: a `.can.json` that carries a command's rid is parked as deferred and never applied, so no response
+  or cancellation answer exists for a command.
 - **D-3, duplicate agent ids.** The first folder in lexical order keeps the id; the rest are reported in
   `ScanResult.Duplicates` and logged. `Scan`, `Agent.rescan`.
 - **D-4, pending envelopes at startup.** Files already in the inbox are processed as if they had just arrived: requests
   go through A0 (108 included), commands through D0, a bare response is re-tracked and its confirmation timer restarts. A
   request whose response already exists does not run again.
 - **D-5, duplicate rids.** A rid is archived once per run (an in-memory set); a repeat is dropped. A command runs once per
-  rid per run. Not persisted across runs.
+  rid per run. Not persisted across runs. Deviation: the reference runs commands one at a time in rid order; here each
+  custom command handler runs on its own goroutine, so a slow handler does not delay the commands behind it and two
+  commands can overlap.
 - **D-6, requestor timeout.** `Timeout > 0`: at expiry write the cancellation, wait up to `CancelWaitTimeout`, then
   abandon. `Timeout 0` waits until ctx is done. Cancelling ctx does not return at once; it takes the same cancellation
   path, because the protocol ends an exchange with a response or a timeout.
@@ -225,15 +235,23 @@ Numbers are the project's decision ids and match `actio-ts`; deviations from it 
   atomics and can be one scan apart; accepted, the next scan corrects it.
 - **D-8, busy.** Published `busy` = `idle` and (a running inbound handler, or an outbound exchange in B2). Deviation from
   the reference: it is computed when the status file is written (state change, heartbeat, `ping`), not written
-  immediately when work starts or ends. Inbound counts only running handlers, not the confirmation wait.
+  immediately when work starts or ends. Inbound counts only running handlers, not the confirmation wait. A busy
+  publication never writes the announce file: announces belong to the active/inactive transitions, `enable`, `ping` and
+  `Fail`. `capability_status.running` is the per-capability running-handler count at write time.
 - **D-9, one run is one object; ordered, bounded stop.** The run state is immutable once published; durable state lives
   in `agentShared`. One lifecycle gate (channel, capacity 1) serializes start and stops so every wait for it is bounded
   by ctx. Stop order is heartbeat, receiver, requestor, discovery, then C1 and C2. Deviation: the reference's command
   lane and stop-after-grace await a stuck handler forever; here a `stop` command is bounded by `StopGrace + 30 s` and
-  `Stop` by its ctx. A failed `Start` aborts once and leaves nothing armed.
+  `Stop` by its ctx. A failed `Start` aborts once and leaves nothing armed. A second deviation: the reference gives
+  answered exchanges up to one second at stop to receive their confirmation before archiving; here the receiver archives
+  at once with what it has seen, so a confirmation that lands in that second leaves the `inreq` line `completed` where
+  the reference writes `confirmed`. Status goes before the announce at start as well as at stop, so a `Start` that ends
+  inside the announce delay still leaves `inactive` on disk.
 - **D-10, restart and enable.** `restart` = stop, wait the delay, start fresh in the same object, `Done` unchanged.
-  The delay is clamped to 60 s, as in the reference. Deviation: a stop or start cancels a pending restart. `enable` sets `disabled` on the built spec held by the run; a restart clears it, `ping`
-  keeps it.
+  The delay is clamped to 60 s, as in the reference. Deviation: a stop or a start cancels a pending restart (the
+  reference's sleep cannot be cancelled): `startLocked` closes `restartAbort`, so an operator `Start` inside the delay
+  leaves one live run and `Done` open, and a stop closes `Done` because nobody is left to restart. `enable` sets
+  `disabled` on the built spec held by the run; a restart clears it, `ping` keeps it.
 - **D-11, header match.** A cancellation, response or confirmation whose header differs from the tracked request (all
   fields except `datetime`) is ignored and logged; the requestor applies the same check to the response it captures.
   Deviation: the requestor reports a broken peer response once per (path, content hash), not (path, mtime). The receiver
@@ -246,7 +264,10 @@ Numbers are the project's decision ids and match `actio-ts`; deviations from it 
   validate as an object is simply not an answer, so the exchange waits out its timeout (the reference treats it as
   received and confirmed).
 - **D-15, malformed files.** Ignored, never answered, reported once as `ignored <path>: <reason>`. Reason: the JSON
-  parser's words (`malformed JSON: ...`) when the bytes do not parse, else the first line of the schema failure.
+  parser's words (`malformed JSON: ...`) when the bytes do not parse, else the first line of the schema failure. An
+  ignored request file also drops the envelopes already deferred for its rid, so a confirmation for a request that was
+  never accepted cannot wait for ever. Bytes are not checked for UTF-8: the JSON decoder replaces an invalid byte with
+  U+FFFD and the file is accepted (the reference refuses it as not valid UTF-8).
 - **D-17, debounced rescan.** Any wake-up on `nuntium` schedules one full `Scan` after `NuntiumDebounce`; a burst is one
   scan. The scan result replaces the whole peer view atomically.
 - **D-18, subscribe before write.** A request subscribes to the destination inbox before writing its request file, then
@@ -257,7 +278,8 @@ Numbers are the project's decision ids and match `actio-ts`; deviations from it 
   error). A peer's schema that fails to compile skips the checks and logs once per (peer, capability). Deviations:
   patterns are RE2 (no lookahead or backreferences) and Ajv's other strict checks are not ported. A non-error,
   non-cancellation result that breaks the peer's `result` schema ends as `*ResultError` after the exchange is confirmed
-  (the reference's D-12).
+  (the reference's D-12). Numbers keep their bytes: the handler gets `params` as the raw bytes the peer wrote, free
+  content decodes to `json.Number`, and a count above 2^53 in a peer's status still validates.
 - **D-20, no code generator.** `internal/schema` is a committed byte-identical copy of `../doc/schemas`, embedded;
   `protocol.go` structs are hand-written and pinned to the schemas by a reflection test (field per property, required
   properties without `omitempty`, optional booleans and numbers as pointers, enums equal to constants). Schemas stay
@@ -268,7 +290,9 @@ Numbers are the project's decision ids and match `actio-ts`; deviations from it 
   unsettled with one `log` line; the protocol has no `dropped` for a request.
 - **D-23, one watcher per agent.** One fsnotify instance and goroutine serve every folder; events are wake-ups, the
   consumer rescans with `scanFolder` and a per-file marker. An overflow is a "look again" for everyone, never a failure.
-  A remove or rename of a watched folder is a loss. Local storage must deliver change notifications; no polling.
+  A remove or rename of a watched folder is a loss. Local storage must deliver change notifications; no polling. The
+  order is arm then look, as in the reference: a subscription is armed before the owner's first scan, so a create in
+  between is seen.
 - **D-25, attachments: items in, paths out.** One `Attachment` struct (exactly one of `Path`, `Data`, `Generate`; name
   required except for a path) and constructors replace the reference's union type. Request items live in
   `forum/<rid>.req/`, response items in `forum/<rid>.res/`; each side deletes only what it published, folder included.
@@ -277,6 +301,39 @@ Numbers are the project's decision ids and match `actio-ts`; deviations from it 
   before the write, so concurrent publishes of one name cannot both write; no overwrite). The requestor gets a callback that
   runs before the `outreq` line and the confirmation, because the confirmation lets the receiver delete the response
   attachments. 109 is a required A0 check. Containment helpers are unexported.
+  Containment has two halves, applied at both entry points (the A0 check on a request's list, the filter on a response's
+  list). The name rule (`attachmentNameOk`): `/`-separated, no empty, `.` or `..` segment, no backslash, no NUL; names
+  are built with `path` and touch disk only through `filepath.FromSlash`. Then `resolvedInside`: the symlinks of `forum`
+  and of the joined path are resolved, and the result must lie under the resolved `forum` by a path relation
+  (`filepath.Rel`), never a string prefix, so a sibling folder named like `forum` plus a suffix does not pass. A link
+  inside `forum` to a file inside `forum` passes, `forum` itself may be a link, a path that does not exist passes (the
+  regular-file check answers it), and a broken link fails. A request fails with 109; a response name is left out and
+  logged once, and the exchange still confirms. A hard link or a file swapped after the check is not covered.
+  `PublishAttachment` reserves the name under the per-exchange lock before it writes and releases it if the write
+  fails, so two concurrent publishes of a name cannot both write; the completion takes a `slices.Clone` of the list
+  because a late failed publish compacts the shared backing array. `Outcome.Attachments` is never nil, and a command's
+  `attachments` is `[]`, never null. Deadline signals have capacity 1 and every send is non-blocking (`fireSignal`):
+  a signal registered after `stop` or after the deadline fires at once. A blocking send would hang `callbackCtx` while it
+  holds `requestor.mu` whenever the signal is already full (a `ConfirmTimeout` below the margin).
+
+### Protocol interpretations
+
+Places where the protocol text leaves room and this code chose a reading.
+
+- **Team metadata is never written.** The protocol makes the team's `actio.json` read-only for agents. Its place is the
+  root of the tree (the protocol's `.actio` folder is the scan root). Nothing in the module writes it, and `Scan` skips
+  every non-directory entry, so the file is never taken for an agent. `Validate` and `KindOf` know it as kind `actio`.
+- **Configuration.** The protocol says the root should be configurable. Resolution is defaults, then the five `ACTIO_*`
+  names, then the caller's overrides; the default root is `<home>/.actio`. The library and the CLI share one loader.
+- **Each envelope file is written once.** From its first appearance to its removal at the archive, an envelope is created
+  by one atomic rename, never written in place, and removed once. The response is written once per exchange (a second
+  `writeResponse` returns), and the diarium keeps the bytes the peer saw.
+- **A receiver never cancels on its own.** A cancellation response is written only where a `.can.json` exists (before
+  work at A0, or after cancelled work at A3). The stop path answers an unanswered accepted request with the 300 error.
+- **`signature` is an explicit `null`** in the core profile. It is a required field, so its struct field has no
+  `omitempty`; the reflection test pins that.
+- **One sync provider per agent run.** The reference installs one per process, and the last agent started wins. Here the
+  provider belongs to the run's `agentState`, so two agents in one process each get their own.
 
 ## Coding rules
 
@@ -285,7 +342,10 @@ Numbers are the project's decision ids and match `actio-ts`; deviations from it 
 - Never hold a lock across a user callback, a handler, event delivery, or a write that can block on a peer. Emit events
   after releasing `pubMu`.
 - Respect the lock order (`pubMu` before `requestor.mu`); leaf mutexes never take another lock. Do not add a lock on the
-  receiver's inbound state: it belongs to the loop goroutine; add a channel instead.
+  receiver's inbound state: it belongs to the loop goroutine; add a channel instead. A new lock declaration goes in the
+  mutex table with what it guards, and a leaf says so in its comment.
+- Every send on a wake-up or deadline signal is `fireSignal`-shaped (capacity 1, non-blocking) and never made under a
+  lock that the receiver of the signal can need.
 - A run is immutable once stored in `a.run`. Put new per-run state in `agentState` before the store, durable state in
   `agentShared`; read `a.cur()` once per function.
 - All writes, copies and removals in the tree go through `fileIO` (`io.go`): atomic rename from a temp file in the agent's
@@ -317,6 +377,7 @@ Layout:
 | Kind | Files | Purpose |
 |---|---|---|
 | Unit | `*_test.go` next to each source file (package `actio`) | One file per source file; internal seams allowed (`requestor.scanFn`/`callableFn`, `Config.Clock`). |
+| Cross-cutting | `envelope_writes_test.go`, `mechanism_rules_test.go` | Rules that no one source file owns: each envelope name is created once and never written in place (the test's own fsnotify watcher on the inbox), numbers keep their bytes, a peer schema's external `$ref` is refused without a read, an answer that could not be written leaves the exchange unsettled. |
 | Public-API | `attachments_api_test.go` (package `actio_test`) | The attachment flows through exported identifiers only; if one needs an internal, the API is incomplete. |
 | End to end | `e2e_a_test.go`, `e2e_b_test.go` | Multi-agent scenarios through the public API on real folders: files, diarium final statuses, events, answer codes. |
 | Vectors | `vectors_test.go`, `testdata/vectors` | Each valid/invalid vector per kind against its validator; valid ones round-trip through the structs. |
@@ -333,17 +394,21 @@ go test -race -count=1 ./...
 GOMAXPROCS=1 go test -race -count=1 ./...
 go test -tags interop -race -count=1 -run TestInterop .
 for p in 4 16 1; do GOMAXPROCS=$p go test -race -count=40 -run '^TestAgent' .; done   # lifecycle flakes
-scripts/stress.sh   # lifecycle, flake-prone and attachment groups repeated under -race at several GOMAXPROCS (long)
-scripts/flake-repro.sh [N]   # the flake-prone group at GOMAXPROCS=1, N times, logs kept
+scripts/stress.sh   # lifecycle (x40 at GOMAXPROCS 4, 16, 1), flake-prone (x25) and attachment (x20) groups at 4 and 1; tens of minutes
+scripts/flake-repro.sh [N]   # the flake-prone group at GOMAXPROCS=1, x25, N times (default 3), one log per run in a temp dir
 ```
 
 Conventions:
-- Every test works in its own `t.TempDir()` root; nothing touches `$HOME` or a shared path.
+- Every test works in its own `t.TempDir()` root; nothing touches `$HOME` or a shared path. A file the protocol defines is
+  seeded where the protocol puts it (the team's `actio.json` at the root, before the agents start), so a test cannot
+  pass against a file in a place the protocol never defines.
 - Shrink the protocol timers through `Config` (`testConfig`); never wait on a real default timer.
 - Every wait is bounded and observes the condition the assertion checks (`waitFor` with a named bound); no bare sleeps as
   ordering. No test may depend on the scheduler.
 - Every started agent is stopped (forced) in `t.Cleanup`, so no goroutine writes into a removed `TempDir`.
 - Run with `-race`, with `GOMAXPROCS=1`, and repeated at several processor counts for lifecycle tests. A flake is a failure.
+  Tests that count filesystem events or run attachment work with a callback in the middle are in the `stress.sh` groups
+  for that reason: a single pass cannot see a short count or a folder left behind. Add a flake-prone test to its group.
 - Assert the observable protocol: files, diarium lines, events, answer codes, outcomes. Write fixtures by hand when the
   scenario is about what a peer wrote.
 - A new rule needs a test that fails when the rule is broken; a test that passes without the rule proves nothing.
@@ -360,3 +425,6 @@ Conventions:
 - `busy` is not written the moment work starts or ends; it appears with the next status write.
 - Local storage must deliver change notifications; there is no polling fallback. Linux is the tested platform.
 - A zero timer in `Config` means "not set"; an explicit zero cannot be expressed.
+- A response whose body is a base64 string is not treated as an answer: the exchange waits out its timeout (D-14).
+- No strict UTF-8 check on protocol files (D-15).
+- Attachment containment does not cover a hard link, or a file swapped between the check and its use (D-25).

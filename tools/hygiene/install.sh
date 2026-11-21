@@ -5,7 +5,7 @@
 #
 # - Copies the two hooks into the repository's hooks folder (git rev-parse --git-path hooks)
 #   and makes them executable. It changes no git config (no core.hooksPath).
-# - Idempotent: an identical hook already installed is left as it is.
+# - Idempotent: running it again re-copies the same hooks.
 # - A different hook already there is not overwritten unless --force is given.
 # - The hooks read their config (patterns, scope) from <repo top>/tools/hygiene/ at run time:
 #   edit those files, no reinstall needed. If the config is missing they warn and let the commit pass.

@@ -85,8 +85,8 @@ class ActioError(Exception):
 
     A code below 1000 raises `ValueError`: the protocol's own refusal codes are 100-109 (109 is
     `attachment_unavailable`) and belong to the receiver, so a handler that names one is a bug, and
-    failing at the raise keeps a handler from posing as an acceptance error. `actio-ts` does not
-    check; the README's differences section says so.
+    failing at the raise keeps a handler from posing as an acceptance error. `actio-ts` refuses a
+    code below 1000 as well.
     """
 
     def __init__(self, code: int, message: str, details: Any = None) -> None:
