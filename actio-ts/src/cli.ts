@@ -246,6 +246,10 @@ async function send(c: Call, mode: "call" | "cmd"): Promise<number> {
     return outcome.response === undefined ? 1 : 0; // an answer is an outcome, an error answer included
   } finally {
     await requestor.stop(); // release the dst watchers and their timers
+    // D-21: the CLI's writes must reach the shared tree before the process exits — the same
+    // order the agent's stop uses (flush, then close).
+    await c.sync.flush();
+    await c.sync.close();
     for (const log of logs) c.err(`${src}: ${log}`);
   }
 }
@@ -283,6 +287,9 @@ async function broadcast(c: Call): Promise<number> {
   await io.makeDir(path.join(c.config.root, "nuntium"));
   const target = path.join(c.config.root, "nuntium", "nuntium.json");
   await io.writeJsonAtomic(target, file, c.config.root); // tmpDir: the root, same FS as nuntium/
+  // D-21: the signal file is a protocol write: flush and close the provider before the exit.
+  await c.sync.flush();
+  await c.sync.close();
   c.out(`wrote ${target}`);
   return 0;
 }
