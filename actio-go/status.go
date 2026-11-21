@@ -6,6 +6,7 @@
 package actio
 
 import (
+	"context"
 	"path/filepath"
 	"sync"
 	"time"
@@ -93,8 +94,9 @@ func Broadcast(cfg Config, text string) error {
 		return err // The reserved file is not written
 	}
 	// A tool write: its own provider from cfg.Sync, no agent involved. Its hooks cannot fail here —
-	// Notify and Delay have no error path and Flush is never called — so the sink has nothing to
-	// receive.
+	// Notify and Delay have no error path — so the sink has nothing to receive. D-21: the signal
+	// file is a protocol write, so the provider is flushed and closed before the call returns; the
+	// flush errors are the provider's own reporting path, which for a tool write has no sink.
 	provider, err := newSyncProvider(cfg.Sync, func(error) {})
 	if err != nil {
 		return err
@@ -102,9 +104,16 @@ func Broadcast(cfg Config, text string) error {
 	files := newFileIO(provider)
 	nuntiumDir := filepath.Join(cfg.Root, "nuntium")
 	if err := files.makeDir(nuntiumDir); err != nil {
+		provider.Close()
 		return err
 	}
-	return files.writeJSONAtomic(filepath.Join(nuntiumDir, "nuntium.json"), file, cfg.Root) // tmpDir: the root
+	if err := files.writeJSONAtomic(filepath.Join(nuntiumDir, "nuntium.json"), file, cfg.Root); err != nil { // tmpDir: the root
+		provider.Close()
+		return err
+	}
+	_ = provider.Flush(context.Background())
+	_ = provider.Close()
+	return nil
 }
 
 // HealthOf rates a peer's status by its age (*Agent's status* rules 4–8). An inactive or error

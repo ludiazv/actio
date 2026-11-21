@@ -573,8 +573,10 @@ func timeoutSeconds(d time.Duration) float64 {
 }
 
 // vehicle is the no-agent form of the requestor: one sync provider from cfg.Sync, one watcher,
-// one agent folder for the atomic writes. Call and SendCommand end it on every exit path.
-func vehicle(cfg Config, src AgentID) (*requestor, func(), error) {
+// one agent folder for the atomic writes. Call and SendCommand end it on every exit path: the
+// requester stops first (its writes land), then the provider is flushed and closed, so a write
+// does not wait for someone else's flush (D-21).
+func vehicle(ctx context.Context, cfg Config, src AgentID) (*requestor, func(), error) {
 	cfg, err := LoadConfig(cfg)
 	if err != nil {
 		return nil, nil, err
@@ -609,7 +611,11 @@ func vehicle(cfg Config, src AgentID) (*requestor, func(), error) {
 		spec:  func() *Spec { return nil }, // no spec: no callability rules
 		state: func() StatusState { return StatusIdle },
 	}
-	return newRequestor(st), func() { watch.close(); provider.Close() }, nil
+	return newRequestor(st), func() {
+		watch.close()
+		_ = provider.Flush(ctx) // D-21: before the exit, after the requestor's own writes
+		_ = provider.Close()
+	}, nil
 }
 
 // Call is lane B without an agent: one exchange written from src's folder, with no spec, no status
@@ -619,22 +625,22 @@ func Call(ctx context.Context, cfg Config, src, dst AgentID, name string, params
 	if opts.Timeout <= 0 {
 		return Outcome{}, errors.New("actio: Call requires a timeout above zero")
 	}
-	r, end, err := vehicle(cfg, src)
+	r, end, err := vehicle(ctx, cfg, src)
 	if err != nil {
 		return Outcome{}, err
 	}
+	defer end() // runs last (LIFO): the requestor's stop writes land before the flush
 	defer r.stop()
-	defer end()
 	return r.request(ctx, dst, name, params, opts)
 }
 
 // SendCommand is the command form of Call.
 func SendCommand(ctx context.Context, cfg Config, src, dst AgentID, name string, params any) (RID, error) {
-	r, end, err := vehicle(cfg, src)
+	r, end, err := vehicle(ctx, cfg, src)
 	if err != nil {
 		return "", err
 	}
+	defer end() // runs last (LIFO): the requestor's own writes land before the flush
 	defer r.stop()
-	defer end()
 	return r.command(ctx, dst, name, params)
 }
