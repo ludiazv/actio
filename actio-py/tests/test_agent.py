@@ -576,6 +576,42 @@ class StopTest(AgentTest):
             for line in outreq:
                 self.assertLess(di.index(line), inactive_idx)
 
+    async def test_a_request_started_during_the_stop_does_not_hang(self) -> None:
+        """D-9, aligned with `actio-ts`: a call issued while the stop is still in its grace goes
+        through (the requestor is not stopped yet), and the settle ends it `abandoned` — the caller
+        resolves, bounded, nothing hangs. The grace is held by the sleeping inbound handler, so the
+        window is a fact, not a timing bet: the stop cannot be past the grace while the handler
+        sleeps, because the receiver's stop (step 3) is what would end the handler."""
+        async with self.tree() as root:
+            peer_tree(root)  # the peer never answers
+            release = asyncio.Event()
+
+            async def slow_handler(params: Any, ctx: Any) -> dict[str, str]:
+                await release.wait()
+                return {"text": "done"}
+
+            agent, _ = await self.boot(root, caps={"summarize": slow_handler}, stop_grace=30.0)
+            write_file(inbox_dir(root) / f"{rid(1)}.json", request_file(rid(1)))
+            await wait_for(
+                "the accepted request to make us busy",
+                lambda: doc(status_path(root))["status"] == "busy",
+            )
+            stopping = asyncio.create_task(agent.stop())
+            run = agent._run
+            assert run is not None
+            await until("the stop to have begun", lambda: run.stopped.is_set(), WATCH_SETTLE)
+            call = asyncio.create_task(agent.request(PEER, "echo", {"n": 1}))
+            peer_inbox = root / PEER / "inbox"
+            await wait_for(
+                "the request file in the peer's inbox",
+                lambda: peer_inbox.exists() and any(peer_inbox.iterdir()),
+            )
+            release.set()  # the handler returns: the grace ends, the settle takes the exchange
+            outcome = await asyncio.wait_for(call, WATCH_SETTLE)  # bounded: no hang
+            self.assertEqual(outcome.final_status, "abandoned")
+            outcome = await asyncio.wait_for(stopping, WATCH_SETTLE)
+            self.assertEqual(doc(status_path(root))["status"], "inactive")
+
 
 class LifecycleTest(AgentTest):
     async def test_a_stop_during_start_waits_for_it_and_ends_inactive(self) -> None:

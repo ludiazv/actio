@@ -28,7 +28,7 @@ from actio._diarium import append, read_diarium
 from actio._protocol import DiariumEntry, ResponseBody, Spec, StatusState
 from actio._requestor import _ATTACHMENTS_DEADLINE_MARGIN, Requestor
 from actio._sync import create_sync_provider
-from actio._types import ActioEvent, AgentFolders, LogEvent, OutreqEvent
+from actio._types import ActioCallError, ActioEvent, AgentFolders, LogEvent, OutreqEvent
 from actio._util import format_iso, nonce
 from actio._validate import SchemaKind, validate
 from actio._watch import Watcher
@@ -674,6 +674,30 @@ class CommandTest(RequestorTestCase):
         events = [e for e in self.ctx.events if isinstance(e, OutreqEvent)]
         self.assertEqual([(e.rid, e.final_status) for e in events], [(rid, "sent")])
         # and it is still not tracked: no exchange, no watcher folder, nothing armed
+        self.assertEqual(self.requestor._exchanges, {})
+        self.assertEqual(self.watcher._folders, {})
+
+
+class StopRefusalTest(RequestorTestCase):
+    """D-9 aligned with `actio-ts`: from the requestor's own stop (the settle, phase 4) on,
+    `request()` and `command()` refuse locally with `ActioCallError("the agent is stopping")`,
+    before anything is written or spawned. The mark is the stop's, not `signal_stop`'s (phase 1):
+    the grace still lets a handler issue a request (D-9's step 2); only the settle takes the lane
+    down."""
+
+    async def test_a_call_from_the_settle_on_is_refused_and_writes_nothing(self) -> None:
+        stop_task = asyncio.create_task(self.requestor.stop())
+        await asyncio.sleep(0)  # the settle's synchronous prefix: the refusal mark is set
+        with self.assertRaises(ActioCallError) as caught:
+            await self.requestor.request("summarizer", "echo", {"n": 1}, timeout=TIMEOUT)
+        self.assertEqual(caught.exception.reason, "the agent is stopping")
+        with self.assertRaises(ActioCallError) as command_caught:
+            await self.requestor.command("summarizer", "noop")
+        self.assertEqual(command_caught.exception.reason, "the agent is stopping")
+        await asyncio.wait_for(stop_task, WAKE)
+        self.assertEqual(list(self.peer_inbox.iterdir()), [], "nothing reached the peer")
+        self.assertEqual(self._outreq_lines(), [], "and no line is owed")
+        # and nothing is armed: a refused call spawned no exchange task and took no subscription
         self.assertEqual(self.requestor._exchanges, {})
         self.assertEqual(self.watcher._folders, {})
 
