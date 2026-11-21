@@ -112,7 +112,10 @@ name); its folder is `<root>/<id>`, its announce file `<root>/nuntium/<id>.n.jso
 comma list that becomes `accepts_commands_from` in `spec.json` (default none: every command is
 dropped). `ACTIO_NAMESPACES` is a comma list that becomes `namespaces` (absent: the key is not in the
 spec). The description is `conformance target agent (echo)`. `spec.json` has no `disabled` key until an
-`enable` command sets it. The process runs until the `stop` command or SIGINT/SIGTERM and then exits 0.
+`enable` command sets it. The process runs until the `stop` command or SIGINT/SIGTERM and then exits 0. All three install their
+signal handlers before the agent starts, so a signal sent at any moment, even during start or right after
+`idle`, ends in a graceful stop and exit 0; no settle wait is needed. The announce text (`agent is active`
+and the like) is free text, not fixed by the schema: assert on `status`, not on the announce wording.
 
 **Capabilities** (all `parameters` schemas have `additionalProperties: false`, so any extra parameter, and
 a missing required one, is answered with error 105):

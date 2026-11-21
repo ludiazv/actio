@@ -1,0 +1,49 @@
+# inactive-receiver-leaves-file: while the echo agent is inactive (after a stop), a request written to
+# its inbox stays there, untouched and unanswered. The agent does not archive it and does not answer.
+# Ports the black box's inactive-receiver check (the request stays in the inbox, status inactive).
+#
+# Kind "receiver": the driver is the requestor. One cell per implementation (3 cells).
+name: inactive-receiver-leaves-file
+about: A request written while the agent is inactive stays in the inbox with no response.
+kind: receiver
+
+agents:
+  echo:
+    commanders: [driver]
+
+steps:
+  # Stop the agent first (no request is in flight, so `force` does not matter); it exits 0.
+  - request:
+      rid: s1
+      to: echo
+      name: stop
+      params: {force: true}
+      type: cmd
+  - waitExit:
+      agent: echo
+      code: 0
+      within: 15
+
+  # Now write a request to the stopped agent's inbox.
+  - request:
+      rid: r1
+      to: echo
+      name: echo
+      params: {text: x}
+
+  # An inactive agent must leave the request alone. Only a pause shows that nothing happens to it.
+  - sleep:
+      seconds: 1.5
+      reason: an inactive agent must leave the request alone, so the pause lets a wrong answer appear
+
+  # The request file is still the only file: no response, no archive.
+  - files:
+      dir: echo/inbox
+      equals: ["{r1}.json"]
+
+  # The status says inactive.
+  - json:
+      file: echo/status.json
+      expect: {status: inactive}
+      valid: status
+      within: 5

@@ -1,0 +1,65 @@
+# malformed-files-ignored: three files in the inbox that the receiver must not answer: one that is not
+# JSON, one whose request lacks its nonce (a schema violation), and one whose body is encrypted (a
+# schema-valid request the agent has no keys for). All three stay in the inbox with no response, and
+# each one is logged in the diarium with its file name.
+# Ports the black box's malformed-input check (ignored, unanswered, logged).
+#
+# Kind "receiver": the driver is the requestor. One cell per implementation (3 cells).
+name: malformed-files-ignored
+about: A file that is not JSON, a request that violates the schema and an encrypted request are left unanswered in the inbox and logged.
+kind: receiver
+
+agents:
+  echo:
+    commanders: [driver]
+
+steps:
+  # 1. Not JSON at all. The rid is defined without writing a request, so the file name is known.
+  - request: {rid: r1, to: echo, name: echo, params: {text: x}, write: false}
+  - writeFile:
+      path: "echo/inbox/{r1}.json"
+      text: "{ not json"
+
+  # 2. A request without its nonce: it breaks the request schema.
+  - request:
+      rid: r2
+      to: echo
+      name: echo
+      params: {text: x}
+      omit: [request.nonce]
+
+  # 3. A request whose body is encrypted: the schema accepts it, but the agent has no key.
+  - request:
+      rid: r3
+      to: echo
+      name: echo
+      params: {text: x}
+      encrypted: secret
+
+  # The receiver must read and ignore the three files. A pause is the only way to show that
+  # nothing happens to them, so the check below only passes if they are still there after it.
+  - sleep:
+      seconds: 1.5
+      reason: the receiver has to read and ignore the three files before they are checked
+
+  # All three files stay in the inbox: no response and no archive for any of them.
+  - files:
+      dir: echo/inbox
+      equals: ["{r1}.json", "{r2}.json", "{r3}.json"]
+
+  # Each one was logged with its file name (the log line is the diarium's `log` event text).
+  - diarium:
+      agent: echo
+      match: {event: log, event_data: {$contains: "{r1}"}}
+  - diarium:
+      agent: echo
+      match: {event: log, event_data: {$contains: "{r2}"}}
+  - diarium:
+      agent: echo
+      match: {event: log, event_data: {$contains: "{r3}"}}
+
+  # Remove the deliberately broken files, then the whole tree must validate again.
+  - remove: {path: "echo/inbox/{r1}.json"}
+  - remove: {path: "echo/inbox/{r2}.json"}
+  - remove: {path: "echo/inbox/{r3}.json"}
+  - validateTree: {}

@@ -1,0 +1,53 @@
+# cancel-after-response: a cancellation that arrives after the response was written does not change
+# the response. The file stays as it was (cancellation false, the result of the echo), and the
+# exchange is archived as cancelled once it is confirmed.
+# Ports the black box's cancel-after-response check (response not rewritten, cancelled).
+#
+# Kind "receiver": the driver is the requestor. One cell per implementation (3 cells).
+name: cancel-after-response
+about: A cancellation sent after the response does not rewrite the response; the exchange is archived as cancelled.
+kind: receiver
+
+agents:
+  echo:
+    commanders: [driver]
+
+steps:
+  # The exchange is answered, but not confirmed yet (`confirm: false`), so the request stays in
+  # the inbox and can still be cancelled. Its response is checked as usual.
+  - exchange:
+      rid: r1
+      to: echo
+      name: echo
+      params: {text: x}
+      confirm: false
+      expect: {response.error: false, response.cancellation: false}
+
+  # The cancellation arrives after the response.
+  - cancel: {rid: r1}
+
+  # Give the receiver time to react. If it rewrote the response, the file would change now.
+  - sleep:
+      seconds: 0.4
+      reason: the receiver must not rewrite a response that was already written
+
+  # The response file is exactly the one the driver read: the whole document is compared with the
+  # saved one ({r1.res} is what `exchange` read).
+  - json:
+      file: "echo/inbox/{r1}.res.json"
+      expect: {".": "{r1.res}"}
+      within: 3
+
+  # Confirm; the receiver archives the exchange as cancelled and the inbox empties.
+  - confirm: {rid: r1}
+  - files:
+      dir: echo/inbox
+      equals: []
+      within: 6
+  - diarium:
+      agent: echo
+      match:
+        event: inreq
+        event_data.req.rid: "{r1}"
+        event_data.final_status: cancelled
+      count: 1

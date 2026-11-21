@@ -1,0 +1,68 @@
+# restart-honours-delay: a `restart` command with delay 1 archives the command, makes the agent inactive,
+# and brings it back to idle in the same process no sooner than the delay. The archive of the command
+# comes before the inactive status, the announce is no longer the inactive one, and calls work after the restart.
+# Ports the black box's restart check (archived before inactive, at least 0.9 s inactive, active
+# announce, works again). The black box's announce check is "contains active", which also matches
+# "inactive"; this port checks that the announce text does not contain "inactive" instead.
+#
+# Kind "receiver": the driver is the requestor. One cell per implementation (3 cells).
+name: restart-honours-delay
+about: A restart command with a 1 s delay is archived, the agent is inactive for at least the delay, then idle again and answers calls.
+kind: receiver
+
+agents:
+  echo:
+    commanders: [driver]
+
+steps:
+  # The restart command: force false, one second of delay. Never answered.
+  - request:
+      rid: r
+      to: echo
+      name: restart
+      params: {force: false, delay: 1}
+      type: cmd
+
+  # The agent goes inactive. The mark starts the clock at the moment it is seen inactive.
+  - json:
+      file: echo/status.json
+      expect: {status: inactive}
+      within: 5
+  - mark: {as: inactive}
+
+  # After the delay the same process is idle again.
+  - json:
+      file: echo/status.json
+      expect: {status: idle}
+      within: 8
+
+  # The idle state came at least 0.9 s after the inactive state (the delay is 1 s; 0.9 s allows for
+  # the polling of the driver).
+  - elapsed: {since: inactive, atLeast: 0.9}
+
+  # The command was archived before the agent went inactive.
+  - diarium:
+      agent: echo
+      order:
+        - {event: inreq, event_data.req.rid: "{r}"}
+        - {event: status, event_data: inactive}
+
+  # The status poll above proves the agent is idle again. This check only shows that the announce is
+  # no longer the inactive one: its text must not contain "inactive" (it does not prove "active").
+  - json:
+      file: nuntium/echo.n.json
+      expect: {nuntium: {$matches: "^(?!.*inactive)"}}
+      valid: announce
+      within: 5
+
+  # The restarted agent answers calls.
+  - exchange:
+      rid: r1
+      to: echo
+      name: echo
+      params: {text: after}
+      expect: {response.error: false, response.result: {text: after}}
+  - files:
+      dir: echo/inbox
+      equals: []
+      within: 6

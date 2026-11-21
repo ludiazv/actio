@@ -1,0 +1,67 @@
+# namespaces-106: the echo agent is in namespace "red", and a requestor it discovers is in namespace
+# "blue". The request from that requestor is refused with 106 (namespace mismatch). The driver
+# confirms the refusal, the inbox empties, and the agent exits 0 on SIGTERM.
+# Ports the black box's namespace check (106, then a clean exit).
+#
+# Kind "receiver": the driver is the requestor. One cell per implementation (3 cells). The requestor
+# is hand-written: a spec and a status for a folder named "driver", in namespace "blue", written
+# before the agent starts so the agent's first scan finds it.
+name: namespaces-106
+about: A request from a requestor in another namespace is refused with 106, and the agent exits 0 on SIGTERM.
+kind: receiver
+
+agents:
+  red:
+    namespaces: [red]
+    # Not started yet: the requestor folder must exist before its first scan.
+    autostart: false
+
+steps:
+  # The hand-written requestor's spec: a valid spec in namespace "blue".
+  - writeFile:
+      path: driver/spec.json
+      valid: spec
+      json:
+        id: driver
+        actio_version: "0.1"
+        datetime: "{now}"
+        description: hand-written requestor
+        namespaces: [blue]
+        accepts_commands_from: []
+        capabilities: []
+        security_support: []
+        security_posture: trusted
+
+  # Its status: idle, valid.
+  - writeFile:
+      path: driver/status.json
+      valid: status
+      json:
+        id: driver
+        status: idle
+        datetime: "{now}"
+        capability_status: []
+
+  # Start the agent in namespace "red"; its first scan discovers the "blue" requestor.
+  - start: {agent: red}
+
+  # The request is refused with 106 (namespace mismatch), and the driver confirms the exchange.
+  - exchange:
+      rid: r1
+      to: red
+      name: echo
+      params: {text: x}
+      expect: {response.error: true, response.result.code: 106}
+
+  # Confirmed, so the receiver archives it and the inbox empties.
+  - files:
+      dir: red/inbox
+      equals: []
+      within: 6
+
+  # SIGTERM: the agent exits with code 0.
+  - signal: {agent: red}
+  - waitExit:
+      agent: red
+      code: 0
+      within: 10

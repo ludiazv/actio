@@ -1,0 +1,39 @@
+# no-confirmation-completes: a requestor that never confirms an answered request does not leave the
+# receiver waiting forever. The receiver archives the exchange on its own after the confirmation
+# timeout (2 s in this driver's environment), as `completed`, not `confirmed`.
+# Ports the black box's no-confirmation check (archived as completed after the confirm timeout).
+#
+# Kind "receiver": the driver is the requestor. One cell per implementation (3 cells).
+name: no-confirmation-completes
+about: An answered request that is never confirmed is archived by the receiver as completed once the confirmation timeout passes.
+kind: receiver
+
+agents:
+  echo:
+    commanders: [driver]
+
+steps:
+  # The exchange without a confirmation: `confirm: false` makes the driver skip the .con.json file.
+  - exchange:
+      rid: r1
+      to: echo
+      name: echo
+      params: {text: x}
+      confirm: false
+      expect: {response.error: false, response.result: {text: x}}
+
+  # Nobody confirms, so the receiver archives the exchange itself after its confirmation timeout.
+  # The bound is 6 s; the timeout is 2 s (ACTIO_CONFIRM_TIMEOUT, set by the driver).
+  - files:
+      dir: echo/inbox
+      equals: []
+      within: 6
+
+  # The archive says `completed`: the receiver, not a confirmation, closed the exchange.
+  - diarium:
+      agent: echo
+      match:
+        event: inreq
+        event_data.req.rid: "{r1}"
+        event_data.final_status: completed
+      count: 1

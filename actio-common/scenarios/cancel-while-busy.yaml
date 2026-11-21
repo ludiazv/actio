@@ -1,0 +1,61 @@
+# cancel-while-busy: a request that is being served (a 5 s sleep) is cancelled while it runs. The
+# receiver stops the work at once, answers with a cancellation response (cancellation true, no
+# result), and archives the exchange as cancelled. The cancel answer must come within 1.5 s of the
+# cancel, so a handler that ran to its end (5 s) fails the scenario.
+# Ports the black box's cancel-during-work check (aborted promptly, cancelled). The black box's
+# request timeout was 1 s; it is 2 s here, because a 1 s timeout can be refused (108) for a whole
+# second's clock tick, and that would test something else.
+#
+# Kind "receiver": the driver is the requestor. One cell per implementation (3 cells).
+name: cancel-while-busy
+about: A sleep that is being served is cancelled, answered at once with a cancellation response, and archived as cancelled.
+kind: receiver
+
+agents:
+  echo:
+    commanders: [driver]
+
+steps:
+  # A 5 s sleep with a 2 s timeout, written by hand. Nothing answers it while it runs.
+  - request:
+      rid: r1
+      to: echo
+      name: sleep
+      params: {seconds: 5}
+      timeout: 2
+
+  # The receiver is busy with it: status.json says so.
+  - json:
+      file: echo/status.json
+      expect: {status: busy}
+      within: 3
+
+  # Stand-in for the requestor's own timeout (2 s) firing while the work still runs.
+  - sleep: {seconds: 2, reason: the requestor's own timeout of 2 s fires while the sleep still runs}
+
+  # The cancellation starts the clock; the answer must follow within 1.5 s (the handler is aborted).
+  - mark: {as: cancelled}
+  - cancel: {rid: r1}
+  - json:
+      file: "echo/inbox/{r1}.res.json"
+      valid: response
+      expect:
+        response.cancellation: true
+        response.error: false
+        response.result: null
+      within: 3
+  - elapsed: {since: cancelled, atMost: 1.5}
+
+  # Confirm; the receiver archives the exchange as cancelled and the inbox empties.
+  - confirm: {rid: r1}
+  - files:
+      dir: echo/inbox
+      equals: []
+      within: 6
+  - diarium:
+      agent: echo
+      match:
+        event: inreq
+        event_data.req.rid: "{r1}"
+        event_data.final_status: cancelled
+      count: 1

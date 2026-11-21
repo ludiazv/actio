@@ -1,0 +1,54 @@
+# capacity-107: the sleep capability has max_parallel 1. While one sleep runs, a second sleep is
+# answered with error 107 (capacity exceeded), and the first sleep still ends with its own result.
+# Ports the black box's capacity check (107 on the second sleep, then the first sleep's result).
+#
+# Kind "receiver": the driver is the requestor. One cell per implementation (3 cells).
+name: capacity-107
+about: A second sleep while one runs is answered with 107, and the first sleep still completes with its own result.
+kind: receiver
+
+agents:
+  echo:
+    commanders: [driver]
+
+steps:
+  # The first sleep is written by hand and left unanswered for 1.5 s.
+  - request:
+      rid: r1
+      to: echo
+      name: sleep
+      params: {seconds: 1.5}
+
+  # status.json shows the sleep slot taken. Only then is the second call a real capacity test.
+  - json:
+      file: echo/status.json
+      expect: {"capability_status[name=sleep].running": 1}
+      within: 4
+
+  # The second sleep is refused at once with 107. This is a normal exchange: it is confirmed.
+  - exchange:
+      rid: r2
+      to: echo
+      name: sleep
+      params: {seconds: 1}
+      expect: {response.error: true, response.result.code: 107}
+
+  # The first sleep was not disturbed: its response is a result, not an error. It is validated
+  # as a response file.
+  - json:
+      file: "echo/inbox/{r1}.res.json"
+      valid: response
+      expect: {response.error: false, response.result: {slept: 1.5}}
+      within: 6
+
+  # Confirm the first sleep; the receiver archives it and the inbox empties.
+  - confirm: {rid: r1}
+  - files:
+      dir: echo/inbox
+      equals: []
+      within: 6
+
+  - diarium:
+      agent: echo
+      match: {event: inreq, event_data.req.rid: "{r1}", event_data.final_status: confirmed}
+      count: 1

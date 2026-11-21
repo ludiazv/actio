@@ -1,0 +1,33 @@
+# sigterm-exits-zero: a SIGTERM sent to an idle echo agent ends the process with exit code 0, and the
+# files it left behind still validate. The agent does not need a request to stop gracefully.
+# Ports the black box's SIGTERM check (graceful exit 0).
+#
+# Kind "receiver": the driver is the requestor. One cell per implementation (3 cells).
+name: sigterm-exits-zero
+about: SIGTERM to an idle echo agent makes it exit with code 0, and the files it wrote validate.
+kind: receiver
+
+agents:
+  echo: {}
+
+steps:
+  # Wait for the announce, which the agent writes once it is up. The wait is there so validateTree has a
+  # published announce file to validate.
+  - json:
+      file: nuntium/echo.n.json
+      valid: announce
+      within: 10
+
+  # SIGTERM, the signal a service manager sends to stop the agent.
+  - signal:
+      agent: echo
+      signal: SIGTERM
+
+  # The process exits by itself with code 0.
+  - waitExit:
+      agent: echo
+      code: 0
+      within: 10
+
+  # The files the agent left behind still validate.
+  - validateTree: {}

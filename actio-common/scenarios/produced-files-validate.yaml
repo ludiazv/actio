@@ -1,0 +1,51 @@
+# produced-files-validate: after one real exchange, every file the echo agent produced validates
+# against the schemas: spec.json, status.json, the announce file and each diarium line. The driver
+# checks them with its own validator (validateTree), and each one is also checked by its kind.
+# Ports the black box's "produced files" check (spec, status, announce and diarium validate).
+#
+# Kind "receiver": the driver is the requestor. One cell per implementation (3 cells).
+name: produced-files-validate
+about: After an exchange, the spec, status, announce and every diarium line the agent wrote validate against the schemas.
+kind: receiver
+
+agents:
+  echo:
+    commanders: [driver]
+
+steps:
+  # The announce exists once the agent is up.
+  - json:
+      file: nuntium/echo.n.json
+      valid: announce
+      within: 10
+
+  # One whole exchange, so the diarium has an archived line (not only the startup lines).
+  - exchange:
+      rid: e1
+      to: echo
+      name: echo
+      params: {text: x}
+      expect: {response.error: false, response.result: {text: x}}
+
+  # The archive line exists, so the diarium is validated with content in it.
+  - diarium:
+      agent: echo
+      match: {event: inreq, event_data.req.rid: "{e1}", event_data.final_status: confirmed}
+      count: 1
+
+  # Each file the agent wrote is checked against its own schema.
+  - json:
+      file: echo/spec.json
+      valid: spec
+      within: 5
+  - json:
+      file: echo/status.json
+      valid: status
+      within: 5
+  - json:
+      file: nuntium/echo.n.json
+      valid: announce
+      within: 5
+
+  # Every protocol file under the root, including every line of every diarium, validates.
+  - validateTree: {}
