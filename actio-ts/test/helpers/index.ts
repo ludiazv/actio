@@ -3,13 +3,54 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { TestContext } from "node:test";
+import { after, type TestContext } from "node:test";
+import { sleep } from "../../src/util.js";
 import type { ActioConfig } from "../../src/types.js";
 
-/** Creates a temp `.actio` root and registers its recursive cleanup on the test context. */
-export async function makeRoot(t: TestContext): Promise<string> {
+/** Creates a temp `.actio` root and records it; the removal happens at the file's end.
+ *
+ * A root removed while one of the test's agents still had a write in flight comes back: the
+ * write's rename lands after the removal and recreates the folder, and the temp dir fills one
+ * folder per run while nothing else in the suite notices. So the file-level `after` removes every
+ * root the file created (after every test's hooks) and then proves their absence over a window
+ * longer than the file's longest declared write delay (`settleMs`, default 250 ms): a write that
+ * was in flight at the removal lands within it, and a root that still exists then fails the file.
+ * Only the paths this helper created are judged: the other processes' folders in the shared temp
+ * dir (the suites run in parallel) are nobody's business. */
+const roots: { path: string; test: string; settleMs: number }[] = [];
+
+after(
+  async () => {
+    for (const root of roots) await fsp.rm(root.path, { recursive: true, force: true });
+    // The window always elapses: absence now is not absence in 80 ms, when a write that was in
+    // flight at the removal lands. It is longer than the file's longest declared write delay, so
+    // a slow write cannot land after the proof.
+    const settleMs = Math.max(250, ...roots.map((r) => r.settleMs)) + 100;
+    const end = Date.now() + settleMs;
+    let present: string[] = [];
+    for (;;) {
+      present = [];
+      for (const root of roots) {
+        try {
+          await fsp.stat(root.path);
+          present.push(`${root.path} (test: ${root.test})`);
+        } catch {
+          // ENOENT: gone, as a cleaned-up root must be
+        }
+      }
+      if (Date.now() > end) break;
+      await sleep(25);
+    }
+    if (present.length > 0) {
+      throw new Error(`a test left its root in the temp dir: ${present.join(", ")}`);
+    }
+  },
+  { timeout: 30_000 },
+);
+
+export async function makeRoot(t: TestContext, over: { settleMs?: number } = {}): Promise<string> {
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), ".actio-test-"));
-  t.after(() => fsp.rm(root, { recursive: true, force: true }));
+  roots.push({ path: root, test: t.name ?? "unnamed", settleMs: over.settleMs ?? 0 });
   return root;
 }
 

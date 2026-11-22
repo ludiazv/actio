@@ -14,6 +14,7 @@ import contextlib
 import ctypes
 import ctypes.util
 import os
+import shutil
 import struct
 import sys
 import tempfile
@@ -78,6 +79,13 @@ class ActioTestCase(unittest.IsolatedAsyncioTestCase):
     heartbeat, its receiver) and a watcher thread, so it fails the check. Registering it as a cleanup,
     rather than overriding a hook, is what makes unittest *record* the failure: an exception raised from
     `tearDown`'s or `doCleanups`'s own body escapes the run instead.
+
+    The same cleanup checks the temp dir, for the roots **this test entered** (`actio_tree` records
+    them, and `asyncSetUp` marks the position): a root removed while one of its agents still ran is
+    recreated by that agent's last writes, and a root whose tree was never exited stays too; both
+    fail here, are removed, and nothing is carried into the next test's verdict. Only this
+    process's roots are judged, so the other processes' folders in the shared temp dir (the suite
+    runs in parallel copies) are not ours to judge.
     """
 
     async def asyncSetUp(self) -> None:
@@ -85,6 +93,8 @@ class ActioTestCase(unittest.IsolatedAsyncioTestCase):
         self._threads_before = our_threads()
         # Objects, not `id()`s: see `no_leftovers`.
         self._tasks_before = set(asyncio.all_tasks(self._loop))
+        self._roots_from = len(_ROOTS_SEEN)  # the roots this test enters are the ones after this
+        self.addCleanup(self._assert_roots_gone)  # added first, so it runs last
         self.addCleanup(self._assert_nothing_armed)  # added first, so it runs last
 
     def _assert_nothing_armed(self) -> None:
@@ -95,12 +105,32 @@ class ActioTestCase(unittest.IsolatedAsyncioTestCase):
         if left_tasks or left_threads:
             self.fail(f"a test left something armed: tasks={left_tasks} threads={left_threads}")
 
+    def _assert_roots_gone(self) -> None:
+        left = [p for p in _ROOTS_SEEN[self._roots_from :] if os.path.isdir(p)]
+        if left:
+            for p in left:
+                shutil.rmtree(p, ignore_errors=True)  # the next test starts clean
+            self.fail(f"a test left a root in the temp dir: {left}")
+
+
+_ROOTS_SEEN: list[str] = []  # every root this process entered, in order
+
 
 @contextlib.contextmanager
 def actio_tree() -> Iterator[Path]:
-    """An empty temporary `.actio` root: the tests build the layout of *Folder Layout* on top of it."""
-    with tempfile.TemporaryDirectory(prefix="actio-") as tmp:
+    """An empty temporary `.actio` root: the tests build the layout of *Folder Layout* on top of it.
+
+    The path is recorded, so `ActioTestCase`'s cleanup can fail when a test leaves a root behind: a
+    root removed while one of its agents still ran is recreated by that agent's last writes, and a
+    root whose tree was never exited was never removed. Both fail the test that entered them, and
+    only a root of this process is judged, so the shared temp dir's other tenants are nobody's
+    business."""
+    tmp = tempfile.mkdtemp(prefix="actio-")
+    _ROOTS_SEEN.append(tmp)
+    try:
         yield Path(tmp)
+    finally:
+        shutil.rmtree(tmp)  # the root goes with the tree; a root that comes back is a leak
 
 
 # --- end-to-end helpers --------------------------------------------------------

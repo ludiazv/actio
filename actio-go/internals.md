@@ -415,6 +415,9 @@ Conventions:
 - Every wait is bounded and observes the condition the assertion checks (`waitFor` with a named bound); no bare sleeps as
   ordering. No test may depend on the scheduler.
 - Every started agent is stopped (forced) in `t.Cleanup`, so no goroutine writes into a removed `TempDir`.
+- Test folders come from `t.TempDir()` only, and `TestMain`'s temp-dir guard runs the package in a private
+  temp dir (`TMPDIR`/`TMP`/`TEMP` point at it before the tests) and fails the package when a folder made by
+  hand is left behind in it; no other process's folders are in view to misattribute.
 - Run with `-race`, with `GOMAXPROCS=1`, and repeated at several processor counts for lifecycle tests. A flake is a failure.
   Tests that count filesystem events or run attachment work with a callback in the middle are in the `stress.sh` groups
   for that reason: a single pass cannot see a short count or a folder left behind. Add a flake-prone test to its group.
