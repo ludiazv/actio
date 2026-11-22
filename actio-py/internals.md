@@ -231,7 +231,9 @@ uv run python -X dev -W error -m unittest discover -s tests -p 'test_receiver.py
 - Tests cite the protocol section or a D-id, never a process id.
 - The chaos run (`scripts/chaos.py`, outside the unit suite) is the stress driver for the outbound
   lane: seeded random cancels, restarts mid-request and inbox removals, every wait bounded, the
-  ledger and the no-leftover checks after every round. Run `uv run python scripts/chaos.py
+  ledger and the no-leftover checks after every round. Two generators derive from the seed (the
+  round actions and the handler's sleeps draw from their own), so a seed fixes the round sequence
+  and the run logs each round's action for comparison. Run `uv run python scripts/chaos.py
   [--seed N] [--rounds N] [--duration S]` from `actio-py/`; exit 0 is a pass, 1 a failure with the
   round's report. It is not part of the standing checks: run it when the outbound lane changes.
 

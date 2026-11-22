@@ -103,13 +103,18 @@ def status_on_disk(root: Path, agent: str) -> str | None:
 class Chaos:
     """alpha (the caller) and beta (the server), one round at a time, with the ledger checks."""
 
-    def __init__(self, root: Path, rng: random.Random) -> None:
+    def __init__(self, root: Path, rounds: random.Random, handler: random.Random) -> None:
         self.root = root
-        self.rng = rng
+        # Two generators derived from the seed, so the draws do not depend on each other's timing:
+        # the handler's sleeps take a draw only when the handler runs, and the round actions take
+        # theirs in order. A seed fixes the round sequence regardless of how fast the exchanges go.
+        self.rounds = rounds
+        self.handler = handler
         self.src = root / "att-src.txt"
         self.src.write_text("request bytes", encoding="utf-8")
         self.tally: Counter[str] = Counter()
         self.settled = 0  # settled `outreq` lines so far
+        self.planned: list[str] = []  # the round actions, in draw order
         self.alpha = ActioAgent(
             id="alpha",
             description="caller",
@@ -127,7 +132,7 @@ class Chaos:
         @self.beta.capability(cap("work"))
         async def work(params: Any, ctx: Any) -> Any:
             await ctx.publish_attachment(Attachment(name="out.txt", data=b"result bytes"))
-            await asyncio.sleep(self.rng.uniform(0.1, 0.4))  # a work window the actions can land in
+            await asyncio.sleep(self.handler.uniform(0.1, 0.4))  # a work window the actions can land in
             return {"ok": True}
             return {"ok": True}
 
@@ -156,14 +161,15 @@ class Chaos:
 
     async def round(self, index: int) -> str:
         """One request, one action, the settle, the ledger checks. Returns the action's name."""
-        action = self.rng.choice(("cancel", "restart", "inbox"))
+        action = self.rounds.choice(("cancel", "restart", "inbox"))
+        self.planned.append(action)
         before = self.settled
         beta_inbox = self.root / "beta" / "inbox"
         task = asyncio.create_task(
             self.alpha.request("beta", "work", {}, timeout=3.0, attachments=[str(self.src)])
         )
         await asyncio.sleep(
-            self.rng.uniform(0.05, 0.35) if action == "inbox" else self.rng.uniform(0.0, 0.35)
+            self.rounds.uniform(0.05, 0.35) if action == "inbox" else self.rounds.uniform(0.0, 0.35)
         )
         reached_peer = beta_inbox.exists() and any(beta_inbox.iterdir())
         if action == "cancel":
@@ -255,16 +261,19 @@ class Chaos:
 async def run(args: argparse.Namespace) -> int:
     started = time.monotonic()
     rng = random.Random(args.seed)
+    rounds = random.Random(args.seed)
+    handler = random.Random(args.seed ^ 0x5EED)
     root = Path(tempfile.mkdtemp(prefix="actio-chaos-"))
     tasks0, threads0 = ours()
-    chaos = Chaos(root, rng)
-    actions: list[str] = []
+    chaos = Chaos(root, rounds, handler)
+    actions: list[str] = []  # the round actions, in draw order: two runs of one seed match
     try:
         await asyncio.wait_for(chaos.start(), STOP_BOUND)
         for index in range(1, args.rounds + 1):
             if time.monotonic() - started > args.duration:
                 break
             actions.append(await chaos.round(index))
+            print(f"round {index}: {actions[-1]}")  # the draw order: two runs of one seed match
         # The final stop: both agents inactive, and nothing of ours still armed.
         await chaos.stop()
         await asyncio.sleep(0.05)
