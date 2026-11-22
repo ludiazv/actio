@@ -462,9 +462,9 @@ export class ActioAgent {
   }
 
   /** The status writes are serialized: each waits for the previous one, so the last write enqueued
-   * is the last one on disk. The stop awaits the chain before C1, so no status write can land after
-   * the `inactive` write — or after the stop (D-9: after stop() the agent writes nothing more). The
-   * chain continues past a failed write: the failure is its caller's to log. */
+   * is the last one on disk. C1's `inactive` write joins the same chain, so no status write that
+   * was already enqueued can land after it — or after the stop (D-9: after stop() the agent writes
+   * nothing more). The chain continues past a failed write: the failure is its caller's to log. */
   private statusChain: Promise<void> = Promise.resolve();
 
   private queueStatus(write: () => Promise<void>): Promise<void> {
@@ -618,11 +618,15 @@ export class ActioAgent {
     await this.reannounceAfterDelay(`agent ${this.options.id} is ${enabled ? "enabled" : "disabled"}`);
   }
 
-  /** `ping` (D2): fresh `datetime` in spec and status, then re-announce. */
+  /** `ping` (D2): fresh `datetime` in spec and status, then re-announce. Once the stop began, the
+   * status belongs to the stop — the command lane's drain keeps running past `receiver.stop()`, so
+   * a ping dequeued before the stop can still be in flight at C1 — and the guard, like
+   * `syncBusy`'s, makes it a no-op then, so it cannot write after `inactive`. */
   private async applyPing(): Promise<void> {
+    if (this.stopping || !this.running) return;
     this.buildSpecNow();
     await publishSpec(this.folders.agent, this.currentSpec);
-    await publishStatus(this.folders.agent, this.statusFor(this.current));
+    await this.queueStatus(() => publishStatus(this.folders.agent, this.statusFor(this.current)));
     await this.reannounceAfterDelay(`agent ${this.options.id} is alive`);
   }
 

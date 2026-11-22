@@ -95,8 +95,8 @@ is not running, so a failed `start()` leaves nothing armed.
    still unowned afterwards is abandoned; committed completions are awaited to the end (file I/O only). After
    `stop()` returns the agent writes nothing more.
 5. C1: `status.json` -> `inactive` and its diarium event are written on the same serialized chain
-   every status write runs on (beats, the busy/idle changes, a D-22 error), so the `inactive`
-   write is enqueued behind all of them and is the last status write on disk; then the
+   every status write runs on (the beat, the busy/idle changes, a D-22 error, the ping), so the
+   `inactive` write is enqueued behind all of them and is the last status write on disk; then the
    delayed announce, then `sync.flush()`.
    C2: close the nuntium watcher, drop view and bookkeeping, `sync.close()`.
 
