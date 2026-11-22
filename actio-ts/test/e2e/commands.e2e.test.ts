@@ -209,21 +209,23 @@ test("E10: commands accepted — ping, enable false/true, custom noop: completed
   await waitFor(() => announceCount(h.root, "beta").then((n) => n === 1), 6_000); // the start announce is settled
 
   // ping: D2 re-publishes spec and status and re-announces; D3 archives the command as completed.
+  // The announce's diarium line lands before the announce file (D2), so the content assert waits on
+  // the file itself (bounded): the count alone can hold while the file still shows the last announce.
   const ridPing = await p.a.command("beta", "ping");
   await waitFor(() => announceCount(h.root, "beta").then((n) => n === 2), 6_000);
-  assert.equal((await announceOf(h.root, "beta")).nuntium, "agent beta is alive");
+  await waitFor(async () => (await announceOf(h.root, "beta")).nuntium === "agent beta is alive", 6_000);
 
   // enable false: spec.json disabled true on disk + re-announce.
   const ridOff = await p.a.command("beta", "enable", { enabled: false });
   await waitFor(() => announceCount(h.root, "beta").then((n) => n === 3), 6_000);
   assert.equal(await specDisabled(h.root, "beta"), true, "spec.json carries disabled: true");
-  assert.equal((await announceOf(h.root, "beta")).nuntium, "agent beta is disabled");
+  await waitFor(async () => (await announceOf(h.root, "beta")).nuntium === "agent beta is disabled", 6_000);
 
   // enable true: back.
   const ridOn = await p.a.command("beta", "enable", { enabled: true });
   await waitFor(() => announceCount(h.root, "beta").then((n) => n === 4), 6_000);
   assert.equal(await specDisabled(h.root, "beta"), false, "spec.json carries disabled: false");
-  assert.equal((await announceOf(h.root, "beta")).nuntium, "agent beta is enabled");
+  await waitFor(async () => (await announceOf(h.root, "beta")).nuntium === "agent beta is enabled", 6_000);
 
   // a custom command: executed, archived as completed, no re-announce (D3 re-announces the
   // standard commands' state change; a custom command changes no protocol state).
