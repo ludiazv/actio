@@ -2,8 +2,19 @@
 // `actio-ts` package (which may not deep-import `src/…`) reaches every public API through it.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ActioAgent, checkParams, health, readDiarium, scan } from "../../src/index.js";
-import type { Capability, DiariumEntry, DiscoveredAgent, Exchange, Spec, Status } from "../../src/index.js";
+import { ActioAgent, checkParams, health, loadConfig, readDiarium, scan } from "../../src/index.js";
+import type {
+  ActioEvent,
+  Capability,
+  DiariumEntry,
+  DiscoveredAgent,
+  Exchange,
+  ReportOptions,
+  Spec,
+  Status,
+  StatusTask,
+  WorkReport,
+} from "../../src/index.js";
 
 test("the entry exports checkParams as a function and the agent class", () => {
   assert.equal(typeof checkParams, "function");
@@ -45,4 +56,29 @@ test("checkParams reached through the entry: a string for invalid params, undefi
   const bad = checkParams(cap, {});
   assert.equal(typeof bad, "string", "an invalid-params case returns the error text");
   assert.equal(checkParams(cap, { text: "hello" }), undefined, "a valid case returns undefined");
+});
+
+test("the report API and the enabled state are reachable on an agent built through the entry (D-26)", () => {
+  const config = loadConfig({ root: "unused-in-this-test-no-folder-is-created" }); // never started: nothing is read or written
+  const a = new ActioAgent({ id: "entry", description: "an agent built through the entry", acceptsCommandsFrom: [], config });
+  assert.equal(typeof a.report, "function", "report is a method");
+  assert.equal(typeof a.reportWork, "function", "reportWork is a method");
+  assert.equal(a.disabled, false, "a fresh agent is enabled (D-10)");
+});
+
+test("the report types and the enable event are nameable through the entry (D-26, type-only)", () => {
+  const task: StatusTask = { capability: "entry-cap", status: "running", progress: 25, eta: "00:02:00" };
+  const work: WorkReport = { running: 1, queue: 2 };
+  const reported: ReportOptions = { busy: true, msg: "one job", load: 60, contention: true, tasks: [task] };
+  const cleared: ReportOptions = { busy: false, msg: null, load: null, contention: null, tasks: null };
+  const enable: ActioEvent = { event: "enable", enabled: true };
+  const disable: ActioEvent = { event: "enable", enabled: false };
+  assert.equal(reported.tasks?.[0]?.status, "running", "a task list is accepted by the option");
+  assert.deepEqual(work, { running: 1, queue: 2 });
+  assert.equal(cleared.msg, null, "null is the clear state of an option");
+  assert.deepEqual(
+    [enable, disable].map((e) => (e.event === "enable" ? e.enabled : null)),
+    [true, false],
+    "the enable variant carries the new state",
+  );
 });

@@ -23,6 +23,7 @@ import {
   validateResponseBody,
   validateSpec,
   validateStatus,
+  validateStatusTask,
   type CompiledCapability,
 } from "../../src/validate.js";
 import type { Capability, CancellationBody, Header, RequestBody, Spec } from "../../src/generated/types.js";
@@ -396,6 +397,26 @@ test("a validator rejects a non-object without throwing", () => {
     assert.equal(validateSpec(x).ok, false);
     assert.equal(validateRequestBody(x).ok, false);
     assert.equal(validateActio(x).ok, false);
+  }
+});
+
+test("validateStatusTask is the status schema's own rule for one tasks item, reached by pointer (D-26)", () => {
+  const good = validateStatusTask({ capability: "x", status: "running" });
+  assert.equal(good.ok, true, errorText(good));
+  if (good.ok) assert.deepEqual(good.value, { capability: "x", status: "running" }, "the narrowed value comes back");
+  // The full item shape the schema allows, `title` included (the generated type is narrower).
+  assert.ok(validateStatusTask({ capability: "x", status: "pending", name: "job-1", title: "t", progress: 0, eta: "01:02:03" }).ok);
+  for (const [label, doc] of [
+    ["a task without its required status", { capability: "x" }],
+    ["a task with a key the schema forbids", { capability: "x", status: "running", note: "hand-written" }],
+    ["an eta outside the hh:mm:ss pattern", { capability: "x", status: "running", eta: "2 min" }],
+    ["a progress above the maximum", { capability: "x", status: "running", progress: 101 }],
+    ["a status outside the enum", { capability: "x", status: "almost" }],
+    ["a non-object", "running"],
+  ] as [string, unknown][]) {
+    const r = validateStatusTask(doc);
+    assert.equal(r.ok, false, `${label}: accepted`);
+    assert.ok(r.ok === false && (r.errors?.length ?? 0) > 0, `${label}: rejected without an error text`);
   }
 });
 

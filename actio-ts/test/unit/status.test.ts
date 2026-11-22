@@ -90,6 +90,27 @@ test("buildStatus keeps the capability_status entries given, and defaults to []"
   assert.ok(validateStatus(buildStatus(ID, "busy", T0, entries)).ok);
 });
 
+test("buildStatus copies the reported fields it is given, only the ones set, and the result validates (D-26)", () => {
+  const reported = buildStatus(ID, "busy", T0, [], {
+    msg: "3 workers, queue 12",
+    load: 40,
+    contention: true,
+    tasks: [{ capability: "translate", status: "running", progress: 25 }],
+  });
+  assert.equal(reported.msg, "3 workers, queue 12");
+  assert.equal(reported.load, 40);
+  assert.equal(reported.contention, true);
+  assert.equal(reported.tasks?.length, 1);
+  assert.ok(validateStatus(reported).ok, errorText(validateStatus(reported)));
+  // A field the agent never reported, or cleared, stays out of the object (and out of the file).
+  const cleared = buildStatus(ID, "busy", T0, [], { msg: undefined, load: undefined, contention: undefined, tasks: undefined });
+  for (const key of ["msg", "load", "contention", "tasks"] as const) {
+    assert.equal(key in cleared, false, `"${key}" stays out of the status when its value is undefined`);
+  }
+  assert.ok(validateStatus(cleared).ok, errorText(validateStatus(cleared)));
+  assert.deepEqual(buildStatus(ID, "busy", T0, [], {}), { id: ID, status: "busy", datetime: ISO, capability_status: [] });
+});
+
 // --- publishSpec / publishStatus ---
 
 test("publishSpec writes spec.json atomically and it passes validateSpec", async (t) => {

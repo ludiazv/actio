@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { ActioAgent } from "../../src/agent.js";
+import { loadConfig } from "../../src/config.js";
 import * as io from "../../src/io.js";
 import { createSyncProvider } from "../../src/sync.js";
 import { buildSpec } from "../../src/spec-builder.js";
@@ -1041,6 +1042,25 @@ test("a bad environment value throws at start(), never at construction (D-21)", 
     assert.deepEqual(await io.listDir(h.root), [], "and it created nothing");
   } finally {
     delete process.env["ACTIO_HEARTBEAT"];
+  }
+});
+
+test("config: reportDebounce — its default, ACTIO_REPORT_DEBOUNCE in seconds, and its bounds (D-26)", () => {
+  const saved = process.env["ACTIO_REPORT_DEBOUNCE"];
+  const root = "unused-in-this-test-no-folder-is-created"; // loadConfig touches nothing
+  try {
+    delete process.env["ACTIO_REPORT_DEBOUNCE"];
+    assert.equal(loadConfig({ root }).reportDebounce, 1_000, "one second per report publish by default (D-26)");
+    process.env["ACTIO_REPORT_DEBOUNCE"] = "0.25";
+    assert.equal(loadConfig({ root }).reportDebounce, 250, "the environment counts in seconds, like every other duration");
+    process.env["ACTIO_REPORT_DEBOUNCE"] = "abc";
+    assert.throws(() => loadConfig({ root }), /ACTIO_REPORT_DEBOUNCE/, "an unparsable value names the variable");
+    delete process.env["ACTIO_REPORT_DEBOUNCE"]; // now the override is what the check sees
+    assert.throws(() => loadConfig({ root, reportDebounce: -1 }), /config\.reportDebounce/, "a negative window is rejected");
+    assert.equal(loadConfig({ root, reportDebounce: 0 }).reportDebounce, 0, "0 is allowed: every change publishes");
+  } finally {
+    if (saved === undefined) delete process.env["ACTIO_REPORT_DEBOUNCE"];
+    else process.env["ACTIO_REPORT_DEBOUNCE"] = saved;
   }
 });
 
