@@ -81,7 +81,7 @@ class _Outbound:
     outcome_attachments: list[str] = field(
         default_factory=list
     )  # what the captured response listed
-    outcome_attachments_error: str | None = None  # A4
+    outcome_attachments_error: str | None = None  # a callback failure lands here (D-25)
     sub: FolderWatch | None = None  # the exchange's own watch, so a give-up can wake the exchange
     cancel_deadline: float | None = None
     done: bool = False
@@ -533,15 +533,15 @@ class Requestor:
         for name in ex.outcome_attachments:
             if (
                 contained_name(name) is None
-            ):  # A1: a name that breaks the containment rule is left out, logged once
+            ):  # the containment rule (*Attachments* rule 1): the name is left out, logged once
                 message = f"attachment of {ex.rid} leaves the forum: {name!r}"
                 self._ctx.emit(LogEvent(message=message))
                 await self._ctx.append_diarium(log_event(self._ctx.id, self._ctx.now(), message))
                 continue
             if not await inside(
                 forum, forum_path(forum, name)
-            ):  # A1: it resolves outside the forum
-                message = f"attachment of {ex.rid} resolves out of the forum (A1): {name!r}"
+            ):  # *Attachments* rule 1: it resolves outside the forum
+                message = f"attachment of {ex.rid} resolves out of the forum: {name!r}"
                 self._ctx.emit(LogEvent(message=message))
                 await self._ctx.append_diarium(log_event(self._ctx.id, self._ctx.now(), message))
                 continue
@@ -559,7 +559,7 @@ class Requestor:
                 self._arm_deadline(deadline, due, clock), f"actio.attach.{ex.rid}"
             )
         else:
-            deadline.set()  # A3: at once, if that moment has passed - or the lane is stopping
+            deadline.set()  # the due moment has passed, or the lane is stopping: fires at once (D-25)
         callback = cast("Callable[[list[str], AttachmentsInfo], object]", ex.on_attachments)
         info = AttachmentsInfo(ex.rid, kept, deadline)
         paths = [forum_path(self._ctx.folders.forum, n) for n in kept]
@@ -574,7 +574,7 @@ class Requestor:
                 await cast(
                     "Awaitable[None]", result
                 )  # a callable that returns a coroutine is the coroutine
-        except Exception as err:  # A4: the protocol goes on; the message lands on the outcome
+        except Exception as err:  # a failure is isolated: logged, kept in the outcome, the exchange confirms as usual (D-25)
             message = f"attachments callback of {ex.rid} failed: {err}"
             self._ctx.emit(LogEvent(message=message))
             await self._ctx.append_diarium(log_event(self._ctx.id, self._ctx.now(), message))
@@ -588,7 +588,7 @@ class Requestor:
     async def _arm_deadline(
         self, deadline: asyncio.Event, due: float, clock: Callable[[], float]
     ) -> None:
-        """A3: the deadline signal, on the agent's clock, at `res.ts + confirm_timeout - 15 s`."""
+        """The callback's deadline, on the agent's clock, at `res.ts + confirm_timeout - 15 s` (D-25)."""
         while not deadline.is_set() and clock() < due:
             await asyncio.sleep(min(0.5, max(0.01, due - clock())))
         deadline.set()

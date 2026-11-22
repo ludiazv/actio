@@ -181,7 +181,7 @@ func attachmentsOutcome(st *agentState, rid RID, body *ResponseBody) (names, pat
 	return names, paths
 }
 
-// deadlineSignal is A3: the deadline signal of the callback's context. It fires at
+// deadlineSignal is the callback's deadline signal (D-25): it fires at
 // response.ts + ConfirmTimeout - attachmentsDeadlineMargin (read through the agent's clock), or at
 // once if that instant has passed. It is a capacity-1 channel; firing it is a non-blocking send. The
 // returned stop function stops the timer.

@@ -352,7 +352,8 @@ export class Requestor {
     })();
   }
 
-  /** B3 (+D-13) and B5: the attachments callback FIRST (A2, strictly before the confirmation),
+  /** B3 (+D-13) and B5: the attachments callback FIRST (it must read or copy every response
+   * attachment before the confirmation, *Attachments* rule 6; strictly before the confirmation),
    * then the diarium (with the confirmation about to be written), then the confirmation file
    * (skipped if the receiver already archived), then the request-attachment cleanup. One owner per
    * exchange, decided once: after the callback returns, `complete()` checks `ex.done ||

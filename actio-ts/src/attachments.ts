@@ -1,4 +1,4 @@
-// D-25 attachment helpers, shared by the requestor (A1) and the receiver:
+// D-25 attachment helpers, shared by the requestor and the receiver:
 // the containment rule, name resolution, item → bytes, and the copy helper.
 import fsp from "node:fs/promises";
 import path from "node:path";

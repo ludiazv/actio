@@ -331,9 +331,10 @@ func (r *requestor) finishAnswered(ex *outbound, capObj *Capability, resRaw []by
 	return out, nil
 }
 
-// confirm is B3 (+D-13) and B5: the attachments callback (A2, strictly before the outreq line and
-// the .con.json write), then the diarium, then the live signal, then the confirmation file, then the
-// attachment cleanup. A callback error never stops the protocol: one log event, the
+// confirm is B3 (+D-13) and B5: the attachments callback first (it reads or copies every response
+// attachment before the confirmation, *Attachments* rule 6; strictly before the outreq line and
+// the .con.json write), then the diarium, then the live signal, then the confirmation file, then
+// the attachment cleanup. A callback error never stops the protocol: one log event, the
 // message in the outcome, confirm as usual.
 func (r *requestor) confirm(ex *outbound, resRaw []byte, body *ResponseBody, final string, opts RequestOptions) (Outcome, error) {
 	st := r.st
