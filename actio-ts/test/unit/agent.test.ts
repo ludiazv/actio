@@ -405,6 +405,26 @@ test("D-10: a start during the restart delay wins, and the restart does not star
   assert.deepEqual(out.response?.result, { text: "echo: once" }, "the agent that the caller started serves");
 });
 
+test("fail() during the restart delay: error on the stopped agent, and the restart starts anyway (D-10, kept)", opts, async (t) => {
+  const h = await harness(t);
+  const { a, b } = await pair(h);
+  await a.command("beta", "restart", { force: false, delay: 2 });
+  await waitFor(() => restartPending(b), 4_000); // the restart is past its stop phase
+  await waitFor(async () => (await statusOf(h.root, "beta")).status === "inactive", 8_000);
+  // Kept behaviour: a fail() during the delay marks the stopped agent error — the restart does not
+  // check it — and the restart starts the agent anyway when the delay has passed; the fresh start's
+  // idle overwrite is the recovery.
+  await b.fail("boom");
+  assert.equal((await statusOf(h.root, "beta")).status, "error", "the stopped agent is marked error");
+  assert.equal((await announceOf(h.root, "beta")).nuntium, "agent beta failed: boom");
+  await waitPast(2_500); // the delay has passed
+  await waitFor(async () => (await statusOf(h.root, "beta")).status === "idle", 8_000);
+  assert.deepEqual(statusEvents(await diaryOf(h.root, "beta")), ["idle", "inactive", "error", "idle"]);
+  await waitFor(() => a.agmen().get("beta")?.health === "healthy", 6_000);
+  const out = await a.request("beta", "echo", { text: "after fail" });
+  assert.deepEqual(out.response?.result, { text: "echo: after fail" }, "the restart started the agent anyway");
+});
+
 test("D-10: a restart command that arrives while a caller's stop is still running never starts", opts, async (t) => {
   const h = await harness(t);
   const { a, b } = await pair(h, (_alpha, beta) => beta.capability(SLOW, slowHandler), {

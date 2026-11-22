@@ -220,7 +220,11 @@ pending. A caller's `stop()` that lands during the restart's stop phase resolves
 any second stop does (D-9). A caller's `start()` only cancels when the agent is stopped (during the
 delay); while the restart's stop phase still runs it throws "already started" and the restart goes on. A newer
 restart replaces an older pending one. `disabled` is agent state set only by `enable`, re-applied by every spec rebuild (`ping`
-included) and cleared by a fresh `start()`; the options never carry it.
+included) and cleared by a fresh `start()`; the options never carry it. `fail()` does not check a
+run: during the delay it marks the stopped agent `error` (status and announce), and the restart
+still starts the agent when the delay has passed — the fresh start's `idle` overwrite is the
+recovery; the protocol is silent on it (kept as is; `actio-py`'s `fail()` on a stopped agent is a
+no-op).
 
 **D-11 Header consistency.** Every cancellation, response and confirmation must equal the tracked request's header
 except `datetime` (`sameHeader`); a mismatch is ignored and logged. Applies on both sides.
