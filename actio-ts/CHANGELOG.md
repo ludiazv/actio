@@ -55,7 +55,7 @@ are in the header of `src/generated/schemas.ts`).
     first published state is `idle` or `busy`.
   - The event stream gains `{ event: "enable", enabled }`, emitted when that flag actually changes — after
     `spec.json` is written and before the announce, and also when a `restart` or a caller's `start()` clears
-    it. It is observational: no veto, and no diarium line.
+    it. Nothing reads what the listener returns, and it appends no diarium line.
   - New config key `reportDebounce` (ms, default 1 000; `ACTIO_REPORT_DEBOUNCE` in seconds), added to
     `ActioConfig`.
   - New public types: `ReportOptions`, `WorkReport`, `StatusTask`.

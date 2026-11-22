@@ -204,8 +204,8 @@ scriba.reportWork("process", { running: processRunning, queue: processQueued });
   a `msg` longer than 1 000 code points.
 - **`agent.disabled`** — the flag the `enable` command sets: disabled for this run, cleared by the next start.
 - **`{ event: "enable", enabled }`** — `agent.on("event", …)` also sees that flag change, including the `true`
-  a `restart` or a `start()` produces, and sees it after the new `spec.json` is on disk. It is observational:
-  it cannot pause or veto `enable`, it is not a lifecycle error, and it writes no diarium line.
+  a `restart` or a `start()` produces, and sees it after the new `spec.json` is on disk. Nothing reads what the
+  listener returns: the event is there to watch, not to steer, and it writes no diarium line.
 - **Reports belong to the run.** `stop()` clears them, so the `inactive` it publishes says nothing about the old
   queue, and a `restart` starts from fresh state. Reports made **before** `start()` are kept: they decide whether
   the first published state is `idle` or `busy`.

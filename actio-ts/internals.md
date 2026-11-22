@@ -331,8 +331,10 @@ writes and a fresh start clears (D-10). When that state actually changes, `apply
 `{ event: "enable", enabled }` after the spec write and before the announce — `finally`, so the event and the
 getter cannot disagree after a failed spec write — and `startUp` emits `enabled: true` when the start cleared a
 `disabled` flag, whether the cause was a restart or a caller's `stop()` then `start()` (the event follows the
-state, not the command that changed it). The event is observational: no veto, nothing delays `enable`'s spec and
-announce, and no diarium line. *Config:* `reportDebounce` in ms (default 1 000), `ACTIO_REPORT_DEBOUNCE` in
+state, not the command that changed it). The event is observational: nothing waits for the listener and
+nothing reads what it returns, `enable`'s spec write and announce are decided without it, and there is no
+diarium line (a listener that throws behaves as it always has for every event: `emit` does not catch, so the
+throw reaches the step that emitted it). *Config:* `reportDebounce` in ms (default 1 000), `ACTIO_REPORT_DEBOUNCE` in
 seconds (D-21: seconds in the environment).
 
 ### Protocol interpretations
