@@ -250,6 +250,7 @@ test("D-26: 5 five reports in one tick cost one publish, carrying the last value
   const file = statusFile(h.root, "solo");
   const opened = await mtimeOf(file);
   for (const queue of [1, 2, 3, 4, 5]) a.reportWork("echo", { running: 0, queue });
+  await sleep(150); // half the window: a publish that ignored the debounce would have landed, the coalesced one cannot
   assert.equal(await mtimeOf(file), opened, "nothing is written before the window closes");
   await waitFor(async () => countsOf(await statusOf(h.root, "solo"), "echo")?.queue === 5, 6_000);
   assert.deepEqual(countsOf(await statusOf(h.root, "solo"), "echo"), { running: 0, queue: 5 }, "the last values");
