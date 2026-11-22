@@ -77,9 +77,13 @@ export function startHeartbeat(intervalMs: number, tick: () => Promise<void> | v
   const step = async (): Promise<void> => {
     await tick();
     if (stopped) return;
-    timer = setTimeout(step, intervalMs);
+    timer = setTimeout(fire, intervalMs);
   };
-  timer = setTimeout(step, intervalMs); // the caller publishes the first status itself
+  const fire = (): void => {
+    if (stopped) return; // a timer that fired before stop() cleared it starts no tick
+    void step();
+  };
+  timer = setTimeout(fire, intervalMs); // the caller publishes the first status itself
 
   return {
     stop: () => {

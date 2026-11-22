@@ -320,7 +320,9 @@ export class ActioAgent {
     const stepFailed = (label: string, err: unknown): void => {
       this.emit({ event: "log", message: `stop: ${label} failed: ${why(err)}` });
     };
-    // (1) the heartbeat and any pending discovery scan.
+    // (1) the heartbeat and any pending discovery scan: the timer is stopped, so no new tick
+    // starts. A tick already in flight needs no await: its write is on the status chain (step 5),
+    // so it lands before C1's `inactive` by construction.
     this.heartbeat?.stop();
     this.heartbeat = undefined;
     if (this.scanTimer !== undefined) clearTimeout(this.scanTimer);
@@ -350,9 +352,11 @@ export class ActioAgent {
         stepFailed("requestor.stop()", err);
       }
     }
-    // (5) C1: status first …
+    // (5) C1: `setStatus("inactive")` joins the same serialized chain every status write runs on
+    // (beats, busy/idle changes, a D-22 error), so it is enqueued behind all of them and is the
+    // last status write on disk (D-9: after stop() the agent writes nothing more).
     await this.setStatus("inactive");
-    await this.reannounceAfterDelay(`agent ${this.options.id} is inactive`); // … then, delayed, the announce
+    await this.reannounceAfterDelay(`agent ${this.options.id} is inactive`); // the announce comes after the status, delayed (rule 2)
     try {
       await this.sync.flush(); // before C1 completes: the last writes must reach the shared tree
     } catch (err) {
@@ -457,10 +461,25 @@ export class ActioAgent {
     for (const entry of found.ignored) this.emit({ event: "ignored", path: entry.path, reason: entry.reason });
   }
 
+  /** The status writes are serialized: each waits for the previous one, so the last write enqueued
+   * is the last one on disk. C1's `inactive` write joins the same chain, so no status write that
+   * was already enqueued can land after it — or after the stop (D-9: after stop() the agent writes
+   * nothing more). The chain continues past a failed write: the failure is its caller's to log. */
+  private statusChain: Promise<void> = Promise.resolve();
+
+  private queueStatus(write: () => Promise<void>): Promise<void> {
+    const run = this.statusChain.then(write, write); // a failed predecessor does not skip this one
+    this.statusChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
   /** Heartbeat tick (rule 3): the same state, a fresh `datetime`, live `capability_status`. Never rejects. */
   private async beat(): Promise<void> {
     try {
-      await publishStatus(this.folders.agent, this.statusFor(this.current));
+      await this.queueStatus(() => publishStatus(this.folders.agent, this.statusFor(this.current)));
     } catch (err) {
       this.emit({ event: "log", message: `heartbeat: ${why(err)}` });
     }
@@ -482,8 +501,10 @@ export class ActioAgent {
     if (state === this.current) return;
     this.current = state; // set before the first await: concurrent hooks must not publish it twice
     try {
-      await publishStatus(this.folders.agent, this.statusFor(state));
-      await diarium.append(this.folders.agent, diarium.statusEvent(this.options.id, this.now(), state));
+      await this.queueStatus(async () => {
+        await publishStatus(this.folders.agent, this.statusFor(state));
+        await diarium.append(this.folders.agent, diarium.statusEvent(this.options.id, this.now(), state));
+      });
     } catch (err) {
       this.emit({ event: "log", message: `status "${state}": ${why(err)}` }); // the state stays as chosen
       return;
@@ -597,11 +618,15 @@ export class ActioAgent {
     await this.reannounceAfterDelay(`agent ${this.options.id} is ${enabled ? "enabled" : "disabled"}`);
   }
 
-  /** `ping` (D2): fresh `datetime` in spec and status, then re-announce. */
+  /** `ping` (D2): fresh `datetime` in spec and status, then re-announce. Once the stop began, the
+   * status belongs to the stop — the command lane's drain keeps running past `receiver.stop()`, so
+   * a ping dequeued before the stop can still be in flight at C1 — and the guard, like
+   * `syncBusy`'s, makes it a no-op then, so it cannot write after `inactive`. */
   private async applyPing(): Promise<void> {
+    if (this.stopping || !this.running) return;
     this.buildSpecNow();
     await publishSpec(this.folders.agent, this.currentSpec);
-    await publishStatus(this.folders.agent, this.statusFor(this.current));
+    await this.queueStatus(() => publishStatus(this.folders.agent, this.statusFor(this.current)));
     await this.reannounceAfterDelay(`agent ${this.options.id} is alive`);
   }
 

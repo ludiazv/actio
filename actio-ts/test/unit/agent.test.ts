@@ -10,6 +10,7 @@ import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { ActioAgent } from "../../src/agent.js";
 import * as io from "../../src/io.js";
+import { createSyncProvider } from "../../src/sync.js";
 import { buildSpec } from "../../src/spec-builder.js";
 import { buildStatus } from "../../src/status.js";
 import { nonce, sleep, toIso, ulid } from "../../src/util.js";
@@ -240,6 +241,82 @@ test("stop(): status inactive first and the announce after it; a second stop() i
   await a.stop(); // idempotent
   await a.stop();
   assert.equal(await mtimeOf(path.join(h.root, "alpha", "status.json")), before, "a second stop() writes nothing");
+});
+
+test("a stop awaits the heartbeat tick in flight; the late write cannot land after inactive (D-9)", opts, async (t) => {
+  const h = await harness(t);
+  const x = agent(h, "solo", {}, { heartbeatInterval: 20 });
+  await x.agent.start();
+  // A slow write tail: the sync provider is process-wide and its delay is read at hook time,
+  // AFTER the rename (io.test.ts documents the rename-before-delay order), so every write from
+  // here on takes SLOW_WRITE_MS longer to resolve — the beat's write is then reliably in flight
+  // when the stop starts, and the stop must wait it out before C1.
+  const SLOW_WRITE_MS = 400;
+  io.setSyncProvider({
+    fsync: false,
+    delayMs: SLOW_WRITE_MS,
+    notify(): void {},
+    flush: () => Promise.resolve(),
+    close: () => Promise.resolve(),
+  });
+  t.after(() => io.setSyncProvider(createSyncProvider("none")));
+  const statusFile = path.join(h.root, "solo", "status.json");
+  const started = await mtimeOf(statusFile); // the start's own idle write
+  await waitFor(async () => (await mtimeOf(statusFile)) > started, 5_000); // a beat rewrote it; its write is in the tail
+  const beatMtime = await mtimeOf(statusFile);
+  await x.agent.stop({ force: true }); // the in-flight tick is awaited before C1
+  assert.equal((await statusOf(h.root, "solo")).status, "inactive", "inactive when stop() resolves");
+  const c1Mtime = await mtimeOf(statusFile);
+  // The stop awaited the beat's write, so C1's rename happened after the tick's write resolved
+  // (SLOW_WRITE_MS after the tick's rename). Without the await the gap is a few milliseconds.
+  assert.ok(
+    c1Mtime - beatMtime >= SLOW_WRITE_MS / 2,
+    `C1's write must follow the resolved tick write (gap ${Math.round(c1Mtime - beatMtime)} ms, want >= ${SLOW_WRITE_MS / 2})`,
+  );
+  await sleep(SLOW_WRITE_MS); // bounded: waits out the tail the tick would still have had
+  assert.equal(
+    (await statusOf(h.root, "solo")).status,
+    "inactive",
+    "and still inactive after the slow tick would have finished",
+  );
+});
+
+test("a stop during a ping's slow status write leaves inactive the last write on disk", opts, async (t) => {
+  const h = await harness(t);
+  // A long heartbeat: a beat's write would be indistinguishable from the ping's on the mtime, and
+  // with the ping's write off the chain the beat's would mask the lost ordering.
+  const { a, b } = await pair(h, undefined, { timers: { heartbeatInterval: 30_000 } });
+  // A slow write tail, the same staging as the heartbeat test above: the sync provider's delay is
+  // read after the rename, so every write from here on takes SLOW_WRITE_MS longer to resolve.
+  const SLOW_WRITE_MS = 400;
+  io.setSyncProvider({
+    fsync: false,
+    delayMs: SLOW_WRITE_MS,
+    notify(): void {},
+    flush: () => Promise.resolve(),
+    close: () => Promise.resolve(),
+  });
+  t.after(() => io.setSyncProvider(createSyncProvider("none")));
+  const statusFile = path.join(h.root, "beta", "status.json");
+  const started = await mtimeOf(statusFile); // the start's idle write
+  await a.command("beta", "ping"); // resolves on the write; the hook runs on beta
+  await waitFor(async () => (await mtimeOf(statusFile)) > started, 5_000); // the ping rewrote status.json; its write is in the tail
+  const pingMtime = await mtimeOf(statusFile);
+  await b.stop({ force: true }); // C1's inactive write joins the chain behind the ping's write
+  assert.equal((await statusOf(h.root, "beta")).status, "inactive", "inactive when stop() resolves");
+  const c1Mtime = await mtimeOf(statusFile);
+  // The chain orders C1's write after the ping's resolved write. Without the chain the two writes
+  // race, and C1's rename lands within milliseconds of the ping's.
+  assert.ok(
+    c1Mtime - pingMtime >= SLOW_WRITE_MS / 2,
+    `C1's write must follow the ping's resolved write (gap ${Math.round(c1Mtime - pingMtime)} ms, want >= ${SLOW_WRITE_MS / 2})`,
+  );
+  await sleep(SLOW_WRITE_MS); // bounded: waits out the tail the ping's write would still have had
+  assert.equal(
+    (await statusOf(h.root, "beta")).status,
+    "inactive",
+    "and still inactive after the slow write's tail",
+  );
 });
 
 test("restart (D-10): archive, stop, delay, and a fresh start that announces active again", opts, async (t) => {
