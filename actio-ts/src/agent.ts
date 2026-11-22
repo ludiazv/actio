@@ -77,7 +77,7 @@ export class ActioAgent {
   private receiver: Receiver | undefined;
   private requestor: Requestor | undefined;
   private nuntiumWatcher: { close(): void } | undefined;
-  private heartbeat: { stop(): void; drained(): Promise<void> } | undefined;
+  private heartbeat: { stop(): void } | undefined;
   private scanTimer: NodeJS.Timeout | undefined;
   private currentSpec!: Spec; // the spec published by the current start (set by `buildSpecNow`)
   private current: StatusState = "inactive";
@@ -320,22 +320,13 @@ export class ActioAgent {
     const stepFailed = (label: string, err: unknown): void => {
       this.emit({ event: "log", message: `stop: ${label} failed: ${why(err)}` });
     };
-    // (1) the heartbeat and any pending discovery scan. A tick already in flight is awaited: its
-    // write must land before C1's `inactive`, so no beat's status can overwrite it after the stop
-    // (D-9: after stop() returns the agent writes nothing more). The agent's beat never rejects;
-    // the catch keeps stop() total should that ever change.
+    // (1) the heartbeat and any pending discovery scan: the timer is stopped, so no new tick
+    // starts. A tick already in flight needs no await: its write is on the status chain (step 5),
+    // so it lands before C1's `inactive` by construction.
     this.heartbeat?.stop();
-    const tickInFlight = this.heartbeat?.drained();
     this.heartbeat = undefined;
     if (this.scanTimer !== undefined) clearTimeout(this.scanTimer);
     this.scanTimer = undefined;
-    if (tickInFlight !== undefined) {
-      try {
-        await tickInFlight;
-      } catch (err) {
-        stepFailed("heartbeat tick", err);
-      }
-    }
     // (2) the grace wait (D-9: only in-flight WORK). The requestor is NOT stopped yet: a handler may
     // still issue a request and receive its response inside `stopGrace`. `force` skips the wait,
     // it does not reorder the steps.
@@ -361,10 +352,9 @@ export class ActioAgent {
         stepFailed("requestor.stop()", err);
       }
     }
-    // (5) C1: the status writes so far are drained first — the chain holds every status write
-    // enqueued before this point (beats, busy/idle changes, a D-22 error) — so `inactive` is the
+    // (5) C1: `setStatus("inactive")` joins the same serialized chain every status write runs on
+    // (beats, busy/idle changes, a D-22 error), so it is enqueued behind all of them and is the
     // last status write on disk (D-9: after stop() the agent writes nothing more).
-    await this.statusChain;
     await this.setStatus("inactive");
     await this.reannounceAfterDelay(`agent ${this.options.id} is inactive`); // the announce comes after the status, delayed (rule 2)
     try {

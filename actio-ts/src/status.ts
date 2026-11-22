@@ -66,31 +66,22 @@ export function health(status: Status, nowMs: number): Health {
   return "zombie";
 }
 
-/** Runs `tick` every `intervalMs` (heartbeat); `stop()` cancels the timer and `drained()` resolves
- * once no tick is in flight, so a caller that must not be overtaken by a tick's write can await it. */
-export function startHeartbeat(intervalMs: number, tick: () => Promise<void> | void): {
-  stop(): void;
-  drained(): Promise<void>;
-} {
+/** Runs `tick` every `intervalMs` (heartbeat); `stop()` cancels the timer. */
+export function startHeartbeat(intervalMs: number, tick: () => Promise<void> | void): { stop(): void } {
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let inflight: Promise<void> | undefined;
 
   // The next tick is scheduled only after the previous one resolves: no overlap, and the freshness
   // interval is measured from the end of a write, never during it. A rejecting tick is not caught:
   // it surfaces to the caller (whose error policy it is) and the chain stops.
   const step = async (): Promise<void> => {
-    try {
-      await tick();
-    } finally {
-      inflight = undefined;
-    }
+    await tick();
     if (stopped) return;
     timer = setTimeout(fire, intervalMs);
   };
   const fire = (): void => {
     if (stopped) return; // a timer that fired before stop() cleared it starts no tick
-    inflight = step();
+    void step();
   };
   timer = setTimeout(fire, intervalMs); // the caller publishes the first status itself
 
@@ -100,6 +91,5 @@ export function startHeartbeat(intervalMs: number, tick: () => Promise<void> | v
       if (timer !== undefined) clearTimeout(timer);
       timer = undefined;
     },
-    drained: () => inflight ?? Promise.resolve(),
   };
 }
