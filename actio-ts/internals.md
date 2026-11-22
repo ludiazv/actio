@@ -262,7 +262,9 @@ once and its checks are skipped, because a broken peer schema is the peer's prob
 
 **D-21 Config at start, not construction.** Nothing from the environment is read in the constructor; `start()`
 loads the config and parses `ACTIO_SYNC`, so a bad value is a configuration error before the agent touches the
-tree.
+tree. The stop flushes before it closes (C1), and the CLI's writing subcommands (`call`, `cmd`, `broadcast`)
+flush and close the process-wide provider before they return, so a write does not wait for someone else's flush;
+the read-only subcommands (`ls`, `diarium`, `validate`) write nothing and do not flush.
 
 **D-22 Watch loss.** Losing the own inbox or `nuntium` is fatal: `log` `watch lost <dir>: <code>` then `fail()`,
 because a half-listening agent is worse than a dead one. Losing a destination inbox abandons the outbound

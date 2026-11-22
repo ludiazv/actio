@@ -233,6 +233,10 @@ async def _send(
     finally:
         await requestor.stop()
         await watcher.close()
+        # D-21: the CLI's writes must reach the shared tree before the process exits — the same
+        # order the agent's stop uses (flush, then close).
+        await sync.flush()
+        sync.close()
         for line in logs:
             err(f"{src}: {line}")
 
@@ -331,6 +335,9 @@ async def _broadcast(config: ActioConfig, sync: SyncProvider, text: str | None) 
     target = os.path.join(config.root, "nuntium", "nuntium.json")
     await make_dirs(os.path.dirname(target))
     await write_json_atomic(target, file, config.root, sync)
+    # D-21: the signal file is a protocol write: flush and close the provider before the exit.
+    await sync.flush()
+    sync.close()
     out(f"wrote {target}")
     return 0
 

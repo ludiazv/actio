@@ -24,7 +24,7 @@ disagree, fix this file.
 | `specbuilder.go` | `buildSpec`: options and registrations to `spec.json` (core profile security fields, optional fields only when given). |
 | `diarium.go` | `diaria` (validated append of one line), the five event constructors, `ReadDiarium` (tolerant reader). |
 | `io.go` | `fileIO`: the only writer: atomic write (temp file in the agent folder, then rename; a failed write removes the temp file), one-`Write` JSONL append, `copyFile`, `removePath`, sync-provider hooks; `resolvedInside` (symlink containment of an attachment path); `marshalJSON`. |
-| `sync.go` | `syncProvider` (`none`, `delay[:ms]`, `fsync+delay[:ms]`, `mutagen:<session>`) and `newSyncProvider`. |
+| `sync.go` | `syncProvider` (`none`, `delay[:ms]`, `fsync+delay[:ms]`, `mutagen:<session>`) and `newSyncProvider`. The stop flushes before it closes (C1/C2), and the CLI's writing paths (`Call`, `SendCommand`, `Broadcast`) flush and close the provider before they return; the read-only subcommands (`diarium`, `ls`, `validate`) write nothing and do not flush: the flush is bounded by `cliFlushBound`, ignores the caller's cancellation, and its error is returned (the outcome or rid already obtained goes with it), so a write does not wait for someone else's flush (D-21). |
 | `validate.go` | Compiled protocol schemas (`compiledSchemas`), the `validate*` functions, `Validate`, `KindOf`, `envelopeKind`, `sameHeader`, capability schema compile (`compileCapability`, `checkParams`, `checkResult`, `CheckParams`). |
 | `config.go` | `Config`, `LoadConfig` (defaults, then `ACTIO_*` env in seconds, then overrides), the clock. |
 | `protocol.go` | Hand-written structs of every protocol file, constants (`Code*`, `Final*`, `Event*`, `Type*`, `Body*`, file and folder names). |
