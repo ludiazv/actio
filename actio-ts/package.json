@@ -49,7 +49,7 @@
     "build": "rm -rf dist && tsc -p tsconfig.build.json",
     "typecheck": "npm run gen:check && tsc --noEmit",
     "test": "npm run gen:check && node --import tsx --test \"test/**/*.test.ts\"",
-    "check": "npm run gen:check && tsc --noEmit && node --import tsx --test \"test/**/*.test.ts\"",
+    "check": "npm run gen:check && tsc --noEmit && node scripts/code-rules.mjs && node --import tsx --test \"test/**/*.test.ts\"",
     "check:publish": "npm run check && node ../actio-common/run.mjs --impl ts && npm run build && node scripts/pack-smoke.mjs",
     "prepublishOnly": "npm run check:publish",
     "actio": "tsx src/cli.ts",

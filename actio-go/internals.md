@@ -400,6 +400,7 @@ Commands (environment: `GOTOOLCHAIN=local`, `CGO_ENABLED=1` for the race detecto
 
 ```sh
 gofmt -l . && go vet ./... && GOOS=windows go vet ./...
+bash scripts/code-rules.sh
 go test -race -count=1 ./...
 GOMAXPROCS=1 go test -race -count=1 ./...
 for p in 4 16 1; do GOMAXPROCS=$p go test -race -count=40 -run '^TestAgent' .; done   # lifecycle flakes
@@ -426,6 +427,9 @@ Conventions:
 - A new rule needs a test that fails when the rule is broken; a test that passes without the rule proves nothing.
 - Do not test implementation details the code may change: goroutine counts, internal channel capacities, the order of
   unrelated events, exact log wording beyond the documented prefixes, timings.
+- `scripts/code-rules.sh` (part of the standing check) greps what no linter does: outside the five, any `os` call not in the
+  script's allow-list of non-filesystem functions (tests and `cmd/` exempt), and the mutex declarations against the mutex
+  table's eight.
 
 ## Known gaps
 
