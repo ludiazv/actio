@@ -12,18 +12,21 @@ import type { ActioConfig } from "../../src/types.js";
  * A root removed while one of the test's agents still had a write in flight comes back: the
  * write's rename lands after the removal and recreates the folder, and the temp dir fills one
  * folder per run while nothing else in the suite notices. So the file-level `after` removes every
- * root the file created (after every test's hooks) and then proves their absence over a bounded
- * window: a write that was in flight at the removal lands within it, and a root that still exists
- * then fails the file. Only the paths this helper created are judged: the other processes' folders
- * in the shared temp dir (the suites run in parallel) are nobody's business. */
-const roots: { path: string; test: string }[] = [];
+ * root the file created (after every test's hooks) and then proves their absence over a window
+ * longer than the file's longest declared write delay (`settleMs`, default 250 ms): a write that
+ * was in flight at the removal lands within it, and a root that still exists then fails the file.
+ * Only the paths this helper created are judged: the other processes' folders in the shared temp
+ * dir (the suites run in parallel) are nobody's business. */
+const roots: { path: string; test: string; settleMs: number }[] = [];
 
 after(
   async () => {
     for (const root of roots) await fsp.rm(root.path, { recursive: true, force: true });
     // The window always elapses: absence now is not absence in 80 ms, when a write that was in
-    // flight at the removal lands.
-    const end = Date.now() + 250;
+    // flight at the removal lands. It is longer than the file's longest declared write delay, so
+    // a slow write cannot land after the proof.
+    const settleMs = Math.max(250, ...roots.map((r) => r.settleMs)) + 100;
+    const end = Date.now() + settleMs;
     let present: string[] = [];
     for (;;) {
       present = [];
@@ -42,12 +45,12 @@ after(
       throw new Error(`a test left its root in the temp dir: ${present.join(", ")}`);
     }
   },
-  { timeout: 5_000 },
+  { timeout: 30_000 },
 );
 
-export async function makeRoot(t: TestContext): Promise<string> {
+export async function makeRoot(t: TestContext, over: { settleMs?: number } = {}): Promise<string> {
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), ".actio-test-"));
-  roots.push({ path: root, test: t.name ?? "unnamed" });
+  roots.push({ path: root, test: t.name ?? "unnamed", settleMs: over.settleMs ?? 0 });
   return root;
 }
 
