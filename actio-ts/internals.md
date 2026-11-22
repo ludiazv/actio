@@ -12,8 +12,8 @@ changing it. Users read `README.md`; `D-<n>` ids below are cited by comments in 
 
 | Module | Responsibility |
 | --- | --- |
-| `src/index.ts` | The only public entry (`package.json` `exports`). Re-exports `ActioAgent` (`agent.ts`), the error classes and public types (`types.ts`), `loadConfig` (`config.ts`), `checkParams` (`validate.ts`), `scan` (`discovery.ts`), `health` (`status.ts`), `readDiarium` (`diarium.ts`), `copyAttachmentsTo` (`attachments.ts`), `ATTACHMENTS_DEADLINE_MARGIN_MS` (`requestor.ts`), `clampRestartDelay` / `RESTART_DELAY_MAX_SECONDS` (`agent.ts`), and the generated types. |
-| `src/agent.ts` | `ActioAgent`: registrations, lifecycle (start, stop, restart, fail), built-in command effects (`enable`, `ping`), discovery view, busy/idle, event fan-out, `request()` / `command()` front doors. Wires receiver and requestor through one `AgentContext`. |
+| `src/index.ts` | The only public entry (`package.json` `exports`). Re-exports `ActioAgent` (`agent.ts`), the error classes and public types (`types.ts`, the D-26 report types `ReportOptions`, `WorkReport` and `StatusTask` included), `loadConfig` (`config.ts`), `checkParams` (`validate.ts`), `scan` (`discovery.ts`), `health` (`status.ts`), `readDiarium` (`diarium.ts`), `copyAttachmentsTo` (`attachments.ts`), `ATTACHMENTS_DEADLINE_MARGIN_MS` (`requestor.ts`), `clampRestartDelay` / `RESTART_DELAY_MAX_SECONDS` (`agent.ts`), and the generated types. |
+| `src/agent.ts` | `ActioAgent`: registrations, lifecycle (start, stop, restart, fail), built-in command effects (`enable`, `ping`), discovery view, busy/idle, activity reports (D-26), event fan-out, `request()` / `command()` front doors. Wires receiver and requestor through one `AgentContext`. |
 | `src/receiver.ts` | `Receiver`: inbox dispatch, lane A (acceptance A0, A1-A4, per-rid tracker, archive) and lane D (commands). |
 | `src/requestor.ts` | `Requestor`: lane B (B1-B5), destination-inbox watchers, cancellation, abandon, the response-attachments callback. |
 | `src/status.ts` | Self-publication: `spec.json`, `status.json`, the announce file, the heartbeat timer, `health()`. |
@@ -50,27 +50,34 @@ and runs inside `check`, `test`, `typecheck` and the publish gate: schema drift 
   its events are also fed to the requestor so self-calls see their response), and one per destination inbox
   with outstanding requests (the requestor's, reference-counted; D-18).
 - **Timers**, all `setTimeout`: the heartbeat (next tick scheduled after the previous one finishes), the
-  debounced nuntium scan (unref'd), one `confirmTimeout` per answered inbound exchange (tracked, so `stop()`
-  awaits it), per outbound exchange a request timeout and a `cancelWaitTimeout`, the attachments-callback
-  deadline, and the mutagen debounce. Time written into files comes from `config.clock`; the tests inject a fake.
+  debounced nuntium scan (unref'd), the debounced report publish (unref'd, one per window, cleared at stop
+  step 1, D-26), one `confirmTimeout` per answered inbound exchange (tracked, so `stop()` awaits it), per
+  outbound exchange a request timeout and a `cancelWaitTimeout`, the attachments-callback deadline, and the
+  mutagen debounce. Time written into files comes from `config.clock`; the tests inject a fake.
 - **State ownership.** `ActioAgent` owns config, folders, the published spec, the status state, the Agmen
-  `view`, the unfiltered `discovered` specs, `enabledState`, the registries, the sync provider, the nuntium
-  watcher and the heartbeat. `Receiver` owns inbound exchanges, the archived-rid sets, deferred envelopes, the
-  command queue and the inbox watcher. `Requestor` owns outbound exchanges, destination watchers and in-flight
-  completions. Receiver and requestor are rebuilt on every `start()`; nothing leaks across a restart.
-- **Events.** `AgentContext.emit` fans out `ActioEvent` (`status`, `announce`, `inreq`, `outreq`, `log`,
-  `ignored`) to `agent.on("event", ...)`. For `status`, `announce`, `inreq` and `outreq` the diarium line is
-  appended first and the live event emitted after. Receiver and requestor reach the agent only through
-  `AgentContext` and `ReceiverHooks` / `RequestorHooks`.
+  `view`, the unfiltered `discovered` specs, `enabledState`, the reported activity fields and the per-capability
+  reported work map (D-26), the registries, the sync provider, the nuntium watcher and the heartbeat. `Receiver`
+  owns inbound exchanges, the archived-rid sets, deferred envelopes, the command queue and the inbox watcher.
+  `Requestor` owns outbound exchanges, destination watchers and in-flight completions. Receiver and requestor
+  are rebuilt on every `start()`; nothing leaks across a restart.
+- **Events.** `AgentContext.emit` fans out `ActioEvent` (`status`, `announce`, `inreq`, `outreq`, `enable`,
+  `log`, `ignored`) to `agent.on("event", ...)`. For `status`, `announce`, `inreq` and `outreq` the diarium line
+  is appended first and the live event emitted after; the `enable` event (D-26) is live only, it has no diarium
+  line. Receiver and requestor reach the agent only through `AgentContext` and `ReceiverHooks` /
+  `RequestorHooks`.
 
 ## Lifecycle
 
 **start** (`agent.ts` `start()` -> `startUp()`). A second `start()` while running throws. In order:
 1. `loadConfig` (a bad env or `ACTIO_SYNC` throws here, D-21), then install the process-wide sync provider.
-2. Create root, `nuntium/`, `forum/`, the agent folder, `inbox/`; reset capability counters and `enabledState`.
+2. Create root, `nuntium/`, `forum/`, the agent folder, `inbox/`; reset capability counters and `enabledState`
+   (D-26: the cleared `disabled` flag is remembered and, once the spec is on disk, announced as an `enable`
+   event).
 3. Build `spec.json` (`buildSpecNow`: a bad registration throws before anything is written), publish it.
-4. `status.json` -> `idle` plus its diarium `status` event; after `announceDelay`, the announce.
-5. Build receiver and requestor; arm the nuntium watcher (D-17) and run the first `rescan()` immediately.
+4. `status.json` -> `idle`, or `busy` when the reports stored before the start say so (D-26: the reported
+   values are part of this first status), plus its diarium `status` event; after `announceDelay`, the announce.
+5. Build receiver and requestor; arm the nuntium watcher (D-17) and run the first `rescan()` immediately. A
+   report made during the awaits above is published now (D-26): before this point a report only stored.
 6. Start the heartbeat; **last**, `receiver.start()` arms the inbox watcher, whose initial scan delivers
    pending envelopes (D-4). Last on purpose: a pending `stop` / `restart` command then finds everything armed.
 
@@ -79,9 +86,10 @@ is not running, so a failed `start()` leaves nothing armed.
 
 **stop** (`stop()`, idempotent, D-9). Every step after step 2 is guarded: a failure is logged as
 `stop: <step> failed: ...` and the next step still runs.
-1. Heartbeat and pending scan off: the heartbeat timer is stopped, so no new tick starts. A tick
-   already in flight is not awaited here: its write is on the status chain (step 5), so it lands
-   before C1's by construction.
+1. Heartbeat and pending scan off: the heartbeat timer is stopped, so no new tick starts, and with it the
+   report debounce timer — whose stored reports are cleared too, so C1's `inactive` carries no stale `msg`,
+   `tasks` or queue (D-26). A tick already in flight is not awaited here: its write is on the status chain
+   (step 5), so it lands before C1's by construction.
 2. Grace wait: poll (10 ms steps, at most `stopGrace`) until no handler is `working`. `force: true` skips only
    this wait. The requestor is still open here: a handler may issue a request and get its answer.
 3. `receiver.stop()`: close the inbox watcher; every accepted, unanswered request gets one error response with
@@ -101,12 +109,15 @@ is not running, so a failed `start()` leaves nothing armed.
    C2: close the nuntium watcher, drop view and bookkeeping, `sync.close()`.
 
 **restart** (D-10). The receiver archives the command, then `stop({ force })`, then waits `delay` seconds
-(clamped 0..60), then `start()` in process. Registrations survive; `enabledState` does not. A caller's `stop()`
-or `start()` during the delay, or a caller's `stop()` during the restart's own stop phase, cancels the restart:
+(clamped 0..60), then `start()` in process. Registrations survive; `enabledState` does not, and neither do the
+D-26 reports: the stop's step 1 clears them, so a restarted agent is not `busy` on its own old report. A
+caller's `stop()` or `start()` during the delay, or a caller's `stop()` during the restart's own stop phase,
+cancels the restart:
 it never starts, and one `log` line says "restart cancelled by stop" or "by start" (the restart's own stop is an
 internal `stopImpl`, not a caller's). A restart command that arrives while a caller's `stop()` is still running is
 cancelled the same way (`stopWanted`).
-**enable** rewrites `spec.json` with `disabled`, then announces; **ping** rewrites spec and status with a fresh
+**enable** rewrites `spec.json` with `disabled`, emits the `enable` event when that flag actually changed
+(D-26), then announces; **ping** rewrites spec and status with a fresh
 `datetime`, then announces. Both are archived first. **fail(message)** sets `error` and announces; it is
 terminal (no recovery, no teardown) and a second call is a no-op. `syncBusy()` never overrides `inactive` or `error`.
 
@@ -197,7 +208,9 @@ informative). 106 uses the requestor's spec as *discovered* by the last scan, be
 peer with no shared namespace is never in the Agmen view); an unknown requestor skips 106. At `max_parallel` the
 request is rejected with 107; there is no queue.
 
-**D-8 Busy.** `busy` iff any inbound exchange is not yet archived or any outbound exchange is in B2. `status.json`
+**D-8 Busy.** `busy` iff any inbound exchange is not yet archived, any outbound exchange is in B2, the agent
+reported itself busy, or a capability reported running work — the four are ORed (D-26), so a reported
+`busy: false` never forces `idle` while an exchange is in flight. `status.json`
 is rewritten immediately on change; the heartbeat republishes the same state with a fresh `datetime` and live
 `capability_status`; the diarium `status` event fires only on change; announces happen only at start, stop,
 fail, `enable` and `ping`.
@@ -285,6 +298,42 @@ receiver deletes them at A4, the requestor's B5 comes after its B3), so the only
 before the confirmation is written. The `signal` is a warning only: past `response.ts + confirmTimeout` the receiver
 archives and deletes the files even unconfirmed. `copyAttachmentsTo` never deletes its copies. Commands carry an
 empty attachment list.
+
+**D-26 Agent activity reports.** What the agent knows about work the protocol cannot see, published by the
+library. *API:* `report({ busy?, msg?, load?, contention?, tasks? })` and `reportWork(name, { running, queue })`
+are synchronous and write nothing themselves — the library stays the only writer of `status.json`, and the
+reported values are inputs to `statusFor`. Three states per option: absent or `undefined` leaves the stored
+value, a value sets it, `null` clears it and the key then leaves the file (`busy` has no clear state: `false`
+until reported `true`, and `null` there is a `TypeError`); `tasks` is stored as a `structuredClone`, like a
+capability registration. *Validation* comes before any application, so a rejected call changes nothing:
+`TypeError` for a wrong JS type (options or work not a plain object, an unknown key — a typo caught here rather
+than ignored — `busy`/`contention` not boolean, `msg` not a string, `load` not a number, `tasks` not an array,
+`name` not a string, a count missing or not a number), `RangeError` for the right type with the wrong value (a
+capability neither call registers, a count that is not an integer ≥ 0, a `load` not finite or outside 0–100, a
+`tasks` item `validateStatusTask` rejects — the status schema through a pointer, never a hand copy — a `tasks`
+capability not registered, more than `REPORT_MAX_TASKS` = 100 tasks, a `msg` over `REPORT_MAX_MSG` = 1 000 code
+points). `busy` ORs into D-8. `capability_status`: `running` is the handlers in A1 plus what the capability
+reported, `queue` is what it reported (`0` when never reported). *Publishing*, only while live (`running &&
+!stopping && receiver && requestor`): a busy flip goes through `setStatus` — an immediate write and its diarium
+`status` line, exactly as D-8 does — and every other change waits for one publish `config.reportDebounce` after
+the first unpublished one, through the status chain and with **no** diarium line, so a polling counter cannot
+flood the diarium; there is no equality check, so a repeated value still counts as a change; `statusFor` clears
+the pending flag, which covers the flip, a beat and the timer alike, so the heartbeat carries the values
+whatever the window says and a timer that fires after a beat publishes nothing; the timer publishes in `error`
+too (the state does not change) and skips when a state change already carried the values or the status belongs to
+lane C now; a failed write is logged `report: <why>` and the values stay in memory for the next publish.
+*Lifecycle:* before `start()` the calls only store, and the first status is `busy` when the stored reports say
+so; `stop()` step 1 clears the timer and every report (C1's `inactive` carries no stale `msg` or `tasks`, and a
+restart begins from fresh state, D-10); a failed start clears the timer but keeps the reports, because a failed
+start is not a stop; calls after `stop()` store for the next start, and nothing is armed when the stop returns
+(D-9). *Enabled state:* `agent.disabled` reads `enabledState === true`, the state of the run, which only `enable`
+writes and a fresh start clears (D-10). When that state actually changes, `applyEnable` emits
+`{ event: "enable", enabled }` after the spec write and before the announce — `finally`, so the event and the
+getter cannot disagree after a failed spec write — and `startUp` emits `enabled: true` when the start cleared a
+`disabled` flag, whether the cause was a restart or a caller's `stop()` then `start()` (the event follows the
+state, not the command that changed it). The event is observational: no veto, nothing delays `enable`'s spec and
+announce, and no diarium line. *Config:* `reportDebounce` in ms (default 1 000), `ACTIO_REPORT_DEBOUNCE` in
+seconds (D-21: seconds in the environment).
 
 ### Protocol interpretations
 
@@ -393,7 +442,8 @@ npm run check:publish    # check + those scenarios + build + scripts/pack-smoke.
   `trusted`. Peers requiring another posture are not callable. Codes 200-299 are never produced; base64 bodies
   are ignored (D-14).
 - Code 104 (`version_not_supported`) is not produced; the version is informative (D-7).
-- No queueing at `max_parallel`: 107 immediately (D-7); `capability_status` always reports `queue: 0`.
+- No queueing at `max_parallel`: 107 immediately (D-7). The `queue` of `capability_status` is what the agent
+  reports with `reportWork` (D-26), `0` until it does: the library holds no request itself.
 - No housekeeping: no stale-file cleanup, no diarium rotation (D-16).
 - No polling fallback: storage without local change notifications is unsupported.
 - One sync provider per process: the last started agent's provider wins.

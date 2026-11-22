@@ -172,7 +172,43 @@ answer. Two things throw instead:
 `restart` (`{ delay, force }`, with `delay` in seconds clamped to `0…60` — a commander cannot keep the
 agent down for as long as it likes); a peer you do not list in `acceptsCommandsFrom` cannot send you any of
 them. Add your own with `agent.onCommand(name, handler)`; the four built-in names cannot be replaced. A
-`restart` stops and starts the agent in the same process: registrations survive, an `enable` state does not.
+`restart` stops and starts the agent in the same process: registrations survive, an `enable` state does not,
+and neither do the reports below.
+
+## Reporting activity
+
+The library publishes `busy` and `idle` from the exchanges it carries. Only you know about the work it does not
+see — a worker pool, a queue you poll, a job started outside any request — and you hand that over with two
+synchronous calls. The library stays the only writer of `status.json`.
+
+```ts
+scriba.report({ busy: running > 0, msg: `${running}/${pool} workers, queue ${queued}`, load: 40 });
+scriba.reportWork("process", { running: processRunning, queue: processQueued });
+```
+
+- **`report({ busy?, msg?, load?, contention?, tasks? })`** — the state and the optional `Status` fields. Each
+  option has three states: absent (or `undefined`) leaves the previous value, a value sets it, `null` clears it
+  and the key leaves `status.json`. `busy` has no clear state: it is `false` until you report `true`.
+- **`reportWork(name, { running, queue })`** — per registered capability: `running` adds to the handlers already
+  in flight for it in `capability_status`, `queue` is published as reported.
+- **What makes the agent `busy`** is an OR over four things: an inbound exchange not archived yet, an outbound
+  one waiting for its confirmation, `busy: true` from you, or any capability reporting `running > 0`. So
+  `report({ busy: false })` never makes an agent idle while an exchange is in flight.
+- **When it is written.** A busy/idle flip is written at once and puts a `status` line in the diarium, as every
+  state change does. Any other change coalesces into **one** `status.json` write per `reportDebounce` (default
+  1 s), with no diarium line — a queue counter cannot flood the log — and the heartbeat carries the values
+  whatever the window is.
+- **A rejected call changes nothing**: validation comes first. `TypeError` for a wrong type or an unknown option
+  (`contension` is an error, not silence); `RangeError` for a capability you never registered, a negative or
+  fractional count, a `load` outside `0…100`, a `tasks` item the status schema refuses, more than 100 tasks, or
+  a `msg` longer than 1 000 code points.
+- **`agent.disabled`** — the flag the `enable` command sets: disabled for this run, cleared by the next start.
+- **`{ event: "enable", enabled }`** — `agent.on("event", …)` also sees that flag change, including the `true`
+  a `restart` or a `start()` produces, and sees it after the new `spec.json` is on disk. It is observational:
+  it cannot pause or veto `enable`, it is not a lifecycle error, and it writes no diarium line.
+- **Reports belong to the run.** `stop()` clears them, so the `inactive` it publishes says nothing about the old
+  queue, and a `restart` starts from fresh state. Reports made **before** `start()` are kept: they decide whether
+  the first published state is `idle` or `busy`.
 
 ## Who can I talk to
 
@@ -186,7 +222,7 @@ them. Add your own with `agent.onCommand(name, handler)`; the four built-in name
 - **`health(status, nowMs)`** — rates a status at a moment: `healthy | online | degraded | zombie`
   (undefined for `inactive` and `error`).
 - **`agent.on("event", handler)`** — every protocol event on both sides: `status`, `announce`, `inreq`,
-  `outreq`, `ignored`, `log`.
+  `outreq`, `enable` (D-26), `log`, `ignored`.
 
 ## The log (diarium)
 
@@ -231,6 +267,7 @@ protocol's *Timers and thresholds*):
 | `announceDelay` | 100 | — | between the status write and the announce |
 | `nuntiumDebounce` | 1 000 | — | `nuntium` events coalesce into one scan |
 | `stopGrace` | 30 000 | — | `stop()` lets in-flight work finish first |
+| `reportDebounce` | 1 000 | `ACTIO_REPORT_DEBOUNCE` | report changes that do not flip busy/idle coalesce into one write |
 | `clock` | `Date.now` | — | injectable, for tests |
 
 A bad value throws at `start()`, never at construction — so a misconfigured agent fails loudly instead of
@@ -278,7 +315,8 @@ be started again. `fail(message)` is terminal: it publishes `error` and announce
 - **No security at all**, by profile: no keys, no signing, no `issuer_sign`, no codes 200–299. An encrypted
   (base64) body received is ignored and logged, never answered.
 - Code **104** (`version_not_supported`) is not implemented; **105–108** are.
-- **No queueing**: at `max_parallel` a request is rejected (107), not held.
+- **No queueing**: at `max_parallel` a request is rejected (107), not held. The `queue` you see in
+  `capability_status` is what the agent reports with `reportWork`, not a queue this library keeps.
 - **No CLI binary is published**: the package exports the library only. A diagnostic CLI exists in the
   repository (`npm run actio` from a checkout).
 
