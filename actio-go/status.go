@@ -7,6 +7,7 @@ package actio
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"time"
@@ -111,8 +112,19 @@ func Broadcast(cfg Config, text string) error {
 		provider.Close()
 		return err
 	}
-	_ = provider.Flush(context.Background())
-	_ = provider.Close()
+	// D-21: the signal file is a protocol write, so the provider is flushed (detached from any
+	// caller's cancellation, bounded on its own) and closed before the call returns; the flush's
+	// error is the call's, with the write already on disk.
+	fctx, cancel := context.WithTimeout(context.Background(), cliFlushBound)
+	defer cancel()
+	ferr := provider.Flush(fctx)
+	cerr := provider.Close()
+	if ferr != nil {
+		return fmt.Errorf("actio: sync flush: %w", ferr)
+	}
+	if cerr != nil {
+		return fmt.Errorf("actio: sync close: %w", cerr)
+	}
 	return nil
 }
 

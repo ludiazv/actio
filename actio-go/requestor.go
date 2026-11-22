@@ -572,16 +572,28 @@ func timeoutSeconds(d time.Duration) float64 {
 	return math.Ceil(d.Seconds())
 }
 
+// cliFlushBound bounds the vehicle's and Broadcast's sync flush: a CLI process must not hold its
+// exit open forever, and a write that outlives the bound waits for someone else's flush (D-21),
+// which the flush error names.
+const cliFlushBound = 30 * time.Second
+
+// newVehicleSyncProvider is the vehicle's provider factory; tests replace it to stage a failing
+// or recording flush. nil in production: the vehicle builds the provider from cfg.Sync itself.
+var newVehicleSyncProvider = func(value string, onError func(error)) (syncProvider, error) {
+	return newSyncProvider(value, onError)
+}
+
 // vehicle is the no-agent form of the requestor: one sync provider from cfg.Sync, one watcher,
 // one agent folder for the atomic writes. Call and SendCommand end it on every exit path: the
 // requester stops first (its writes land), then the provider is flushed and closed, so a write
-// does not wait for someone else's flush (D-21).
-func vehicle(ctx context.Context, cfg Config, src AgentID) (*requestor, func(), error) {
+// does not wait for someone else's flush (D-21). The end function returns the flush's or the
+// close's error; the caller decides what it means for its own result.
+func vehicle(ctx context.Context, cfg Config, src AgentID) (*requestor, func() error, error) {
 	cfg, err := LoadConfig(cfg)
 	if err != nil {
 		return nil, nil, err
 	}
-	provider, err := newSyncProvider(cfg.Sync, func(error) {})
+	provider, err := newVehicleSyncProvider(cfg.Sync, func(error) {})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -611,36 +623,59 @@ func vehicle(ctx context.Context, cfg Config, src AgentID) (*requestor, func(), 
 		spec:  func() *Spec { return nil }, // no spec: no callability rules
 		state: func() StatusState { return StatusIdle },
 	}
-	return newRequestor(st), func() {
+	return newRequestor(st), func() error {
 		watch.close()
-		_ = provider.Flush(ctx) // D-21: before the exit, after the requestor's own writes
-		_ = provider.Close()
+		// The flush is detached from the caller's cancellation (a cancelled ctx must not skip the
+		// flush: the CLI's writes would wait for someone else's) and bounded on its own.
+		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cliFlushBound)
+		defer cancel()
+		ferr := provider.Flush(fctx) // D-21: before the exit, after the requestor's own writes
+		cerr := provider.Close()
+		if ferr != nil {
+			return ferr
+		}
+		return cerr
 	}, nil
 }
 
 // Call is lane B without an agent: one exchange written from src's folder, with no spec, no status
 // and no announce. The CLI's call subcommand is its user; it must pass a timeout above zero, since a
 // process this short-lived cannot hold a request open forever.
-func Call(ctx context.Context, cfg Config, src, dst AgentID, name string, params any, opts RequestOptions) (Outcome, error) {
+func Call(ctx context.Context, cfg Config, src, dst AgentID, name string, params any, opts RequestOptions) (outcome Outcome, err error) {
 	if opts.Timeout <= 0 {
 		return Outcome{}, errors.New("actio: Call requires a timeout above zero")
 	}
-	r, end, err := vehicle(ctx, cfg, src)
-	if err != nil {
-		return Outcome{}, err
+	r, end, verr := vehicle(ctx, cfg, src)
+	if verr != nil {
+		return Outcome{}, verr
 	}
-	defer end() // runs last (LIFO): the requestor's stop writes land before the flush
+	defer func() {
+		// Runs last (LIFO): the requestor's stop writes land before the flush. A failed flush or
+		// close is the call's error when the exchange itself had none; the outcome, when one was
+		// produced, is returned together with it.
+		if e := end(); e != nil && err == nil {
+			err = fmt.Errorf("actio: sync flush: %w", e)
+		}
+	}()
 	defer r.stop()
-	return r.request(ctx, dst, name, params, opts)
+	outcome, err = r.request(ctx, dst, name, params, opts)
+	return outcome, err
 }
 
 // SendCommand is the command form of Call.
-func SendCommand(ctx context.Context, cfg Config, src, dst AgentID, name string, params any) (RID, error) {
-	r, end, err := vehicle(ctx, cfg, src)
-	if err != nil {
-		return "", err
+func SendCommand(ctx context.Context, cfg Config, src, dst AgentID, name string, params any) (rid RID, err error) {
+	r, end, verr := vehicle(ctx, cfg, src)
+	if verr != nil {
+		return "", verr
 	}
-	defer end() // runs last (LIFO): the requestor's own writes land before the flush
+	defer func() {
+		// Runs last (LIFO): the requestor's own writes land before the flush; the rid, when the
+		// envelope was written, is returned together with a flush error.
+		if e := end(); e != nil && err == nil {
+			err = fmt.Errorf("actio: sync flush: %w", e)
+		}
+	}()
 	defer r.stop()
-	return r.command(ctx, dst, name, params)
+	rid, err = r.command(ctx, dst, name, params)
+	return rid, err
 }

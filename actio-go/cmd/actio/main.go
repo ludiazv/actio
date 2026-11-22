@@ -330,23 +330,29 @@ func sendCmd(ctx context.Context, cfg actio.Config, rest []string, timeout time.
 		params = p
 	}
 	if isCall {
+		// A failed sync flush is the call's error, and an outcome produced by the exchange is
+		// still printed first: the answer is the caller's, the flush failure is the process's.
 		outcome, err := actio.Call(ctx, cfg, actio.AgentID(src), actio.AgentID(dst), name, params, actio.RequestOptions{Timeout: timeout})
+		if outcome.FinalStatus != "" {
+			printOutcome(outcome, jsonMode, out)
+		}
 		if err != nil {
 			fmt.Fprintln(errW, err)
 			return 1
 		}
-		printOutcome(outcome, jsonMode, out)
 		if outcome.Response == nil {
 			return 1
 		}
 		return 0
 	}
 	rid, err := actio.SendCommand(ctx, cfg, actio.AgentID(src), actio.AgentID(dst), name, params)
+	if rid != "" {
+		fmt.Fprintf(out, "rid: %s\n", rid)
+	}
 	if err != nil {
 		fmt.Fprintln(errW, err)
 		return 1
 	}
-	fmt.Fprintf(out, "rid: %s\n", rid)
 	return 0
 }
 
