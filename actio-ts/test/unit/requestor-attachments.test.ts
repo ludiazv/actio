@@ -26,6 +26,8 @@ interface Fixture {
   clock: { (): number; advance(ms: number): void; set(ms: number): void };
   openDiariumGate: () => void;
   closeDiariumGate: () => void;
+  /** True once a diarium append is parked on the open gate. */
+  gateEntered: () => boolean;
 }
 
 async function makeFixture(t: TestContext, overrides?: Partial<ActioConfig>): Promise<Fixture> {
@@ -33,6 +35,7 @@ async function makeFixture(t: TestContext, overrides?: Partial<ActioConfig>): Pr
   const clock = fakeClock();
   let gate: Promise<void> | undefined;
   let resolveGate: (() => void) | undefined;
+  let gateEntered = false;
   const cfg = fastConfig(root, clock, overrides);
   const mk = async (id: string): Promise<AgentContext> => {
     const folders = {
@@ -53,7 +56,10 @@ async function makeFixture(t: TestContext, overrides?: Partial<ActioConfig>): Pr
       state: () => "idle",
       emit: (e) => emitted.push(e),
       appendDiarium: async (e) => {
-        if (gate !== undefined) await gate; // test gate: hold a diarium append in flight
+        if (gate !== undefined) {
+          gateEntered = true; // the test waits on this: an append has reached the open gate
+          await gate; // test gate: hold a diarium append in flight
+        }
         await append(folders.agent, e);
       },
     };
@@ -74,12 +80,14 @@ async function makeFixture(t: TestContext, overrides?: Partial<ActioConfig>): Pr
     clock,
     openDiariumGate: () => {
       if (gate !== undefined) return;
+      gateEntered = false; // re-armed per gate cycle: no append has parked yet
       gate = new Promise<void>((r) => { resolveGate = r; });
     },
     closeDiariumGate: () => {
       resolveGate?.();
       gate = undefined;
     },
+    gateEntered: () => gateEntered,
   };
 }
 
@@ -337,19 +345,23 @@ test("a response captured while a first-phase abandon is in flight does not run 
   });
   await waitFor(() => fsp.readdir(fx.betaInbox).then((n) => n.some((x) => x.endsWith(".json"))), 2_000);
   const rid = await ridOf(fx.betaInbox);
-  // hold the stop's first-phase abandon on a diarium append, so the exchange is already CLAIMED
-  // (stoppedOut set before that first await) when the response is captured in the window below
+  // hold the stop's first-phase abandon on a diarium append, and wait until it is parked there:
+  // the exchange is then CLAIMED (stoppedOut set before the abandon's first await) and the stop
+  // cannot finish it while the gate stays closed
   fx.openDiariumGate();
   const stopP = fx.requestor.stop();
-  // let the stop reach the gated abandon (stoppedOut is now claimed)
-  await new Promise((r) => setTimeout(r, 50));
+  await waitFor(() => fx.gateEntered(), 2_000); // the abandon is in flight, parked on the gate
   await writeResponse(fx.betaInbox, rid, resBody({ attachments: [`${rid}.res/out.bin`] }));
   await fsp.mkdir(path.join(fx.alphaForum, `${rid}.res`), { recursive: true });
   await fsp.writeFile(path.join(fx.alphaForum, `${rid}.res`, "out.bin"), "x");
   // capture the response through the requestor's own path (the watcher is closed by the stop);
   // complete() then hits the PRE-callback check and must NOT run the user's callback, because the
-  // exchange is already claimed and ends abandoned — the work would be discarded
+  // exchange is already claimed and ends abandoned — the work would be discarded. The capture is
+  // a fire-and-forget read: wait for it to have completed WHILE THE GATE IS STILL CLOSED (the
+  // abandon cannot finish then), so the capture cannot lose its read to the abandon's finish.
   await (fx.requestor as unknown as { onResponseFile: (rid: string) => Promise<void> }).onResponseFile(rid);
+  const captured = (fx.requestor as unknown as { exchanges: Map<string, { res: unknown }> }).exchanges.get(rid);
+  await waitFor(() => captured?.res != null, 2_000); // the capture has set the response
   fx.closeDiariumGate();
   await stopP;
   const out = await p;
