@@ -191,9 +191,17 @@ class CapabilityCompilationTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             compile_capability(cap_with({"type": "object", "properites": {}}))
 
-    def test_an_invalid_schema_in_an_own_capability_is_a_registration_error(self) -> None:
-        with self.assertRaises(jsonschema.exceptions.SchemaError):
-            compile_capability(cap_with({"required": "text"}))
+    def test_an_invalid_schema_in_an_own_capability_is_a_value_error_with_the_schemas_text(
+        self,
+    ) -> None:
+        # D-19: the registration path reports a broken capability schema as a ValueError, with the
+        # schema library's own text — a jsonschema.SchemaError does not leak through the API
+        schema = {"required": "text"}
+        with self.assertRaises(jsonschema.exceptions.SchemaError) as raw:
+            Draft202012Validator.check_schema(schema)  # the text the ValueError must carry
+        with self.assertRaises(ValueError) as caught:
+            compile_capability(cap_with(schema))
+        self.assertEqual(str(caught.exception), str(raw.exception))
 
     def test_a_peers_unknown_keyword_is_skipped_and_logged_once(self) -> None:
         cap = cap_with({"type": "object", "properites": {}}, name="lonely")

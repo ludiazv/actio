@@ -233,11 +233,6 @@ event and a diarium `log` line).
   as an ignored line (`truncated last line`); `actio-ts` skips it without a report. A diarium file
   that is not valid UTF-8 makes `diarium()` raise `UnicodeDecodeError`; `actio-ts` decodes it with
   U+FFFD replacement characters.
-- **Calls made while the agent is stopping are not refused.** `actio-ts` throws
-  `ActioCallError("the agent is stopping")` from `request()` and `command()` once the stop has
-  reached its requestor step. Here `stop()` does not refuse them: a call made during that window
-  proceeds as long as the peer is still in the agent's view; once the stop has finished, the view
-  is empty and the call raises `ActioCallError` (peer not callable).
 - **Fewer exports.** `actio-ts` exports `clampRestartDelay`, `RESTART_DELAY_MAX_SECONDS` and
   `ATTACHMENTS_DEADLINE_MARGIN_MS`; here these are internal (the restart delay ceiling is 60 s, the
   attachments deadline margin 15 s, in both).

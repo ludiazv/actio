@@ -20,6 +20,7 @@ from importlib import resources
 from typing import Any, Literal, cast
 
 import referencing
+from jsonschema.exceptions import SchemaError
 from jsonschema.validators import Draft202012Validator
 
 from ._protocol import CancellationBody, Capability, Header, RequestBody, Spec
@@ -390,7 +391,13 @@ def compile_capability(cap: Capability) -> CapabilityValidator:
 
     def compile_one(check: str, schema_doc: Any) -> Callable[[Any], str | None]:
         _check_known_keywords(schema_doc, f"capability {cap['name']!r}: {check}")
-        Draft202012Validator.check_schema(schema_doc)
+        try:
+            Draft202012Validator.check_schema(schema_doc)
+        except SchemaError as error:
+            # D-19: the registration path reports a broken capability schema as a `ValueError`, with
+            # the schema library's own text — a `jsonschema.SchemaError` is the library's business,
+            # not the caller's error type (the alignment with `actio-ts`).
+            raise ValueError(str(error)) from error
         return _own_check(Draft202012Validator(schema_doc, registry=referencing.Registry()))
 
     return CapabilityValidator(

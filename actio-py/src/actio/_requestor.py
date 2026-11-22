@@ -41,7 +41,7 @@ from ._protocol import (
     Rid,
 )
 from ._status import ACTIO_VERSION
-from ._types import AgentContext, LogEvent, OutreqEvent, RequestOutcome, Spawn
+from ._types import ActioCallError, AgentContext, LogEvent, OutreqEvent, RequestOutcome, Spawn
 from ._util import format_iso, nonce, ulid
 from ._validate import same_header, validate
 from ._watch import FolderWatch, Watcher
@@ -123,6 +123,8 @@ class Requestor:
         self._exchanges: dict[Rid, _Outbound] = {}
         self._stopping = False  # Set by `signal_stop` at D-9's phase (1); a callback that starts
         # after it finds its deadline set at once
+        self._stopped = False  # Set at the top of `stop()` (phase 4): from here `request()` and
+        # `command()` refuse before anything is written, as `actio-ts` does from its step 4
 
     async def request(
         self,
@@ -140,7 +142,12 @@ class Requestor:
         B1 through B5 run as one exchange task, created with the agent's `Spawn`; this call only awaits it,
         through a shield (D-18). A caller's cancellation therefore cannot interrupt protocol code: the
         write, the item writes, the subscription and the settlement are the task's from end to end.
+
+        From the requestor's own stop (D-9's phase 4) on, the call is refused locally with
+        `ActioCallError("the agent is stopping")`, before anything is written or spawned.
         """
+        if self._stopped:
+            raise ActioCallError(dst, name, "the agent is stopping")
         ex = _Outbound(ulid(), dst, name, self._dst_inbox(dst))
         ex.on_attachments = on_attachments
         ex.task = self._spawn(
@@ -190,7 +197,11 @@ class Requestor:
             self._watch.unsubscribe(sub)
 
     async def command(self, dst: AgentId, name: str, params: Any = None) -> Rid:
-        """Write the command and return its rid: a command is never answered and is not tracked."""
+        """Write the command and return its rid: a command is never answered and is not tracked.
+        From the requestor's own stop (D-9's phase 4) on, the command is refused locally, before a
+        byte is written."""
+        if self._stopped:
+            raise ActioCallError(dst, name, "the agent is stopping")
         rid = ulid()
         req = self._envelope(rid, dst, name, params, 0.0, [])
         req["type"] = "cmd"
@@ -232,7 +243,11 @@ class Requestor:
         """D-9's phase (4): settle what is outstanding — the abandoned `outreq` lines, then the
         cancelled tasks. The signal and the mark are the agent's phase (1), the grace its phase (2);
         this starts no wait of its own. A callback still running past the grace is the late return the stop
-        ignores: its exchange is abandoned like any other. Nothing is left armed afterwards."""
+        ignores: its exchange is abandoned like any other. Nothing is left armed afterwards. The
+        refusal mark is set before the first await, so a call made while the settle runs is refused
+        too, as in `actio-ts`."""
+        # new calls refuse from here; the grace (phase 2) still let them through
+        self._stopped = True
         live = list(self._exchanges.values())
         for ex in live:
             if ex.req is None:
