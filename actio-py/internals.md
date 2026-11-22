@@ -196,7 +196,7 @@ Points where the protocol text leaves room and the code picks one reading.
 - Durations are float seconds; protocol timestamps and deadlines use `config.clock`. The stop's own bounds use the loop's clock, so a frozen test clock cannot freeze them.
 - The public surface is `__all__`; adding an export or changing a signature updates `tests/test_api.py` in the same change. `schemas/` changes only by copying from `doc/schemas/`.
 - `mypy --strict` and `ruff` (100 columns) are part of the code; handlers and callbacks are typed through the aliases in `_types.py`.
-- `scripts/code-rules.sh` (part of the standing check) greps what no linter does: the file-layer rule, the no-sleep rule, and the `create_task` markers.
+- `scripts/code-rules.sh` (part of the standing check) greps what no linter does: the file-layer rule (outside `_files.py`, `_sync.py` and `_watch.py`: the builtin `open(`, the pathlib read/write methods, any `shutil` call, and any `os` call not in the script's allow-list of non-filesystem functions), the no-sleep rule, and the `create_task` markers.
 
 ## Testing rules
 

@@ -40,18 +40,42 @@ callhits() {
 }
 
 say "1. filesystem access through _files.py, _sync.py and _watch.py"
-FILECALLS='(^|[^.[:alnum:]_])open\(|os\.(remove|rename|replace|listdir|makedirs|scandir|stat|open|fsync|unlink|mkdir|rmdir|write|read)\b|os\.path\.(exists|lexists|isdir|isfile)\(|\.(read_text|read_bytes|write_text|write_bytes|iterdir|exists|is_dir|mkdir|unlink|touch|glob|rglob|samefile|chmod)\('
-hits=$(callhits "$FILECALLS" | grep -vE '^src/actio/(_files|_sync|_watch)\.py')
+# Outside the three modules, forbidden forms: the builtin `open(`, the pathlib read/write methods,
+# any `os.<name>(` whose name is not in the non-filesystem allow-list, and any `shutil.<name>(`.
+# The allow-list is complete by construction: a new os function fails until it is judged here. The
+# os.path string helpers (join, basename, dirname, splitext, normpath, abspath, isabs), the
+# fsdecode/fsencode/fspath family and getenv touch no disk.
+OSNONFS='fspath|fsdecode|fsencode|getenv|environ|path\.join|path\.basename|path\.dirname|path\.splitext|path\.normpath|path\.abspath|path\.isabs'
+FILECALLS='(^|[^.[:alnum:]_])open\(|os\.[a-z_]+\(|\.(read_text|read_bytes|write_text|write_bytes|iterdir|exists|is_dir|mkdir|unlink|touch|glob|rglob|samefile|chmod)\('
+# The os allow-list filter: a call whose name is in OSNONFS stays out of the hits.
+osfilter() {
+  while IFS= read -r line; do
+    name=$(printf '%s\n' "$line" | sed -E 's/.*os\.([a-z_.]+)\(.*/\1/')
+    case "|$OSNONFS|" in
+      *"|$name|"*) ;; # a non-filesystem call: allowed anywhere
+      *) printf '%s\n' "$line" ;;
+    esac
+  done
+}
+hits=$(callhits "$FILECALLS" | grep -vE '^src/actio/(_files|_sync|_watch)\.py' | osfilter)
+shuthits=$(callhits 'shutil\.[a-z_]+\(' | grep -vE '^src/actio/(_files|_sync|_watch)\.py')
+hits=$(printf '%s\n%s' "$hits" "$shuthits")
 [ -z "$hits" ] && printf 'ok: no file call outside the three modules\n' || { printf '%s\n' "$hits"; bad "a file call outside _files.py, _sync.py and _watch.py"; }
 printf '   control (every hit in _files.py, prose and all): %s\n' "$(grep -rcE "$FILECALLS" src/actio/_files.py)"
 selftest "the builtin open" "$FILECALLS" '    data = open(path, "rb").read()'
 selftest_no "a method of ours named open" "$FILECALLS" '    watcher = await Watcher.open(spawn)'
-selftest "an os.path probe" "$FILECALLS" '        if not os.path.isdir(folder):'
+selftest "an os.stat call" "$FILECALLS" '        st = os.stat(folder)'
 selftest "a pathlib write" "$FILECALLS" '        Path(tmp).write_bytes(data)'
 if printf '%s\n' '        # it is not a bare `open(` call' | sed 's/[[:space:]]#.*$//' | grep -qE "$FILECALLS"
 then bad "self-test prose: the strip leaves the call in a comment"
 else printf 'ok: self-test prose is dropped by the strip\n'; fi
-
+selftest "shutil.rmtree is a hit" 'shutil\.[a-z_]+\(' '        shutil.rmtree(path)'
+if printf '%s\n' '    p = os.path.join(root, "inbox")' | osfilter | grep -qE "$FILECALLS"
+then bad "self-test os.path.join: the allow-list lets a string helper through"
+else printf 'ok: self-test os.path.join is allow-listed\n'; fi
+if printf '%s\n' '    s = os.fspath(item)' | osfilter | grep -qE "$FILECALLS"
+then bad "self-test os.fspath: the allow-list lets a string conversion through"
+else printf 'ok: self-test os.fspath is allow-listed\n'; fi
 say "2. nothing sleeps on the thread"
 SLEEPTIME='(^|[^.[:alnum:]_])time\.sleep\('
 SLEEPIMPORT='^[[:space:]]*from[[:space:]]+time[[:space:]]+import[^#]*\bsleep\b'
