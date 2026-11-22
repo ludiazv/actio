@@ -38,9 +38,12 @@ export interface AgentView {
   capabilities: Map<string, Capability>;
 }
 
-/** Observability event: every protocol event, including ignored files. */
+/** Observability event: every protocol event, including ignored files. The `enable` variant is
+ * observational only (D-26): it follows the `enable` command's spec write, and an agent cannot veto
+ * or delay the command with it. */
 export type ActioEvent =
   | { event: "status"; state: StatusState }
+  | { event: "enable"; enabled: boolean }
   | { event: "announce"; text: string }
   | { event: "inreq"; rid: Rid; finalStatus: InreqFinalStatus }
   | { event: "outreq"; rid: Rid; finalStatus: OutreqFinalStatus }
@@ -109,7 +112,40 @@ export interface ActioConfig {
   announceDelay: number;
   nuntiumDebounce: number;
   stopGrace: number;
+  /** D-26: the coalescing window of report publishes: a reported change that does not flip
+   * idle/busy is written to `status.json` at most once per window (ms). */
+  reportDebounce: number;
   clock: () => number;
+}
+
+/** One item of the reported `tasks` list: the generated `status.json` task item, schema and all
+ * (D-26). The library validates every item against `status.schema.json`. */
+export type StatusTask = NonNullable<Status["tasks"]>[number];
+
+/** What the agent reports about itself (D-26). Each field has three states: absent or `undefined`
+ * leaves the stored value as is, a value sets the field, and `null` clears it, which removes the
+ * key from `status.json`. `busy` has no clear state: it is `false` until reported `true` (D-8 as
+ * amended by D-26). */
+export interface ReportOptions {
+  /** `true` makes the agent `busy` with no exchange in flight; `false` never forces `idle` while
+   * one is (the conditions are ORed). There is no clear state for it: it is `false` until reported
+   * `true` (D-8 as amended by D-26). */
+  busy?: boolean;
+  /** The human-readable status message (at most `1000` code points). */
+  msg?: string | null;
+  /** Estimated load in %, 0–100. */
+  load?: number | null;
+  /** Signals consumers to wait before submitting requests. */
+  contention?: boolean | null;
+  /** The work in progress, validated item by item; every item's `capability` must be registered. */
+  tasks?: StatusTask[] | null;
+}
+
+/** What a capability reports about the work it accepted (D-26): `running` adds to the in-flight
+ * handlers of `capability_status.running`, `queue` is `capability_status.queue`. Integers >= 0. */
+export interface WorkReport {
+  running: number;
+  queue: number;
 }
 
 /** Options of `new ActioAgent(...)`. */

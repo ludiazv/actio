@@ -11,6 +11,7 @@ export const defaultConfig: Omit<ActioConfig, "root" | "clock"> = {
   announceDelay: 100,
   nuntiumDebounce: 1_000,
   stopGrace: 30_000,
+  reportDebounce: 1_000, // D-26: one report publish per second at most
 };
 
 /** Reads one positive duration env var in seconds, returns milliseconds; throws when unparsable. */
@@ -32,6 +33,7 @@ export function loadConfig(overrides?: Partial<ActioConfig>): ActioConfig {
     heartbeatInterval: envSeconds("ACTIO_HEARTBEAT"),
     confirmTimeout: envSeconds("ACTIO_CONFIRM_TIMEOUT"),
     cancelWaitTimeout: envSeconds("ACTIO_CANCEL_WAIT"),
+    reportDebounce: envSeconds("ACTIO_REPORT_DEBOUNCE"), // D-26: seconds in the environment, ms inside
   };
   const merged: ActioConfig = {
     ...defaultConfig,
@@ -41,7 +43,7 @@ export function loadConfig(overrides?: Partial<ActioConfig>): ActioConfig {
   } as ActioConfig;
   if (typeof merged.root !== "string" || merged.root === "") throw new Error("config.root must be a non-empty string");
   if (typeof merged.sync !== "string") throw new Error("config.sync must be a string");
-  for (const key of ["heartbeatInterval", "confirmTimeout", "cancelWaitTimeout", "announceDelay", "nuntiumDebounce", "stopGrace"] as const) {
+  for (const key of ["heartbeatInterval", "confirmTimeout", "cancelWaitTimeout", "announceDelay", "nuntiumDebounce", "stopGrace", "reportDebounce"] as const) {
     if (!(Number.isFinite(merged[key]) && merged[key] >= 0)) throw new Error(`config.${key} must be a number >= 0 (ms)`);
   }
   if (typeof merged.clock !== "function") throw new Error("config.clock must be a function");

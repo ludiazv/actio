@@ -30,6 +30,7 @@ const fast = (root: string): ActioConfig => ({
   announceDelay: 10,
   nuntiumDebounce: 50,
   stopGrace: 1_000,
+  reportDebounce: 1_000,
   clock: Date.now,
 });
 
