@@ -191,7 +191,7 @@ class CapabilityCompilationTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             compile_capability(cap_with({"type": "object", "properites": {}}))
 
-    def test_an_invalid_schema_in_an_own_capability_is_a_ValueError_with_the_schemas_text(
+    def test_an_invalid_schema_in_an_own_capability_is_a_value_error_with_the_schemas_text(
         self,
     ) -> None:
         # D-19: the registration path reports a broken capability schema as a ValueError, with the
