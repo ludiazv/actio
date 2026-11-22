@@ -427,8 +427,9 @@ Conventions:
 - A new rule needs a test that fails when the rule is broken; a test that passes without the rule proves nothing.
 - Do not test implementation details the code may change: goroutine counts, internal channel capacities, the order of
   unrelated events, exact log wording beyond the documented prefixes, timings.
-- `scripts/code-rules.sh` (part of the standing check) greps what no linter does: no `os` file function outside the five, and the mutex
-  declarations against the mutex table's eight.
+- `scripts/code-rules.sh` (part of the standing check) greps what no linter does: outside the five, any `os` call not in the
+  script's allow-list of non-filesystem functions (tests and `cmd/` exempt), and the mutex declarations against the mutex
+  table's eight.
 
 ## Known gaps
 

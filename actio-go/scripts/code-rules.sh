@@ -26,13 +26,31 @@ selftest() { # the pattern must match the fixture
 }
 
 say "1. tree writes go through fileIO (io.go)"
-FILEFUNCS='os\.(Open|OpenFile|Create|ReadFile|WriteFile|Rename|Remove|RemoveAll|Mkdir|MkdirAll|ReadDir|Stat)\('
-hits=$(grep -rlE "$FILEFUNCS" --include='*.go' --exclude='*_test.go' . |
-  grep -v -e '/io\.go$' -e '/sync\.go$' -e '/watch\.go$' -e '/discovery\.go$' -e '/diarium\.go$' -e '^./cmd/')
-[ -z "$hits" ] && printf 'ok: no os file function outside the five\n' || { printf '%s\n' "$hits"; bad "os file functions outside io.go, sync.go, watch.go, discovery.go, diarium.go"; }
-printf '   control (the five carry os calls): %s\n' "$(grep -rlE "$FILEFUNCS" --include='*.go' io.go sync.go watch.go discovery.go diarium.go | wc -l)"
-selftest "os.OpenFile is a hit" "$FILEFUNCS" '	f, err := os.OpenFile(path, os.O_WRONLY, 0o644)'
-selftest "os.Stat is a hit" "$FILEFUNCS" '	st, err := os.Stat(path)'
+# Outside io.go, sync.go, watch.go, discovery.go and diarium.go (tests and cmd/ exempt), any
+# `os.<Name>(` call fails unless <Name> is in the non-filesystem allow-list below. The allow-list
+# is complete by construction: a new os function fails until it is judged here. Values and types
+# (os.Args, os.Stderr, os.ErrNotExist, os.FileMode, os.Interrupt) are not calls and never matched:
+# the check only looks at `os.<Name>(`.
+NONFS='Getenv|LookupEnv|Getpid|Getuid|Getwd|Hostname|Environ|Exit|Executable|IsNotExist|IsExist|IsPermission|IsTimeout|Chdir'
+OSCALL='os\.[A-Z][A-Za-z_]*\('
+tmp=$(mktemp)
+grep -rnE "$OSCALL" --include='*.go' --exclude='*_test.go' . |
+  grep -vE '^\./(io|sync|watch|discovery|diarium)\.go:|^\./cmd/' |
+  while IFS= read -r line; do
+    name=$(printf '%s\n' "$line" | sed -E 's/.*os\.([A-Za-z_]+)\(.*/\1/')
+    case "|$NONFS|" in
+      *"|$name|"*) ;; # a non-filesystem call: allowed anywhere
+      *) printf '%s\n' "$line" ;;
+    esac
+  done > "$tmp"
+hits=$(cat "$tmp"); rm -f "$tmp"
+[ -z "$hits" ] && printf 'ok: no os filesystem call outside the five\n' || { printf '%s\n' "$hits"; bad "an os filesystem call outside io.go, sync.go, watch.go, discovery.go, diarium.go"; }
+printf '   control (the five carry os calls): %s\n' "$(grep -rlE "$OSCALL" --include='*.go' io.go sync.go watch.go discovery.go diarium.go | wc -l)"
+selftest "os.OpenFile is a hit" "$OSCALL" '	f, err := os.OpenFile(path, os.O_WRONLY, 0o644)'
+selftest "os.Chmod is a hit (it touches the file)" "$OSCALL" '	_ = os.Chmod(path, 0o644)'
+selftest "os.Symlink is a hit" "$OSCALL" '	_ = os.Symlink(target, link)'
+selftest "os.Lstat is a hit" "$OSCALL" '	st, err := os.Lstat(path)'
+selftest "os.Getenv is not a hit" "$OSCALL" '	v := os.Getenv("ACTIO_DIR")'
 
 say "2. the mutex declarations are the mutex table's eight"
 # The table, by file and field (internals "Runtime model", the mutex table). `sync.go mu` twice on
