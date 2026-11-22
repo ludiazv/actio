@@ -81,7 +81,7 @@ class _Outbound:
     outcome_attachments: list[str] = field(
         default_factory=list
     )  # what the captured response listed
-    outcome_attachments_error: str | None = None  # A4
+    outcome_attachments_error: str | None = None  # a callback failure lands here (D-25)
     sub: FolderWatch | None = None  # the exchange's own watch, so a give-up can wake the exchange
     cancel_deadline: float | None = None
     done: bool = False
@@ -518,15 +518,15 @@ class Requestor:
         for name in ex.outcome_attachments:
             if (
                 contained_name(name) is None
-            ):  # A1: a name that breaks the containment rule is left out, logged once
+            ):  # the containment rule (*Attachments* rule 1): the name is left out, logged once
                 message = f"attachment of {ex.rid} leaves the forum: {name!r}"
                 self._ctx.emit(LogEvent(message=message))
                 await self._ctx.append_diarium(log_event(self._ctx.id, self._ctx.now(), message))
                 continue
             if not await inside(
                 forum, forum_path(forum, name)
-            ):  # A1: it resolves outside the forum
-                message = f"attachment of {ex.rid} resolves out of the forum (A1): {name!r}"
+            ):  # *Attachments* rule 1: it resolves outside the forum
+                message = f"attachment of {ex.rid} resolves out of the forum: {name!r}"
                 self._ctx.emit(LogEvent(message=message))
                 await self._ctx.append_diarium(log_event(self._ctx.id, self._ctx.now(), message))
                 continue
@@ -573,7 +573,7 @@ class Requestor:
     async def _arm_deadline(
         self, deadline: asyncio.Event, due: float, clock: Callable[[], float]
     ) -> None:
-        """A3: the deadline signal, on the agent's clock, at `res.ts + confirm_timeout - 15 s`."""
+        """The callback's deadline, on the agent's clock, at `res.ts + confirm_timeout - 15 s` (D-25)."""
         while not deadline.is_set() and clock() < due:
             await asyncio.sleep(min(0.5, max(0.01, due - clock())))
         deadline.set()
