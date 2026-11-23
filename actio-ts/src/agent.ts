@@ -142,8 +142,9 @@ export class ActioAgent {
   /** D-26: per-capability accepted work (`running` adds to `capability_status.running`, `queue` is
    * `capability_status.queue`). A capability that never reported is absent: `running` alone, queue 0. */
   private readonly work = new Map<string, WorkReport>();
-  /** D-26: an unpublished reported change. Cleared by `statusFor`, because whatever it builds carries
-   * the latest values, which covers the flip publish, the heartbeat and the debounce timer alike. */
+  /** D-26: an unpublished reported change. `statusFor` clears it when the status carries the values
+   * (the flip publish, the heartbeat and the debounce timer) — but `inactive` carries none, so it does
+   * not spend a report made during the stop (D-9). */
   private reportDirty = false;
   /** D-26: the one coalescing timer of the report publishes; unref'd, and cleared by `stop()` step 1
    * and by a failed start, so nothing survives lane C (D-9). */
@@ -515,7 +516,7 @@ export class ActioAgent {
     this.scanTimer = undefined;
     if (this.reportTimer !== undefined) clearTimeout(this.reportTimer); // D-26: no report publish survives lane C
     this.reportTimer = undefined;
-    this.clearReports(); // D-26: C1's `inactive` carries no stale msg, tasks or queue (and D-10: fresh state)
+    this.clearReports(); // D-26, D-10: a fresh start begins from fresh state; D-9 keeps C1 clean elsewhere
     // (2) the grace wait (D-9: only in-flight WORK). The requestor is NOT stopped yet: a handler may
     // still issue a request and receive its response inside `stopGrace`. `force` skips the wait,
     // it does not reorder the steps.
@@ -737,9 +738,9 @@ export class ActioAgent {
     }
   }
 
-  /** D-26 (with D-10): `stop()` clears every report, so C1's `inactive` carries no stale `msg` or
-   * `tasks` and a restart begins from fresh state. A call made after this point is stored for the next
-   * start. */
+  /** D-26 (with D-10): `stop()` clears every report so a restart begins from fresh state, and a call
+   * made after this point is stored for the next start. C1 carries no report even when one was made
+   * during the grace wait (D-9): `statusFor("inactive")` leaves the values out without spending them. */
   private clearReports(): void {
     this.reported = { busy: false };
     this.work.clear();
@@ -774,26 +775,29 @@ export class ActioAgent {
     if (this.enabledState !== undefined) this.currentSpec.disabled = this.enabledState;
   }
 
-  /** The status of a state: the library's own counters plus everything the agent reported (D-26).
-   * Whatever it builds carries the latest reported values, so it spends the pending report: the flip
-   * publish, a beat and the debounce timer all clear the dirty flag here. */
+  /** The status of a state: the library's own counters plus the reported values, except for `inactive`
+   * (D-9, D-26). The end of the run reports only the handlers still in A1, no queue and no reported fields,
+   * and does not spend a late report: the first status of the next start carries it. Every other status
+   * carries the latest reported values and spends the pending report here. */
   private statusFor(state: StatusState): Status {
-    this.reportDirty = false;
+    const carries = state !== "inactive"; // D-9, D-26: `inactive` is the end of the run, it says nothing of reports
+    if (carries) this.reportDirty = false;
     return buildStatus(
       this.options.id,
       state,
       this.now(),
       [...this.capabilities.values()].map((e) => {
-        const reported = this.work.get(e.capability.name);
+        const reported = carries ? this.work.get(e.capability.name) : undefined;
         return {
           name: e.capability.name,
           // D-26: `running` keeps its D-8 meaning (the handlers in A1) and adds what the capability
-          // accepted and is still running; `queue` is the reported backlog, 0 when never reported.
+          // accepted and is still running; on `inactive` only the handlers count (D-9). `queue` is the
+          // reported backlog, 0 when never reported.
           running: e.running + (reported?.running ?? 0),
           queue: reported?.queue ?? 0,
         };
       }),
-      this.reportedFields(),
+      carries ? this.reportedFields() : undefined,
     );
   }
 

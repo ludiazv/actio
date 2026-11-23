@@ -406,6 +406,40 @@ test("D-26: 9 stop clears the reports: C1 is inactive with no msg and queue 0, a
   assert.deepEqual(statusEvents(await diaryOf(h.root, "solo")), ["idle", "busy", "inactive", "idle"]);
 });
 
+test("D-26: 9 a report made during the stop's grace wait stays out of inactive and feeds the next start", opts, async (t) => {
+  const h = await harness(t);
+  const timers = { ...busyTimers, stopGrace: 5_000 };
+  const { beta, call, release } = await serving(h, timers);
+  await waitFor(async () => countsOf(await statusOf(h.root, "beta"), "hold")?.running === 1, 6_000);
+  const stopping = beta.stop(); // step 1 clears the reports, then the grace wait begins; do not await it yet
+  beta.report({
+    busy: true,
+    msg: "late",
+    load: 40,
+    contention: true,
+    tasks: [{ capability: "hold", status: "running" }],
+  });
+  beta.reportWork("hold", { running: 2, queue: 5 });
+  release();
+  await call;
+  await stopping;
+
+  const stopped = await statusOf(h.root, "beta");
+  assert.equal(stopped.status, "inactive", "C1 is the last status");
+  assert.equal("msg" in stopped, false, "inactive carries no report made during the stop");
+  assert.equal("load" in stopped, false);
+  assert.equal("contention" in stopped, false);
+  assert.equal("tasks" in stopped, false);
+  assert.deepEqual(countsOf(stopped, "hold"), { running: 0, queue: 0 }, "only the library's own counters survive");
+  assert.equal(statusEvents(await diaryOf(h.root, "beta")).at(-1), "inactive", "C1 wrote its status line");
+
+  await beta.start(); // the late report was kept for the next start (D-26)
+  const fresh = await statusOf(h.root, "beta");
+  assert.equal(fresh.status, "busy", "the stored busy report decides the first status");
+  assert.equal(fresh.msg, "late");
+  assert.deepEqual(countsOf(fresh, "hold"), { running: 2, queue: 5 });
+});
+
 test("D-26: 9 a restart command clears the reports too (D-10: fresh state)", opts, async (t) => {
   const h = await harness(t);
   const { beta: b, alpha: a } = await commanded(h, busyTimers, (beta) => beta.capability(ECHO, echoHandler));
