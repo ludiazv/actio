@@ -62,6 +62,7 @@ _SCHEMA_FILES: tuple[str, ...] = (
 _schemas: dict[str, dict[str, Any]] = {}
 _validators: dict[str, Draft202012Validator] = {}
 _registry: referencing.Registry | None = None
+_status_task_validator: Draft202012Validator | None = None
 _peer_skips_logged: set[tuple[str, str]] = set()
 
 
@@ -108,6 +109,24 @@ def validate(kind: SchemaKind, value: Any) -> str | None:
 
     The reason is for the first error of `iter_errors` (D-15)."""
     first = next(iter(_validator(kind).iter_errors(value)), None)
+    return reason(first) if first is not None else None
+
+
+def validate_status_task(value: Any) -> str | None:
+    """D-26: the status schema's own task-item rule, on the shared registry; one reason or None.
+
+    A `$ref` to `status.schema.json#/properties/tasks/items` is resolved there, so the rule is never
+    written by hand. A reference that will not resolve is our bug: stop here, do not fall back."""
+    global _status_task_validator
+    if _status_task_validator is None:
+        ref = "status.schema.json#/properties/tasks/items"
+        registry = _schema_registry()
+        try:
+            registry.resolver().lookup(ref)
+        except Exception as err:
+            raise RuntimeError(f"the task-item $ref does not resolve: {ref}") from err
+        _status_task_validator = Draft202012Validator({"$ref": ref}, registry=registry)
+    first = next(iter(_status_task_validator.iter_errors(value)), None)
     return reason(first) if first is not None else None
 
 

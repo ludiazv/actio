@@ -14,12 +14,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import enum
 import inspect
+import math
 import os
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, cast, overload
+from typing import Any, Final, cast, overload
 
 from ._attachments import AttachmentItem, AttachmentsCallback
 from ._config import ActioConfig, load_config
@@ -37,6 +39,7 @@ from ._protocol import (
     Spec,
     Status,
     StatusState,
+    StatusTask,
 )
 from ._receiver import STANDARD_COMMANDS, Receiver
 from ._requestor import Requestor
@@ -54,13 +57,14 @@ from ._types import (
     CapabilityHandler,
     CommandHandler,
     DiariumRead,
+    EnableEvent,
     IgnoredEvent,
     LogEvent,
     RequestOutcome,
     StatusEvent,
     SyncProvider,
 )
-from ._validate import CapabilityValidator, compile_capability
+from ._validate import CapabilityValidator, compile_capability, validate_status_task
 from ._watch import AUDIT_SECONDS, FolderWatch, Watcher
 
 # The four mandatory commands live with the receiver, which is the only party that can judge a name (D0).
@@ -70,6 +74,28 @@ RESTART_DELAY_MAX = 60.0
 
 # The grace wait polls the in-flight work at this step (D-9), in wall time, as the grace is.
 GRACE_STEP = 0.02
+
+# D-26: an agent reports work in progress, not history.
+_REPORT_MAX_TASKS = 100
+_REPORT_MAX_MSG = 1000
+
+
+class _Unset(enum.Enum):
+    UNSET = enum.auto()
+
+
+_UNSET: Final = _Unset.UNSET
+
+
+@dataclass
+class _Reported:
+    """D-26: the agent's own contribution to `status.json`, kept across runs until a stop clears it."""
+
+    busy: bool = False
+    msg: str | None = None
+    load: float | None = None
+    contention: bool | None = None
+    tasks: list[StatusTask] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +114,7 @@ class _Run:
 
     stopped: asyncio.Event  # the heartbeat's and the nuntium loop's stop signal
     config: ActioConfig
+    loop: asyncio.AbstractEventLoop  # the one loop `report` and `report_work` must run on (D-26)
     sync: SyncProvider
     publisher: StatusPublisher
     watcher: Watcher | None = None
@@ -97,6 +124,7 @@ class _Run:
     heartbeat: asyncio.Task[Any] | None = None
     nuntium_task: asyncio.Task[Any] | None = None
     scan_task: asyncio.Task[Any] | None = None
+    report_task: asyncio.Task[Any] | None = None  # the debounced report publish (D-26)
     fail_tasks: list[asyncio.Task[Any]] = field(default_factory=list)  # the D-22 `fail`s
 
 
@@ -218,6 +246,11 @@ class ActioAgent:
         self._view: dict[AgentId, AgentView] = {}
         self._discovered: dict[AgentId, Spec] = {}
         self._enabled_state: bool | None = None  # D-10: state of the run, not of the options
+        # D-26: the reports belong to the agent, not to a run: they survive a failed start and are
+        # kept across restarts until a stop clears them.
+        self._reported = _Reported()
+        self._work: dict[str, tuple[int, int]] = {}  # running, queue per capability
+        self._report_dirty = False
         self._folders: AgentFolders | None = None
         self._run: _Run | None = None  # replaced at each start, never set back to None
         self._lifecycle_task: asyncio.Task[Any] | None = None
@@ -298,6 +331,140 @@ class ActioAgent:
         return quickly; one that raises produces a single `LogEvent`."""
         self._listeners.append(handler)
 
+    def _check_report_loop(self) -> None:
+        """D-26: a live agent's reports are loop-bound; before start and after stop they only store."""
+        run = self._run
+        if run is None or run.stopped.is_set():
+            return
+        try:
+            loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not run.loop:
+            raise RuntimeError(
+                "agent: report must be called on the agent's event loop; "
+                "from a thread, use loop.call_soon_threadsafe"
+            )
+
+    def report(
+        self,
+        *,
+        busy: bool | _Unset = _UNSET,
+        msg: str | None | _Unset = _UNSET,
+        load: float | None | _Unset = _UNSET,
+        contention: bool | None | _Unset = _UNSET,
+        tasks: Sequence[StatusTask] | None | _Unset = _UNSET,
+    ) -> None:
+        """D-26: report the agent's own activity for the next `status.json`.
+
+        Omit a keyword to leave its stored value alone, pass a value to set it, or pass `None` to
+        clear it (the key then leaves the file); `busy` has no clear. A flip of `busy` publishes at
+        once with its diarium `status` line (D-8); any other change is coalesced into one publish
+        within `report_debounce`, with no line. A rejected call changes nothing. Call on the agent's
+        event loop; from a thread, use `loop.call_soon_threadsafe`. Values are kept before `start()`
+        and after `stop()` for the next start.
+        """
+        self._check_report_loop()
+        if not isinstance(busy, _Unset) and not isinstance(busy, bool):
+            raise TypeError(f"agent: report busy must be a bool, got {type(busy).__name__}")
+        if not isinstance(msg, _Unset) and msg is not None:
+            if not isinstance(msg, str):
+                raise TypeError(f"agent: report msg must be a str, got {type(msg).__name__}")
+            if len(msg) > _REPORT_MAX_MSG:
+                raise ValueError(
+                    f"agent: report msg is {len(msg)} characters, the cap is {_REPORT_MAX_MSG}"
+                )
+            try:
+                msg.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError("agent: report msg is not encodable as UTF-8") from None
+        if not isinstance(load, _Unset) and load is not None:
+            if isinstance(load, bool) or not isinstance(load, (int, float)):
+                raise TypeError(f"agent: report load must be a number, got {type(load).__name__}")
+            if not math.isfinite(load) or not 0 <= load <= 100:
+                raise ValueError(
+                    f"agent: report load must be a finite number within 0-100, got {load}"
+                )
+        if not isinstance(contention, _Unset) and contention is not None:
+            if not isinstance(contention, bool):
+                raise TypeError(
+                    f"agent: report contention must be a bool, got {type(contention).__name__}"
+                )
+        if not isinstance(tasks, _Unset) and tasks is not None:
+            if not isinstance(tasks, (list, tuple)):
+                raise TypeError(
+                    f"agent: report tasks must be a list or tuple, got {type(tasks).__name__}"
+                )
+            if len(tasks) > _REPORT_MAX_TASKS:
+                raise ValueError(
+                    f"agent: report tasks has {len(tasks)} items, the cap is {_REPORT_MAX_TASKS}"
+                )
+            for task in tasks:
+                if not isinstance(task, dict):
+                    raise TypeError(
+                        f"agent: report tasks items must be dicts, got {type(task).__name__}"
+                    )
+                why = validate_status_task(task)
+                if why is not None:
+                    raise ValueError(f"agent: report tasks: {why}")
+                progress = task.get("progress")
+                if isinstance(progress, float) and not math.isfinite(progress):
+                    raise ValueError("agent: report tasks progress must be finite")
+                for key in ("name", "title", "eta"):
+                    text = task.get(key)
+                    if isinstance(text, str):
+                        try:
+                            text.encode("utf-8")
+                        except UnicodeEncodeError:
+                            raise ValueError(
+                                f"agent: report tasks {key} is not encodable as UTF-8"
+                            ) from None
+                if task["capability"] not in self._capabilities:
+                    raise ValueError(
+                        f'agent: report tasks capability "{task["capability"]}" is not registered'
+                    )
+        # Every field validated: apply them together, owning a deep copy of the caller's tasks.
+        if not isinstance(busy, _Unset):
+            self._reported.busy = busy
+        if not isinstance(msg, _Unset):
+            self._reported.msg = msg
+        if not isinstance(load, _Unset):
+            self._reported.load = load
+        if not isinstance(contention, _Unset):
+            self._reported.contention = contention
+        if not isinstance(tasks, _Unset):
+            self._reported.tasks = None if tasks is None else copy.deepcopy(list(tasks))
+        self._report_changed()
+
+    def report_work(self, name: str, *, running: int, queue: int) -> None:
+        """D-26: report the background work a registered capability accepted.
+
+        `running` adds to the library's own in-flight count and a value above zero makes the agent
+        `busy` (D-8); `queue` is the backlog the library never queues itself (D-7). The publish
+        follows `report`'s rules: a flip at once with its line, anything else coalesced with no line.
+        A rejected call changes nothing. Call on the agent's event loop; from a thread, use
+        `loop.call_soon_threadsafe`. Values are kept before `start()` and after `stop()`.
+        """
+        self._check_report_loop()
+        if not isinstance(name, str):
+            raise TypeError(f"agent: report_work name must be a str, got {type(name).__name__}")
+        for field_name, value in (("running", running), ("queue", queue)):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(
+                    f"agent: report_work {field_name} must be an int, got {type(value).__name__}"
+                )
+            if value < 0:
+                raise ValueError(f"agent: report_work {field_name} must be >= 0, got {value}")
+        if name not in self._capabilities:
+            raise ValueError(f'agent: report_work capability "{name}" is not registered')
+        self._work[name] = (running, queue)
+        self._report_changed()
+
+    @property
+    def disabled(self) -> bool:
+        """D-26, D-10: read-only, set by `enable`, and cleared by every start of this agent."""
+        return self._enabled_state is True
+
     # --- the lifecycle (D-9) ------------------------------------------------------
 
     async def start(self) -> None:
@@ -368,6 +535,7 @@ class ActioAgent:
         run = _Run(
             stopped=asyncio.Event(),
             config=config,
+            loop=asyncio.get_running_loop(),
             sync=sync,
             publisher=StatusPublisher(folders, sync, self._spawn),
         )
@@ -384,10 +552,15 @@ class ActioAgent:
                 folders.inbox,
             ):
                 await _make_dirs(folder)
+            was_disabled = self._enabled_state is True  # D-26: read before this start clears it
             self._enabled_state = None  # D-10: a `disabled` set by `enable` does not survive
             self._build_spec_now()  # a bad registration fails here, before anything lands in the tree
             await run.publisher.publish_spec(self._spec)
-            await self._set_status(run, "idle")  # status.json (step 3) plus its diarium event
+            if was_disabled:
+                self._emit(EnableEvent(enabled=True))  # D-26, D-10: the start re-enabled us
+            # D-8 as amended by D-26: a report before the start decides the first state, and the
+            # first status carries the reports and every registered capability.
+            await self._set_status(run, "busy" if self._reported_busy() else "idle")
             await self._reannounce_after_delay(
                 run, f"agent {self._id} is active"
             )  # then the announce
@@ -398,6 +571,8 @@ class ActioAgent:
                 ctx, _ReceiverHooks(self), watcher, self._spawn, custom_commands=self._commands
             )
             run.requestor = Requestor(ctx, _RequestorHooks(self), watcher, self._spawn)
+            if self._report_dirty:
+                self._report_changed()  # D-26: a report made during the start's awaits publishes now
             # Nuntium (D-17): every event schedules one debounced full scan; the first discovery of
             # the workflow (step 4) runs now, not after the debounce.
             run.nuntium = watcher.subscribe(folders.nuntium)
@@ -418,10 +593,10 @@ class ActioAgent:
         """Drops what a failed `start()` armed: no heartbeat, no nuntium loop, no watchers; `inactive`
         is published if `idle` was, so a half-started agent never looks alive (D-9)."""
         run.stopped.set()
-        for task in (run.heartbeat, run.nuntium_task, run.scan_task):
+        for task in (run.heartbeat, run.nuntium_task, run.scan_task, run.report_task):
             if task is not None:
                 task.cancel()
-        for task in (run.heartbeat, run.nuntium_task, run.scan_task):
+        for task in (run.heartbeat, run.nuntium_task, run.scan_task, run.report_task):
             if task is not None:
                 with contextlib.suppress(BaseException):
                     await asyncio.shield(task)
@@ -472,6 +647,14 @@ class ActioAgent:
             with contextlib.suppress(BaseException):
                 await asyncio.shield(run.scan_task)
             run.scan_task = None
+        if run.report_task is not None:
+            run.report_task.cancel()
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(run.report_task)
+            run.report_task = None
+        # D-26, D-10: the next start begins from fresh state, and a report from here on is kept for
+        # it; C1's `inactive` carries none of it (D-9, D-26).
+        self._clear_reports()
         # (2) The grace wait (D-9: only in-flight WORK): an inbound handler, or a D-25 attachments
         # callback — both under the one `stop_grace` deadline. The requestor is not stopped yet: a
         # handler may still issue a request and receive its response inside the grace, and the callback
@@ -619,17 +802,90 @@ class ActioAgent:
         if self._enabled_state is not None:
             self._spec["disabled"] = self._enabled_state
 
-    def _capability_status(self, run: _Run) -> list[CapabilityStatusEntry]:
-        receiver = run.receiver
-        if receiver is None:
-            return []
-        return [
-            {"name": entry.cap["name"], "running": entry.running, "queue": 0}
-            for entry in receiver._entries.values()
-        ]
+    def _reported_busy(self) -> bool:
+        """D-26: the reported busy, or any capability's reported running work (D-8 as amended)."""
+        if self._reported.busy:
+            return True
+        return any(running > 0 for running, _ in self._work.values())
+
+    def _report_changed(self) -> None:
+        """D-26: every valid call is a change; a flip publishes at once, the rest are coalesced."""
+        self._report_dirty = True
+        if not self._running():
+            return  # store only: the first status of the next start carries it
+        run = self._run
+        assert run is not None  # checked by `_running`
+        self._schedule_busy()  # D-8: a flip goes through the state change
+        self._arm_report_publish(run)
+
+    def _arm_report_publish(self, run: _Run) -> None:
+        """D-26: one publish per debounce window, as a run-owned `actio.report` task (D-9)."""
+        if run.report_task is not None and not run.report_task.done():
+            return
+        run.report_task = self._spawn(self._debounced_report(run), "actio.report")
+
+    async def _debounced_report(self, run: _Run) -> None:
+        """D-26: publish the latest reported fields with no diarium line; a failure keeps the values."""
+        await asyncio.sleep(run.config.report_debounce)
+        # D-26: the window is over; a change landing during the publish below must arm a new one.
+        run.report_task = None
+        if (
+            run is not self._run
+            or run.stopped.is_set()
+            or self._state == "inactive"
+            or not self._report_dirty
+        ):
+            return  # a stale run, a stopped agent, a C1 status, or a beat that already carried it
+        try:
+            await run.publisher.publish_status(self._status_for(run, self._state))
+        except Exception as err:
+            self._emit(LogEvent(message=f"report: {err}"))
+
+    def _clear_reports(self) -> None:
+        """D-26, D-10: a stop begins fresh; a call made after it is kept for the next start."""
+        self._reported = _Reported()
+        self._work.clear()
+        self._report_dirty = False
+
+    def _reported_fields(self) -> dict[str, Any]:
+        """D-26: the reported fields that are set; a cleared one is absent from the file."""
+        extra: dict[str, Any] = {}
+        reported = self._reported
+        if reported.msg is not None:
+            extra["msg"] = reported.msg
+        if reported.load is not None:
+            extra["load"] = reported.load
+        if reported.contention is not None:
+            extra["contention"] = reported.contention
+        if reported.tasks is not None:
+            extra["tasks"] = reported.tasks
+        return extra
+
+    def _capability_status(self, run: _Run, carries: bool) -> list[CapabilityStatusEntry]:
+        """D-26: one entry per registration, in registration order, from the start's first status."""
+        out: list[CapabilityStatusEntry] = []
+        for name in self._capabilities:
+            entry = run.receiver._entries.get(name) if run.receiver is not None else None
+            running = entry.running if entry is not None else 0
+            queue = 0
+            if carries:
+                work = self._work.get(name)
+                if work is not None:
+                    running += work[0]  # D-8 as amended: the handlers plus the reported work
+                    queue = work[1]  # D-7: the library never queues
+            out.append({"name": name, "running": running, "queue": queue})
+        return out
 
     def _status_for(self, run: _Run, state: StatusState) -> Status:
-        return build_status(self._id, state, self._now(), self._capability_status(run))
+        """D-26: the library's counters plus the reports, except `inactive` (D-9), which carries none."""
+        carries = state != "inactive"
+        doc: dict[str, Any] = dict(
+            build_status(self._id, state, self._now(), self._capability_status(run, carries))
+        )
+        if carries:
+            doc.update(self._reported_fields())
+            self._report_dirty = False  # this status spent the pending report
+        return cast(Status, doc)
 
     def _inbound_running(self, run: _Run) -> int:
         receiver = run.receiver
@@ -796,9 +1052,16 @@ class ActioAgent:
         run = self._run
         if run is None or run.stopped.is_set():
             return
+        changed = (self._enabled_state is True) != (not enabled)  # D-26: a real change only
         self._enabled_state = not enabled  # D-10: state of the run, not of the options
         self._build_spec_now()
-        await run.publisher.publish_spec(self._spec)
+        try:
+            await run.publisher.publish_spec(self._spec)
+        finally:
+            # D-26: the event is observational, and the spec is on disk when a listener sees it; the
+            # `finally` keeps it consistent with `disabled` even when that write fails.
+            if changed:
+                self._emit(EnableEvent(enabled=enabled))
         # The diarium `announce` line is the publisher's to write, with the file it belongs to (D-24).
         await self._reannounce_after_delay(
             run, f"agent {self._id} is {'enabled' if enabled else 'disabled'}"
@@ -906,14 +1169,16 @@ class ActioAgent:
         self._spawn(self._sync_busy(run), "actio.busy")
 
     async def _sync_busy(self, run: _Run) -> None:
-        """D-8: busy iff an inbound exchange (A1/A2/A3) or an outbound one (B2) is in flight."""
+        """D-8 as amended by D-26: busy iff an exchange is in flight or the reports say so."""
         if run is not self._run or run.stopped.is_set():
             return
         if self._state not in ("idle", "busy"):
             return  # inactive/error: no automatic transition
         requestor = run.requestor
         assert requestor is not None  # checked by the caller, `_schedule_busy`
-        busy = self._inbound_running(run) > 0 or len(requestor._exchanges) > 0
+        busy = (
+            self._inbound_running(run) > 0 or len(requestor._exchanges) > 0 or self._reported_busy()
+        )
         target: StatusState = "busy" if busy else "idle"
         if target != self._state:
             await self._set_status(run, target)

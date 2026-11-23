@@ -2,8 +2,9 @@
 
 Durations are **seconds** as `float`, as everywhere in asyncio, where `actio-ts` uses milliseconds. The
 three environment overrides for protocol timers are given in **seconds**, as every duration in the
-protocol is (*Timers and thresholds*); `ACTIO_DIR` is the protocol's own variable (*Implementation
-guidance*), and the rest of the names are as `actio-ts` reads them.
+protocol is (*Timers and thresholds*); the report debounce of D-26 is in seconds in the environment
+too. `ACTIO_DIR` is the protocol's own variable (*Implementation guidance*), and the rest of the names
+are as `actio-ts` reads them.
 Precedence: defaults < environment < keyword overrides. Bad values raise `ValueError` here, which
 `load_config` callers see at `start()` — a bad environment must not be silently ignored.
 """
@@ -22,6 +23,7 @@ ENV_SYNC: Final = "ACTIO_SYNC"
 ENV_HEARTBEAT: Final = "ACTIO_HEARTBEAT"
 ENV_CONFIRM_TIMEOUT: Final = "ACTIO_CONFIRM_TIMEOUT"
 ENV_CANCEL_WAIT: Final = "ACTIO_CANCEL_WAIT"
+ENV_REPORT_DEBOUNCE: Final = "ACTIO_REPORT_DEBOUNCE"
 
 DEFAULT_SYNC: Final = "none"
 DEFAULT_HEARTBEAT_INTERVAL: Final = 30.0
@@ -30,6 +32,7 @@ DEFAULT_CANCEL_WAIT_TIMEOUT: Final = 60.0
 DEFAULT_ANNOUNCE_DELAY: Final = 0.1
 DEFAULT_NUNTIUM_DEBOUNCE: Final = 1.0
 DEFAULT_STOP_GRACE: Final = 30.0
+DEFAULT_REPORT_DEBOUNCE: Final = 1.0
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
@@ -44,6 +47,7 @@ class ActioConfig:
     announce_delay: float = DEFAULT_ANNOUNCE_DELAY
     nuntium_debounce: float = DEFAULT_NUNTIUM_DEBOUNCE
     stop_grace: float = DEFAULT_STOP_GRACE
+    report_debounce: float = DEFAULT_REPORT_DEBOUNCE
     clock: Callable[[], float] = time.time
 
 
@@ -72,6 +76,7 @@ def load_config(
     announce_delay: float | None = None,
     nuntium_debounce: float | None = None,
     stop_grace: float | None = None,
+    report_debounce: float | None = None,
     clock: Callable[[], float] | None = None,
 ) -> ActioConfig:
     """The effective config: defaults < environment < overrides, validated."""
@@ -96,6 +101,11 @@ def load_config(
         if cancel_wait_timeout is not None
         else _env_seconds(source, ENV_CANCEL_WAIT)
     )
+    report = (
+        report_debounce
+        if report_debounce is not None
+        else _env_seconds(source, ENV_REPORT_DEBOUNCE)
+    )
 
     config = ActioConfig(
         root=root,
@@ -108,6 +118,7 @@ def load_config(
         if nuntium_debounce is not None
         else DEFAULT_NUNTIUM_DEBOUNCE,
         stop_grace=DEFAULT_STOP_GRACE if stop_grace is None else stop_grace,
+        report_debounce=DEFAULT_REPORT_DEBOUNCE if report is None else report,
         clock=clock if clock is not None else time.time,
     )
     _validate(config)
@@ -126,6 +137,7 @@ def _validate(config: ActioConfig) -> None:
         "announce_delay",
         "nuntium_debounce",
         "stop_grace",
+        "report_debounce",
     ):
         value: Any = getattr(config, name)
         # `bool` is an `int` in Python, and a duration of `True` is a mistake, not 1 second.

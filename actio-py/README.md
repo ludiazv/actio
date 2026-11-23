@@ -118,12 +118,14 @@ An agent started without a `config` calls it at `start()`, so a bad value raises
 | `ACTIO_HEARTBEAT` | seconds between status refreshes | 30 |
 | `ACTIO_CONFIRM_TIMEOUT` | seconds a receiver waits for a confirmation | 120 |
 | `ACTIO_CANCEL_WAIT` | seconds a requestor waits for the answer to its cancellation | 60 |
+| `ACTIO_REPORT_DEBOUNCE` | seconds over which activity reports are coalesced | 1 |
 | `ACTIO_MUTAGEN_BIN` | the `mutagen` binary for the `mutagen:` provider | `mutagen` |
 
 Durations are floats in **seconds**; the `<ms>` of the sync provider is the one value in
 milliseconds (an integer from 1 to 10 000, default 50). The `ActioConfig` fields that have no
 environment variable are `announce_delay` (0.1), `nuntium_debounce` (1) and `stop_grace` (30, how
-long `stop()` waits for running handlers).
+long `stop()` waits for running handlers). `report_debounce` (1) is the window in which activity
+reports from `report()` and `report_work()` are coalesced; its environment row is above.
 
 ---
 
@@ -140,7 +142,7 @@ The agent object (its constructor takes keyword arguments: `id`, `description`,
 | --- | --- |
 | `capability(spec, handler)` | register a capability; usable as a decorator. The handler must be `async def` |
 | `on_command(name, handler)` | register a command handler for your own commands (`stop`, `restart`, `enable` and `ping` are built in) |
-| `on_event(handler)` | observe `StatusEvent`, `AnnounceEvent`, `InreqEvent`, `OutreqEvent`, `LogEvent`, `IgnoredEvent`; the callback runs on the loop and must return quickly |
+| `on_event(handler)` | observe `StatusEvent`, `AnnounceEvent`, `EnableEvent`, `InreqEvent`, `OutreqEvent`, `LogEvent`, `IgnoredEvent`; the callback runs on the loop and must return quickly |
 | `start()` / `stop(force=...)` | the lifecycle; `stop` waits up to `stop_grace` for running handlers unless `force` |
 | `wait_stopped()` | return once the agent has stopped for good: `stop()`, a `stop` command, or a restart that fails to start (a successful restart does not end it; `fail` does not either) |
 | `async with ActioAgent(...) as agent:` | start and stop, including on an exception |
@@ -149,6 +151,9 @@ The agent object (its constructor takes keyword arguments: `id`, `description`,
 | `command(dst, name, params)` | send a command, returning its `rid`; commands are never answered |
 | `diarium()` / `log(message)` | read this agent's own protocol log, or append a `log` event to it |
 | `fail(message)` | report an unrecoverable error: `status.json` becomes `error` and the agent re-announces. The agent is not stopped: it stays in `error`, still running, until `stop()` |
+| `report(*, busy=..., msg=..., load=..., contention=..., tasks=...)` | hand the library the work it cannot see; see *Reporting activity* |
+| `report_work(name, *, running, queue)` | report a registered capability's background work |
+| `disabled` | read-only: whether the `enable` command disabled this run |
 
 Module functions: `load_config()`, `scan()`, `health()`, `check_params()`, `read_diarium()`.
 Exceptions: `ActioError` (a handler's refusal; `code` must be 1000 or more, a smaller one raises
@@ -192,6 +197,63 @@ lands in `outcome.attachments_error`, and the exchange confirms as usual. `outco
 lists the names the response carried. `copy_attachments_to(dir)` is a ready-made callback that
 copies each file to `<dir>/<rid>/<name>` and keeps the copies.
 
+### Reporting activity
+
+The library publishes `busy` and `idle` from the exchanges it carries. Only you know about the work
+it does not see — a worker pool, a queue you poll, a job started outside any request — and you hand
+that over with two synchronous calls. The library stays the only writer of `status.json`.
+
+```python
+agent.report(
+    busy=running > 0,
+    msg=f"{running}/{pool} workers, queue {queued}",
+    load=40,
+)
+agent.report_work("process", running=process_running, queue=process_queued)
+
+agent.on_event(
+    lambda e: control.set_paused(e.enabled is False) if isinstance(e, EnableEvent) else None
+)
+```
+
+- **`report(*, busy=..., msg=..., load=..., contention=..., tasks=...)`** — the state and the
+  optional `Status` fields. Each keyword has three states: omit it to leave the stored value,
+  pass a value to set it, pass `None` to clear it and remove the key from `status.json`. `busy`
+  has no clear: it stays `False` until you report `True` (passing `None` is a `TypeError`).
+  `msg=""` and `tasks=[]` are values, written as `""` and `[]`, not clears. The task list is
+  deep-copied, so later changes to yours change nothing published.
+- **`report_work(name, *, running, queue)`** — per registered capability: `running` adds to the
+  handlers already in flight for it in `capability_status`, `queue` is published as reported.
+- **What makes the agent `busy`** is an OR over four things: an inbound exchange running its
+  handler, an outbound one in flight, `busy=True` from you, or any capability reporting
+  `running > 0`. A reported `False` never makes an agent idle while an exchange is in flight.
+  A report made before `start()` can make the *first* published state `busy`, with a matching
+  diarium line and `StatusEvent`. The first status lists every registered capability.
+- **When it is written.** A busy/idle flip is written at once and puts a `status` line in the
+  diarium, as every state change does. Any other change is coalesced into **one** `status.json`
+  write per `report_debounce` (default 1 s), with no diarium line — a queue counter cannot flood
+  the log — and the heartbeat carries the latest values whatever the window is. In `error` the
+  fields are published but the state is not changed.
+- **A rejected call changes nothing**: every field is validated before any is applied. A wrong
+  type raises `TypeError`, a bad value `ValueError`. An unregistered capability, a negative or
+  non-integer count, a `load` outside `0…100` or not finite, a `tasks` item the status schema
+  refuses, more than 100 tasks and a `msg` longer than 1 000 characters are all rejected.
+- **Call it on the agent's event loop.** While the agent is live, `report` and `report_work` from
+  another thread raise `RuntimeError`; from a thread, use `loop.call_soon_threadsafe`. Before
+  `start()` and after `stop()` the calls only store values for the next start.
+- **`disabled`** — read-only: the flag the `enable` command sets for this run, cleared by every
+  start.
+- **`EnableEvent`** — `on_event` also sees that flag change: `EnableEvent(enabled=False)` after
+  `enable {"enabled": false}`, and `EnableEvent(enabled=True)` when a restart or a start clears a
+  disabled flag. It is emitted only on a real change, after the new `spec.json` is on disk (so a
+  listener reading the file sees the new `disabled`), and even if that write fails. Nothing reads
+  what the listener returns: the event is there to watch, not to steer, and it writes no diarium
+  line.
+- **Reports live until the next `stop()`.** `stop()` clears them at its first step, so a restart
+  begins from fresh state. The `inactive` status never shows a report — not even one made during
+  the grace wait — and such a late report is kept for the next start, as are reports made before
+  `start()`.
+
 ---
 
 ## Differences from `actio-ts`
@@ -201,6 +263,13 @@ we know of are listed here.
 
 - **Python-only API.** `wait_stopped()`, `async with` on the agent, and the decorator form of
   `capability` and `on_command`. `actio-ts` has only `start()` and `stop()` and plain calls.
+- **Report options are keywords.** `report(busy=…, msg=…)` omits an unchanged field and uses
+  `None` to clear one; `actio-ts` passes one object with omitted keys and `null` for a clear.
+  Python raises `TypeError` for a wrong type and `ValueError` for a bad value where `actio-ts`
+  throws `TypeError` and `RangeError`.
+- **Reports are loop-bound.** While the agent is live, `report` and `report_work` from another
+  thread raise `RuntimeError` and tell the caller to use `loop.call_soon_threadsafe`; `actio-ts`
+  is single-threaded and accepts any call site.
 - **asyncio, not Node.** Handlers must be `async def`. A cancellation reaches a handler as
   `ctx.cancelled` plus a task cancellation (`actio-ts`: `ctx.signal`, an `AbortSignal`). The same
   goes for `request(cancel=...)` (`signal` there) and `info.deadline` in the attachments callback
@@ -250,8 +319,9 @@ event and a diarium `log` line).
   SIGINT/SIGTERM.
 - A handler that ignores its cancellation is left running when the agent stops (after `stop_grace`
   and a 1 s bound), with one log line; it is the one thing that can outlive `stop()`.
-- No queueing: a request at `max_parallel` is answered 107, and `capability_status.queue` is
-  always 0. A cancellation you send is never `force`.
+- No queueing: a request at `max_parallel` is answered 107. `capability_status.queue` is what
+  the capability reported with `report_work`, and 0 when it never reported; it is not a queue
+  this library keeps. A cancellation you send is never `force`.
 - The security profile and encrypted envelopes are not implemented; an encrypted body is ignored
   with a reason.
 - Capability `pattern` keywords follow Python `re` (see above).

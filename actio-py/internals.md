@@ -12,7 +12,7 @@ All modules are private (`_*.py`) except the package `__init__`; `tests/test_api
 | --- | --- |
 | `__init__.py` | Re-exports the public API; nothing else. |
 | `__main__.py`, `_cli.py` | The `actio` command (`ls`, `diarium`, `call`, `cmd`, `broadcast`, `validate`, `--json`). Same output and exit codes as the TS CLI. `call`/`cmd` build a `Requestor` over a `_Vehicle` context (not an agent: no spec, status or announce). |
-| `_agent.py` | `ActioAgent`: registrations, lifecycle (start/stop/restart/fail/enable/ping), discovery view, busy/idle, event fan-out, task helper `_spawn`, the private `_Ctx` seam, `request()`/`command()` front doors, result check. |
+| `_agent.py` | `ActioAgent`: registrations, lifecycle (start/stop/restart/fail/enable/ping), discovery view, busy/idle, activity reports (D-26), event fan-out, task helper `_spawn`, the private `_Ctx` seam, `request()`/`command()` front doors, result check. |
 | `_receiver.py` | Lanes A (inbound requests) and D (commands): inbox loop, acceptance, handler task, response, confirmation wait, archive, receiver-side stop. |
 | `_requestor.py` | Lane B: one exchange task per request, items, destination watch, cancellation, confirmation, settlement, `on_attachments` callback. |
 | `_files.py` | The only module that touches the filesystem: `io_hop`, atomic writes, JSONL append, tree scan, containment checks, removals. Owns `dumps`/`loads`. |
@@ -21,7 +21,7 @@ All modules are private (`_*.py`) except the package `__init__`; `tests/test_api
 | `_status.py` | `StatusPublisher` (the only writer of own `spec.json`, `status.json`, announce file), `build_status`, `health`, `heartbeat`, `ACTIO_VERSION`. |
 | `_diarium.py` | Event builders, validated `append`, `read_diarium`. |
 | `_attachments.py` | Attachment items, the containment rule, `write_items`, `remove_names`, `copy_attachments_to`. Shared by both lanes. |
-| `_validate.py` | Schema validators over the bundled schemas, the one rejection-reason function, envelope kind by body key, header consistency, capability schemas, `check_params`. |
+| `_validate.py` | Schema validators over the bundled schemas, the one rejection-reason function, envelope kind by body key, header consistency, capability schemas, the status task-item check (D-26), `check_params`. |
 | `_spec_builder.py` | `build_spec`: the only place a `Spec` is born. Self-validates. |
 | `_config.py` | `ActioConfig` (durations in seconds, injectable `clock`), `load_config` (defaults < environment < keywords). |
 | `_sync.py` | Sync providers parsed from `ACTIO_SYNC`. |
@@ -34,16 +34,17 @@ Public entry points: `ActioAgent` (`_agent`), `load_config`/`ActioConfig` (`_con
 
 ## Runtime model
 
-- **One event loop.** An agent belongs to the loop it was started on and is not thread-safe. It installs no signal handler and starts no loop.
+- **One event loop.** An agent belongs to the loop it was started on and is not thread-safe. It installs no signal handler and starts no loop. While it is live, `report` and `report_work` refuse a call from any other thread with `RuntimeError` (and point at `loop.call_soon_threadsafe`); before `start()` and after `stop()` the same calls only store values, so synchronous setup code can report (D-26).
 - **Threads, and only these:**
   - `actio-io` pool (4 workers, `_files.py::io_hop`): every disk operation takes one hop here. A scan of the whole tree is one hop (`scan_tree`). Idle workers park and are the documented leftover (the pool is lazily created module state).
   - The watchdog observer thread (one per agent). It does nothing but `call_soon_threadsafe` into the loop; `Observer.join` runs on `actio-io`.
   - asyncio's default executor: only a *sync* `on_attachments` callback (`to_thread`), so user work never occupies a protocol worker. The user's own `to_thread` work shares it.
   - Optional `mutagen` subprocess (`asyncio.create_subprocess_exec`).
-- **Tasks.** Every long-lived task starts through `ActioAgent._spawn` (shape `Spawn`): strong reference kept, a crash becomes one `LogEvent`. Short-lived waiters inside the requestor are bare `create_task` marked `# fan-out`, cancelled and gathered in `finally`.
+- **Tasks.** Every long-lived task starts through `ActioAgent._spawn` (shape `Spawn`): strong reference kept, a crash becomes one `LogEvent`. Short-lived waiters inside the requestor are bare `create_task` marked `# fan-out`, cancelled and gathered in `finally`. The report debounce is one run-owned `actio.report` task per window (D-26): it is cancelled and awaited in stop step 1, so nothing of it survives `stop()`.
 - **The `_Run`.** Everything that exists only while started (publisher, watcher, receiver, requestor, heartbeat, nuntium and scan tasks, D-22 fail tasks, sync provider, `stopped` event) hangs off a `_Run` created by each `start`. Tasks capture their run and no-op if `run is not agent._run` or `run.stopped` is set. A restart builds a fresh run, publisher and latch.
+  Each run also holds the `loop` the reports must run on and the `report_task` of the current debounce window (D-26).
 - **Ownership.**
-  - `ActioAgent`: registrations (`_capabilities`, `_commands`; deep-copied), spec, `_state`, `_view` (callable peers) and `_discovered` (unfiltered specs), listeners.
+  - `ActioAgent`: registrations (`_capabilities`, `_commands`; deep-copied), spec, `_state`, `_view` (callable peers) and `_discovered` (unfiltered specs), listeners, and the agent's own activity reports (`_reported`, `_work`, `_report_dirty`, D-26). The reports are not on the `_Run`: they survive a failed start, and both a caller's stop and the stop inside a restart clear them (D-10, D-26).
   - `_Ctx`: the `AgentContext` seam handed to receiver and requestor (clock, id, folders, sync, spec, state, emit, diarium append). The agent itself is not the context, so none of that is public.
   - `Receiver`: `_exchanges` by rid, `_entries` (compiled checks + `running` count per capability), `_archived`, `_command_rids`, `_deferred`, change `_markers`, the command queue.
   - `Requestor`: `_exchanges` of `_Outbound` by rid.
@@ -59,17 +60,17 @@ Steps are serialised: `_lifecycle` chains each start/stop/restart step behind th
 **Start** (`_agent.py::_start_impl`):
 1. Load config (the keyword `config` or `load_config()`; a bad `ACTIO_*` value raises here), create the sync provider, build the `_Run`.
 2. Create root, `nuntium/`, `forum/`, own folder, `inbox/` (folder name is the id, D-1).
-3. Build and publish `spec.json` (a bad registration fails before anything lands in the tree).
-4. Publish `status.json` `idle` (plus the `status` diarium line).
+3. Build and publish `spec.json` (a bad registration fails before anything lands in the tree). If this start cleared a `disabled` flag, emit `EnableEvent(enabled=True)` once the spec write has succeeded (D-10, D-26).
+4. Publish `status.json` with `busy` when the stored reports say so and `idle` otherwise (plus a `status` diarium line with the same state). The status carries the stored reports and one entry per registered capability, even before the receiver exists (D-8, D-26).
 5. After `announce_delay`: `announce` diarium line, then `nuntium/<id>.n.json`.
-6. Open the watcher; build receiver and requestor; subscribe `nuntium/`; first scan immediately.
+6. Open the watcher; build receiver and requestor; if a report is still pending after the start's awaits, re-run the report change so it is published; subscribe `nuntium/`; first scan immediately (D-26).
 7. Start the heartbeat (interval measured from the end of the previous tick; each tick republishes status with live `capability_status`).
 8. `Receiver.start()` last: scans the inbox so pending envelopes are processed with everything armed (D-4).
 
-Any failure runs `_abort_start`: stop signal, cancel tasks, close watcher, `inactive` if `idle` was published, close the provider. `start()` is shielded; a cancelled caller aborts the start. A second `start()` while running raises `RuntimeError`.
+Any failure runs `_abort_start`: stop signal, cancel the heartbeat, nuntium, scan **and report** tasks, close watcher, `inactive` if `idle` was published, close the provider. The reports are kept: a failed start is not a stop (D-26). `start()` is shielded; a cancelled caller aborts the start. A second `start()` while running raises `RuntimeError`.
 
 **Stop** (`_stop_impl`, D-9), in order:
-1. A pending restart is cancelled first (D-10). Then `run.stopped` is set, `requestor.signal_stop()` tells running attachment callbacks their window is over, the pending scan is cancelled.
+1. A pending restart is cancelled first (D-10). Then `run.stopped` is set, `requestor.signal_stop()` tells running attachment callbacks their window is over, the pending scan and the debounced report task are cancelled and awaited. The reports are then cleared: the next start begins from fresh state, a report made from that point on (during the grace or after `stop()`) is kept for that start, and C1's `inactive` carries none of it, even a late one (D-9, D-10, D-26).
 2. Grace: unless `force`, poll (20 ms) until no inbound handler and no attachments callback runs, at most `stop_grace` (30 s).
 3. `Receiver.stop`: one bound, `HANDLER_CANCEL_WAIT` (1 s), shared by two waits: cancelled handlers, then the confirmations of exchanges this stop answered (polled at 50 ms floor). Accepted-unanswered requests get a code-300 response; every answered exchange is archived; the watcher closes (join bounded at 5 s).
 4. `Requestor.stop`: from its top, new `request()`/`command()` calls refuse with `ActioCallError("the agent is stopping")`; each outstanding exchange settles `abandoned` (its `outreq` line is on disk before step 6), then the exchange tasks are cancelled.
@@ -78,11 +79,11 @@ Any failure runs `_abort_start`: stop signal, cancel tasks, close watcher, `inac
 
 Each step's `Exception` is one `LogEvent` and the rest still run; only a caller's cancellation propagates.
 
-**Restart** (D-10): the receiver archives the command, then a restart task runs the same stop step, sleeps `min(delay, 60)`, and starts again on the same object. A caller's `stop()` at any phase wins (`_stop_wanted`).
+**Restart** (D-10): the receiver archives the command, then a restart task runs the same stop step, sleeps `min(delay, 60)`, and starts again on the same object. The reports do not survive the stop inside the restart, so the fresh run begins from fresh state (D-26). A caller's `stop()` at any phase wins (`_stop_wanted`).
 
 **Fail** (`fail(message)`): status `error`, then an announce. There is no recovery and the run is not torn down: the heartbeat keeps publishing `error`, and busy/idle transitions stop. Own-inbox or `nuntium/` loss calls it (D-22).
 
-**Enable** (`enable` command): `disabled` is rewritten in the built spec, spec republished, re-announced. `ping`: fresh `datetime` in spec and status, `status` line, re-announce.
+**Enable** (`enable` command, D-10): `disabled` is rewritten in the built spec, spec republished, re-announced. D-26 adds one `EnableEvent` when the flag really changed, emitted after the spec write (in a `finally`, so it and `disabled` still agree if that write fails), before the re-announce. A start that cleared a disabled flag emits `EnableEvent(True)` as described above; a repeated `enable` with the same value emits nothing. The event is observational: no listener can veto or delay the command, and it writes no diarium line. `ping`: fresh `datetime` in spec and status, `status` line, re-announce.
 
 ## Exchanges
 
@@ -130,9 +131,9 @@ Numbering is the project's; source comments cite these ids. (D-14, encrypted bod
 
 **D-6 Requestor timeout.** `timeout > 0`: at expiry send B4, wait up to `cancel_wait_timeout`, then abandon. `timeout == 0`: wait for the answer or a `cancel` event. A cancelled caller task does not stop the exchange: it ends in the background (B4, then settle) with the same subscription.
 
-**D-7 Optional acceptance checks.** 105, 106, 107, 108 are implemented; 104 is not implemented, so any well-formed `actio_version` (`<major>.<minor>`) passes the schema and is served; only a malformed one fails the schema and is ignored. 106 is judged against the *unfiltered* discovered spec, so a peer we would not call is still recognised; with no spec known it passes. 107 refuses rather than queues. The protocol imposes no order on the checks; the first failure found is answered, in the order of the A0 row above (109 sits before 106-108; `actio-ts` checks it last, so a request failing both gets different codes).
+**D-7 Optional acceptance checks.** 105, 106, 107, 108 are implemented; 104 is not implemented, so any well-formed `actio_version` (`<major>.<minor>`) passes the schema and is served; only a malformed one fails the schema and is ignored. 106 is judged against the *unfiltered* discovered spec, so a peer we would not call is still recognised; with no spec known it passes. 107 refuses rather than queues; `capability_status.queue` is the backlog the capability reported (D-26), and `0` when it never reported. The protocol imposes no order on the checks; the first failure found is answered, in the order of the A0 row above (109 sits before 106-108; `actio-ts` checks it last, so a request failing both gets different codes).
 
-**D-8 Busy/idle.** Busy while any inbound handler runs or any outbound exchange is in the table. Every state change schedules a re-evaluation as its own task (`_sync_busy`); no transition out of `inactive`/`error`.
+**D-8 Busy/idle, as amended by D-26.** Busy while any inbound handler runs, any outbound exchange is in the table, the agent reported `busy=True`, or any capability reported `running > 0` — the four conditions are ORed, so a reported `False` never forces `idle` during an exchange. Every state change, and every valid report, schedules a re-evaluation as its own task (`_sync_busy`); no transition out of `inactive`/`error`. A report made before `start()` can make the *first* status `busy`; the file, its diarium line and its `StatusEvent` all say `busy`, because `_state` is the published state.
 
 **D-9 Stop order and bounds.** See Lifecycle. Deliberate choices: a `stop` during `start` leaves nothing armed; only in-flight inbound work and attachment callbacks hold the grace (outbound exchanges do not); every step is owed even if an earlier one fails; from the requestor's stop (step 4) on, new `request()` and `command()` calls are refused with `ActioCallError("the agent is stopping")` before anything is written or spawned (the alignment with `actio-ts`; the grace still lets a handler issue a request); an answered exchange waits for its caller's confirmation inside the receiver's 1 s bound so the caller can read the answer before the archive deletes it; a handler that outlives the bound is left running with one log line, the one thing that may stay armed after `stop()`.
 
@@ -165,6 +166,18 @@ Numbering is the project's; source comments cite these ids. (D-14, encrypted bod
 **D-24 Announce order.** Every announcement (start, `enable`, `ping`, `fail`, stop) goes through `StatusPublisher.announce`: the `announce` line (`event_data: null`), then `nuntium/<id>.n.json`. The CLI `broadcast` writes no line.
 
 **D-25 Attachments.** Items in, paths out. An item is a local path, `Attachment(name, bytes)` or `Attachment(name, callable returning bytes)` (sync or async, called once). Names are unique within an exchange and pass the containment rule (no `..`, `.` or empty segment, no backslash, no NUL; stricter than the schema, which forbids only a leading `/`); a violation, a path that is not a regular file, a failing generator or a caller cancellation refuses the call with `ValueError` before the envelope and removes what was written. At acceptance each listed request attachment must resolve (symlinks followed) to a regular file inside `forum`, else 109 and the handler is not called. The `on_attachments` callback runs between the response and the confirmation, with a `deadline` event set 15 s before the receiver's confirmation timeout (a warning) and at stop; a failure lands in `outcome.attachments_error` and the exchange confirms as usual. Duplicate names are refused; a response attachment stays valid until the confirmation. A callback still running past the grace is abandoned and its late return ignored. The layout `forum/<rid>.req/` and `forum/<rid>.res/` is the protocol's recommendation, taken as this tree's own (the protocol's lifecycle table says only "in `forum`"); with it every name is unique and each owner removes the folder it created.
+
+**D-26, agent activity reports.** What an agent knows about work the protocol cannot see: its own busy flag, the optional `status.json` fields, and one running/queue pair per capability. The values are only inputs to the status the library builds; no report writes a file, so the library stays the only writer of `status.json`.
+
+- *API.* `report(*, busy, msg, load, contention, tasks)`, `report_work(name, *, running, queue)` and the read-only `disabled` property. Every `report` keyword is keyword-only; `report_work`'s `name` is positional, its counts keyword-only. All three states exist: omit a keyword to leave the stored value, pass a value to set it, pass `None` to clear it (the key leaves `status.json`). `busy` has no clear — `None` is a `TypeError` — and is `False` until reported. `msg=''` and `tasks=[]` are values, written as `''` and `[]`, not clears. Both methods are plain functions, not coroutines: they store and then schedule. `report()` with no keyword is valid and still counts as a change.
+- *Validate, then apply.* Every given field is checked in parameter order before any of them is applied; a rejection changes nothing. `TypeError` is a wrong type: a non-`bool` `busy`, a non-`str` `msg`, a `bool` or non-number `load`, a non-`bool` `contention`, `tasks` that is not a list or tuple, an item that is not a dict, `report_work`'s non-`str` name, and a `bool` or non-`int` count. `ValueError` is a bad value: a `msg` over `_REPORT_MAX_MSG` (1 000 code points) or not encodable as UTF-8, a non-finite `load` outside 0–100, over `_REPORT_MAX_TASKS` (100) tasks, a task the status schema item rule refuses, a non-finite task `progress`, a task `name`/`title`/`eta` not encodable as UTF-8, a task `capability` or a `report_work` name that is not registered, or a negative count. The task rule is `validate_status_task`'s `$ref` to `status.schema.json#/properties/tasks/items` on the shared registry, never a hand-written copy; its one-line reason comes from `reason()` and does not quote the value. Python's `bool`-is-an-`int`, JSON's `NaN`/`Inf` and lone surrogates are refused explicitly, because the schema cannot catch them here. The stored tasks are a deep copy of the caller's list, so later mutation of it changes nothing published.
+- *Loop rule.* `_check_report_loop` runs while the agent is live, before anything is stored: another loop or no running loop raises `RuntimeError` naming `loop.call_soon_threadsafe`. Not live, there is no check — a synchronous caller may report before `start()` or after `stop()`, and the values are stored for the next start. No lock is added: everything runs on the agent's one loop, so that check is enough.
+- *Busy and `capability_status`.* `_reported_busy()` is the reported busy or any reported `running > 0`; `_sync_busy` ORs it with the inbound and outbound counts and never leaves `inactive`/`error` (D-8). `_capability_status` iterates the registrations in registration order, so the first status lists every capability even when the receiver does not exist yet: `running` is the receiver's own count (0 before it exists) plus the reported running, and `queue` is the reported queue, 0 when never reported (D-7).
+- *Publishing.* Every valid call sets `_report_dirty`; when not live it stores only, otherwise it schedules `_sync_busy` and arms one run-owned `actio.report` task. A busy/idle flip goes through `_sync_busy`/`_set_status` at once, with its diarium `status` line and `StatusEvent` (D-8). Every other change waits out `report_debounce`: `_debounced_report` sleeps, clears `run.report_task` so a change arriving during the write arms a fresh window, skips a stale run, a stopped run, `inactive` and a spent flag, and publishes through `_status_for` with **no** diarium line. There is no equality check: a repeated call is still a change. The status build spends the pending flag, so a heartbeat or `ping` carrying the values leaves a later debounced task nothing to publish; a failed write is one `report: <err>` `LogEvent`, the values stay stored and the next publish carries them. The publish also runs in `error` (the state stays `error`; no line), never out of it.
+- *`inactive` carries no report.* A status built for `inactive` adds no reported field and no reported counts, and does not spend the pending flag. This holds for every report, including one made during the grace wait: C1 shows the library's own counters only, and the late report is kept for the next start's first status (D-9).
+- *Lifecycle.* Reports made before `start()` are used by the first status, which may be `busy`; a report landing during the start's awaits is re-checked after the engines exist. Stop step 1 cancels and awaits the report task and clears the reports, so a caller's stop and the stop inside a restart both begin fresh (D-10); a failed start cancels the task but keeps the reports. A call made during the grace or after `stop()` belongs to the next start.
+- *Enabled state.* `disabled` reads `_enabled_state`; `EnableEvent(enabled)` is emitted only when the flag really changed, after the spec is on disk, in a `finally` so the event and `disabled` agree even if that write failed, and before the re-announce. A start that cleared a disabled flag — a restart command or a caller's `stop()`/`start()` — emits `EnableEvent(True)` after its spec write; a repeated `enable` emits nothing. The event is observational and writes no diarium line.
+- *Configuration.* `ActioConfig.report_debounce` defaults to 1.0 seconds and can be set by `ACTIO_REPORT_DEBOUNCE` (seconds) or a keyword; precedence is defaults < environment < keywords, and the same duration validation rejects a non-positive or non-finite value at `load_config()`.
 
 ### Protocol interpretations
 
@@ -205,7 +218,7 @@ Layers (`tests/`, `unittest` only):
 | Layer | Files | Purpose |
 | --- | --- | --- |
 | unit | `test_<module>.py` | One module with fakes (fake context and clock for the receiver; the publisher driven directly). May import private modules. |
-| agent | `test_agent.py` | A live `ActioAgent` on a real watcher and temp tree: lifecycle, heartbeat, seams. |
+| agent | `test_agent.py`, `test_report.py` | A live `ActioAgent` on a real watcher and temp tree: lifecycle, heartbeat, seams; the reported activity, its publishing and the enabled state (D-26). |
 | e2e | `test_e2e.py` | Two live agents in one tree, public API only; asserts file order in the inbox, empty inbox after archive, valid diarium lines, attachments cleaned. |
 | example, cli | `test_example.py`, `test_cli.py` | The echo agent as a child process; the CLI in-process. |
 | vectors | `test_vectors.py`, `../actio-common/vectors/<kind>/{valid,invalid}` | The shared schema vectors for the ten kinds; every reason is one line, at most 200 characters, quotes no value. |
@@ -226,7 +239,7 @@ uv run python -X dev -W error -m unittest discover -s tests -p 'test_receiver.py
 - Roots are `helpers.actio_tree()` temp folders, entered with `enterContext` so the stop's last writes land before cleanup. Tests never touch `$HOME/.actio`.
 - Every wait is bounded and named: `helpers.until(what, predicate, bound)` and `helpers.bounded(waiter, bound, what)`. A test that can hang must fail inside its bound, not at the runner's.
 - Timeouts are generous: watchdog latency varies and the suite runs many copies in parallel. Inject a fake `clock` only where the test is about time; e2e uses the real one.
-- Assert file appearance order with `InboxRecorder` (inotify, Linux only), never by polling; assert disappearances on disk.
+- Assert file appearance order with `InboxRecorder` (inotify, Linux only), never by polling; count publishes of `status.json` with `MovedToCounter` (inotify on `IN_MOVED_TO`), never by mtime — whole-second `datetime`s and coarse mtimes race. Assert disappearances on disk.
 - Assert protocol outcomes: files, `final_status`, codes, reason strings that D-15 defines, kind words. Interop compares fields, never byte-for-byte trees (key order is not protocol).
 - Do not test implementation details the code may change: task names, internal tables (`_exchanges`, `_markers`), number of thread hops, which pool ran a call, wording of non-protocol log messages, relative order of independent events.
 - A new behaviour that touches a rule in this file gets a test at the lowest layer that can fail for it; ordering rules (line before file, items before envelope) get an agent or e2e test.
@@ -243,7 +256,7 @@ uv run python -X dev -W error -m unittest discover -s tests -p 'test_receiver.py
 
 - Security profile: no signing, encryption, `issuer_sign`; `security_posture` other than `trusted` makes a peer not callable; `signature` is always `null`; codes 200-299 are never produced; zero-trust issuer rules are unreachable.
 - Encrypted (base64) bodies are ignored with a reason; none are produced (D-14).
-- Acceptance code 104 is not implemented; no queueing at `max_parallel` (107 refuses; `capability_status.queue` is always 0).
+- Acceptance code 104 is not implemented; no queueing at `max_parallel` (107 refuses). `capability_status.queue` is the backlog the capability reported with `report_work` (D-26), and `0` when it never reported; it is not a queue this library keeps.
 - The requestor's cancellation is always `force: false`.
 - Transports other than the folder tree; no daemon, no signal handling (the example does that).
 - Capability `pattern` keywords are evaluated by Python `re`, not JavaScript regex.

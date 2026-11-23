@@ -128,6 +128,14 @@ class AnnounceEvent:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
+class EnableEvent:
+    """D-26, D-10: an observational notice that `enable` changed the disabled state. Emitted after the
+    spec is on disk; the agent cannot veto or delay the command."""
+
+    enabled: bool
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class InreqEvent:
     rid: Rid
     final_status: InreqFinalStatus
@@ -150,7 +158,9 @@ class IgnoredEvent:
     reason: str
 
 
-ActioEvent = StatusEvent | AnnounceEvent | InreqEvent | OutreqEvent | LogEvent | IgnoredEvent
+ActioEvent = (
+    StatusEvent | AnnounceEvent | EnableEvent | InreqEvent | OutreqEvent | LogEvent | IgnoredEvent
+)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)

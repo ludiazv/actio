@@ -302,3 +302,82 @@ class InboxRecorder:
                     out.append(kind)
                     break
         return out
+
+
+class MovedToCounter:
+    """Counts the publishes of one file by `IN_MOVED_TO`, the atomic rename's event.
+
+    It counts every event for the name, not just the first: mtime comparisons race (whole-second
+    `datetime`s and coarse mtimes) under a burst of publishes.
+    """
+
+    def __init__(self, folder: Path, name: str) -> None:
+        self._folder = folder
+        self._name = name
+        self._count = 0
+        self._buf = b""
+        self._lock = threading.Lock()
+        self._fd: int | None = None
+        self._wfd: int | None = None
+        self._rfd: int | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        fd = _inotify_init()
+        os.set_blocking(fd, False)
+        _inotify_add_watch(fd, str(self._folder), _IN_MOVED_TO)
+        r, w = os.pipe()
+        os.set_blocking(r, False)
+        self._fd, self._wfd, self._rfd = fd, w, r
+        self._thread = threading.Thread(target=self._run, args=(fd, r), name="e2e.moved-counter")
+        self._thread.start()
+
+    def _run(self, fd: int, wake_r: int) -> None:
+        import select
+
+        while True:
+            ready, _, _ = select.select([fd, wake_r], [], [])
+            if wake_r in ready:
+                os.read(wake_r, 1)
+                break
+            if fd in ready:
+                self._drain(fd)
+        self._drain(fd)  # the last events before the fd closes
+
+    def _drain(self, fd: int) -> None:
+        while True:
+            try:
+                data = os.read(fd, 65536)
+            except BlockingIOError:
+                break
+            self._buf += data
+            while len(self._buf) >= 16:
+                _, mask, _, name_len = struct.unpack_from("iIII", self._buf, 0)
+                total = 16 + name_len
+                if len(self._buf) < total:
+                    break  # a partial event: the rest arrives with the next read
+                name = self._buf[16:total].rstrip(b"\0").decode("utf-8")
+                self._buf = self._buf[total:]
+                if mask & _IN_MOVED_TO and name == self._name:
+                    with self._lock:
+                        self._count += 1
+
+    async def stop(self) -> None:
+        if self._wfd is not None:
+            os.write(self._wfd, b"\x00")
+            self._wfd = None
+        thread, self._thread = self._thread, None
+        if thread is not None:
+            await asyncio.to_thread(thread.join, 5.0)
+            if thread.is_alive():
+                raise AssertionError("the moved-to counter did not stop within 5 s")
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
+        if self._rfd is not None:
+            os.close(self._rfd)
+            self._rfd = None
+
+    def count(self) -> int:
+        with self._lock:
+            return self._count
