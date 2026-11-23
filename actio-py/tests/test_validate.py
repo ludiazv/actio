@@ -29,6 +29,7 @@ from actio._validate import (
     schema,
     unique_capability_names,
     validate,
+    validate_status_task,
 )
 
 RID = "01J4ZZ" + "0" * 18 + "AB"
@@ -347,6 +348,25 @@ class CommonConstraintThroughRefTest(unittest.TestCase):
         for kind in kinds:
             self.assertEqual(schema(kind)["$id"], f"{kind}.schema.json")
         self.assertIs(schema("spec"), schema("spec"))
+
+
+class StatusTaskTest(unittest.TestCase):
+    def test_the_schemas_own_task_item_rule_gives_one_line_reasons(self) -> None:
+        """D-26: the item rule comes from a `$ref` on the shared registry, never a hand-written copy."""
+        self.assertIsNone(validate_status_task({"capability": "x", "status": "running"}))
+        cases = (
+            {"status": "running"},
+            {"capability": "x", "status": "bogus"},
+            {"capability": "x", "status": "running", "note": "SECRET"},
+            {"capability": "x", "status": "running", "eta": "1:00"},
+        )
+        for item in cases:
+            with self.subTest(item=item):
+                why = validate_status_task(item)
+                self.assertIsInstance(why, str)
+                assert why is not None
+                self.assertEqual(len(why.splitlines()), 1)
+                self.assertNotIn("SECRET", why)
 
 
 if __name__ == "__main__":

@@ -17,8 +17,10 @@ from actio._config import (
     DEFAULT_CONFIRM_TIMEOUT,
     DEFAULT_HEARTBEAT_INTERVAL,
     DEFAULT_NUNTIUM_DEBOUNCE,
+    DEFAULT_REPORT_DEBOUNCE,
     DEFAULT_STOP_GRACE,
     DEFAULT_SYNC,
+    ENV_REPORT_DEBOUNCE,
     ActioConfig,
     load_config,
 )
@@ -36,6 +38,8 @@ class DefaultsTest(unittest.TestCase):
         self.assertEqual(config.announce_delay, DEFAULT_ANNOUNCE_DELAY)
         self.assertEqual(config.nuntium_debounce, DEFAULT_NUNTIUM_DEBOUNCE)
         self.assertEqual(config.stop_grace, DEFAULT_STOP_GRACE)
+        self.assertEqual(config.report_debounce, DEFAULT_REPORT_DEBOUNCE)
+        self.assertEqual(config.report_debounce, 1.0)
         self.assertIs(config.clock, time.time)
 
     def test_the_root_default_is_home(self) -> None:
@@ -85,6 +89,20 @@ class EnvironmentTest(unittest.TestCase):
         )
         self.assertEqual(config.root, "/override")
         self.assertEqual(config.heartbeat_interval, 1.5)
+
+    def test_the_report_debounce_is_a_duration_in_seconds(self) -> None:
+        """D-26: the environment value is seconds, a bad one is an error, the keyword wins."""
+        self.assertEqual(
+            load_config(env={ENV_REPORT_DEBOUNCE: "0.25"}, root="/tmp/.actio").report_debounce,
+            0.25,
+        )
+        for value in ("abc", "0", "-1"):
+            with self.assertRaises(ValueError, msg=value):
+                load_config(env={ENV_REPORT_DEBOUNCE: value})
+        self.assertEqual(
+            load_config(env={ENV_REPORT_DEBOUNCE: "0.25"}, report_debounce=2.0).report_debounce,
+            2.0,
+        )
 
     def test_the_clock_is_the_seam_a_test_injects(self) -> None:
         ticks = iter([1000.0, 1001.0])

@@ -45,6 +45,7 @@ REQUIRED = (
     "ActioEvent",
     "StatusEvent",
     "AnnounceEvent",
+    "EnableEvent",
     "InreqEvent",
     "OutreqEvent",
     "LogEvent",
@@ -88,6 +89,8 @@ AGENT_METHODS = (
     "fail",
     "diarium",
     "log",
+    "report",
+    "report_work",
 )
 
 
@@ -192,6 +195,26 @@ class AgentSurfaceTest(unittest.TestCase):
         self.assertEqual(parameters_of(actio.ActioAgent.on_event), ["handler"])
         self.assertEqual(parameters_of(actio.ActioAgent.fail), ["message"])
 
+    def test_the_report_signatures_and_the_disabled_property(self) -> None:
+        """D-26: the new API is keyword-only where the table says it is, and it stores instead of awaiting."""
+        self.assertEqual(
+            parameters_of(actio.ActioAgent.report), ["busy", "msg", "load", "contention", "tasks"]
+        )
+        self.assertEqual(
+            positional(actio.ActioAgent.report),
+            [],
+        )
+        self.assertEqual(
+            keyword_only(actio.ActioAgent.report),
+            {"busy", "msg", "load", "contention", "tasks"},
+        )
+        self.assertEqual(parameters_of(actio.ActioAgent.report_work), ["name", "running", "queue"])
+        self.assertEqual(positional(actio.ActioAgent.report_work), ["name"])
+        self.assertEqual(keyword_only(actio.ActioAgent.report_work), {"running", "queue"})
+        for name in ("report", "report_work"):
+            self.assertFalse(inspect.iscoroutinefunction(getattr(actio.ActioAgent, name)), name)
+        self.assertIsInstance(actio.ActioAgent.disabled, property)
+
     def test_the_agent_subclasses_nothing_and_exports_no_seam(self) -> None:
         """The seam the engines use is a private object, not a base class.
 
@@ -277,10 +300,26 @@ class FunctionSurfaceTest(unittest.TestCase):
                 "announce_delay",
                 "nuntium_debounce",
                 "stop_grace",
+                "report_debounce",
                 "clock",
             },
         )
         self.assertEqual(keyword_only(actio.load_config), names)
+        self.assertEqual(
+            [f.name for f in dataclasses.fields(actio.ActioConfig)],
+            [
+                "root",
+                "sync",
+                "heartbeat_interval",
+                "confirm_timeout",
+                "cancel_wait_timeout",
+                "announce_delay",
+                "nuntium_debounce",
+                "stop_grace",
+                "report_debounce",
+                "clock",
+            ],
+        )
 
 
 class ShapeTest(unittest.TestCase):
@@ -325,6 +364,7 @@ class ShapeTest(unittest.TestCase):
         expected = {
             actio.StatusEvent: ["state"],
             actio.AnnounceEvent: ["text"],
+            actio.EnableEvent: ["enabled"],
             actio.InreqEvent: ["rid", "final_status"],
             actio.OutreqEvent: ["rid", "final_status"],
             actio.LogEvent: ["message"],
