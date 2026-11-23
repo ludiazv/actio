@@ -102,10 +102,11 @@ func holdCap() Capability {
 // holdInbound registers `hold` on solo, starts a peer and then solo, and holds one inbound exchange
 // on solo: one handler in A1, and no outbound exchange of solo's own, so the idle→busy flip publishes
 // the counters. The exchange stays in flight until the returned release is called; the outcome
-// arrives on the returned channel.
-func holdInbound(t *testing.T, root string, solo *Agent) (release func(), outcome <-chan Outcome) {
+// arrives on the returned channel, which a test that stops solo during the exchange must read after
+// stopping the peer: the stop archives the exchange, so the peer's response can be gone.
+func holdInbound(t *testing.T, root string, solo *Agent) (peer *Agent, release func(), outcome <-chan Outcome) {
 	t.Helper()
-	peer := newTestAgent(t, root, "peer", nil)
+	peer = newTestAgent(t, root, "peer", nil)
 	if err := peer.Start(startCtx(t)); err != nil {
 		t.Fatalf("Start(peer): %v", err)
 	}
@@ -144,7 +145,7 @@ func holdInbound(t *testing.T, root string, solo *Agent) (release func(), outcom
 	var once sync.Once
 	release = func() { once.Do(func() { close(letGo) }) }
 	t.Cleanup(release) // runs before the agents' own stop: the exchange must settle first
-	return release, out
+	return peer, release, out
 }
 
 // releaseAndWait releases a held handler and waits for its exchange to finish.
@@ -336,7 +337,7 @@ func TestAgentReport02ReportedFalseNeverForcesIdle(t *testing.T) {
 	root := t.TempDir()
 	a := newTestAgent(t, root, "solo", reportTimers(time.Hour, reportDebounce))
 	events := recordStatusEvents(a)
-	release, outcome := holdInbound(t, root, a)
+	_, release, outcome := holdInbound(t, root, a)
 	waitFor(t, reportBound, "the held exchange to be busy", func() bool { return statusState(t, root, "solo") == "busy" })
 	wantCounts(t, root, "solo", "hold", 1, 0)
 	if err := a.Report(WithBusy(false)); err != nil {
@@ -358,7 +359,7 @@ func TestAgentReport03ReportWorkAddsToTheCounts(t *testing.T) {
 	root := t.TempDir()
 	a := newTestAgent(t, root, "solo", reportTimers(time.Hour, reportDebounce))
 	events := recordStatusEvents(a)
-	release, outcome := holdInbound(t, root, a)
+	_, release, outcome := holdInbound(t, root, a)
 	waitFor(t, reportBound, "the held exchange to be busy", func() bool { return statusState(t, root, "solo") == "busy" })
 	wantCounts(t, root, "solo", "hold", 1, 0)
 	if err := a.ReportWork("hold", 2, 3); err != nil { // two accepted jobs, plus the handler in A1
@@ -732,34 +733,7 @@ func TestAgentReport09GraceWaitStaysOutOfInactive(t *testing.T) {
 		o.Config.ReportDebounce = reportDebounce
 		o.Config.StopGrace = 5 * time.Second
 	})
-	// The exchange is the agent's own self-call: a peer's request would lose its response when the
-	// stop archives the exchange before the peer reads it, and this test is about the reports.
-	entered := make(chan struct{})
-	letGo := make(chan struct{})
-	if err := a.Capability(holdCap(), func(ctx context.Context, params json.RawMessage, call *CallContext) (any, error) {
-		close(entered)
-		select {
-		case <-letGo:
-		case <-ctx.Done():
-		}
-		return map[string]any{}, nil
-	}); err != nil {
-		t.Fatalf("Capability(hold): %v", err)
-	}
-	if err := a.Start(startCtx(t)); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	callDone := make(chan struct{})
-	go func() {
-		defer close(callDone)
-		// The stop abandons this exchange at the requestor: its outcome is the stop's business.
-		_, _ = a.Request(ctxN(60*time.Second), a.cur().id, "hold", map[string]any{}, RequestOptions{Timeout: 0})
-	}()
-	select {
-	case <-entered:
-	case <-time.After(reportBound):
-		t.Fatalf("the held handler never started within %s", reportBound)
-	}
+	peer, release, outcome := holdInbound(t, root, a)
 	stopped := make(chan error, 1)
 	go func() { stopped <- a.Stop(ctxN(60*time.Second), StopOptions{}) }()
 	// The receiver's stop begins by unsubscribing the inbox, which is after step 1's clear: the
@@ -772,7 +746,7 @@ func TestAgentReport09GraceWaitStaysOutOfInactive(t *testing.T) {
 	if err := a.ReportWork("hold", 2, 5); err != nil {
 		t.Fatalf("ReportWork during the stop: %v", err)
 	}
-	close(letGo)
+	release()
 	select {
 	case err := <-stopped:
 		if err != nil {
@@ -781,10 +755,15 @@ func TestAgentReport09GraceWaitStaysOutOfInactive(t *testing.T) {
 	case <-time.After(reportBound):
 		t.Fatalf("Stop did not return within %s", reportBound)
 	}
+	// The stop archived the exchange, so the peer may have lost its response: stopping the peer's
+	// requestor is what ends the call, and its final status is the stop's business, not this test's.
+	if err := peer.Stop(startCtx(t), StopOptions{Force: true}); err != nil {
+		t.Fatalf("Stop(peer): %v", err)
+	}
 	select {
-	case <-callDone:
+	case <-outcome:
 	case <-time.After(reportBound):
-		t.Fatalf("the abandoned self-call did not return within %s", reportBound)
+		t.Fatalf("the peer's call did not return within %s", reportBound)
 	}
 	stoppedStatus := readStatus(t, root, "solo")
 	if stoppedStatus.Status != StatusInactive {
