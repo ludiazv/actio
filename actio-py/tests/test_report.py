@@ -435,6 +435,27 @@ class ReportTest(ActioTestCase):
             self.assertEqual(counter.count(), 1)
             self.assertEqual(counts(doc(status_path(root)), "echo"), {"running": 0, "queue": 5})
 
+    async def test_05_a_change_during_a_publish_arms_a_new_window(self) -> None:
+        """D-26: a report landing during a publish gets the next window, not the next heartbeat."""
+        REPUBLISH_BOUND = DEBOUNCE + 0.3 + 2.0  # the window, the write's delay, and a margin
+        async with self.tree() as root:
+            agent, _ = self.build(
+                root, caps={"echo": quick_handler}, sync="delay:300", report_debounce=DEBOUNCE
+            )
+            await bounded(agent.start(), BOUND, "start")  # the delay provider adds 0.3 s per write
+            agent.report(msg="a")
+            await wait_for(
+                "the first reported msg in the file",
+                lambda: doc(status_path(root)).get("msg") == "a",
+            )
+            # The file is on disk, but the provider's post-write pause keeps the publish in flight.
+            agent.report(msg="b")
+            await wait_for(
+                "the second msg to reach the file",
+                lambda: doc(status_path(root)).get("msg") == "b",
+                REPUBLISH_BOUND,
+            )
+
     async def test_06_the_heartbeat_carries_the_reported_fields(self) -> None:
         async with self.tree() as root:
             agent, _ = self.build(
