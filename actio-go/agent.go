@@ -166,9 +166,15 @@ func (a *Agent) startLocked(ctx context.Context) error {
 		close(sh.restartAbort)
 		sh.restartAbort = nil
 	}
-	st := &agentState{agentShared: sh, id: sh.opts.ID, current: StatusInactive, busyKick: make(chan struct{}, 1)}
+	// D-26: the previous run's enabled flag, read before this run is built, so a start that clears a
+	// disabled flag can say so (D-10: the restart command and a caller's Stop then Start alike).
+	prev := a.cur()
+	prev.pubMu.Lock()
+	wasDisabled := prev.enabled != nil && *prev.enabled
+	prev.pubMu.Unlock()
+	st := &agentState{agentShared: sh, id: sh.opts.ID, current: StatusInactive, busyKick: make(chan struct{}, 1), reportKick: make(chan struct{}, 1)}
 	st.view.Store(&peerSet{views: map[AgentID]AgentView{}, specs: map[AgentID]*Spec{}})
-	if err := a.startUp(ctx, st); err != nil {
+	if err := a.startUp(ctx, st, wasDisabled); err != nil {
 		a.abortStart(ctx, st)
 		return err
 	}
@@ -178,8 +184,9 @@ func (a *Agent) startLocked(ctx context.Context) error {
 // startUp is the lifecycle order: config, folders, the one watcher, the subscriptions, the
 // receiver, the heartbeat, and the first publication. A failure at any step leaves nothing armed.
 // The run is published through a.run only once everything in it is built: from then on, everyone
-// sees this run, and nothing in it is rewritten.
-func (a *Agent) startUp(ctx context.Context, st *agentState) error {
+// sees this run, and nothing in it is rewritten. wasDisabled is the previous run's enabled flag
+// (D-26, D-10).
+func (a *Agent) startUp(ctx context.Context, st *agentState, wasDisabled bool) error {
 	cfg, err := LoadConfig(st.opts.Config)
 	if err != nil {
 		return err // a bad ACTIO_* value surfaces here, not in New
@@ -272,6 +279,11 @@ func (a *Agent) startUp(ctx context.Context, st *agentState) error {
 	st.pubMu.Unlock()
 	if err != nil {
 		return err
+	}
+	if wasDisabled {
+		// D-26: a start that cleared a disabled flag is a change of state, and its event follows the
+		// spec write as the enable command's does, whatever brought the start (D-10).
+		st.emit(EnableEvent{Enabled: true})
 	}
 	if err := a.setState(StatusIdle); err != nil {
 		return err
@@ -370,6 +382,10 @@ func (a *Agent) stopInternal(ctx context.Context, opts StopOptions, closeDone bo
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	// D-26, D-10: step 1 has ended — the heartbeat and the busy and report loop are gone — so the
+	// reports are dropped: a restart begins from fresh state, and a report made from here on is kept
+	// for the next start without ever reaching this stop's inactive (D-9).
+	sh.reports.clear()
 	// The receiver: the work in progress settles within the grace (or is cancelled when Force), the
 	// accepted-but-unanswered work gets the stopping answer, and the answered exchanges are
 	// archived. Bounded by ctx the same way: a stuck one costs one goroutine until it returns.
@@ -559,17 +575,32 @@ func (a *Agent) logf(format string, args ...any) {
 	_ = a.cur().diaria.append(logEvent(a.cur().id, a.cur().now(), fmt.Sprintf(format, args...)))
 }
 
-// busyLoop is D-8's republisher: one tracked goroutine per run, joined with the heartbeat (it ends on
-// the heartbeat's stop, and hbDone waits for both), so a stop ends it before C1 and a late kick can
-// never overwrite inactive. A kick coalesces with the ones before it: the loop publishes the state
-// as it is when it runs.
+// busyLoop is D-8's republisher and D-26's coalescing publisher: one tracked goroutine per run,
+// joined with the heartbeat (it ends on the heartbeat's stop, and hbDone waits for both), so a stop
+// ends it before C1 and a late kick can never overwrite inactive. A busy kick coalesces with the
+// ones before it: the loop publishes the state as it is when it runs. A report that does not flip
+// busy/idle arms one timer per window; on its fire the loop publishes the reported values with no
+// diarium line. The timer and its fired channel belong to this goroutine alone, as discoveryLoop's
+// do, and the timer callback only sends, so no timer state is shared.
 func (a *Agent) busyLoop(st *agentState) {
+	var timer *time.Timer
+	fired := make(chan struct{}, 1)
 	for {
 		select {
 		case <-st.hb.stopCh:
+			if timer != nil {
+				timer.Stop()
+			}
 			return
 		case <-st.busyKick:
 			a.syncBusy()
+		case <-st.reportKick:
+			if timer == nil { // a burst of reports is one publish, not one per report
+				timer = time.AfterFunc(st.config.ReportDebounce, func() { fireSignal(fired) })
+			}
+		case <-fired:
+			timer = nil
+			a.publishReport()
 		}
 	}
 }
@@ -595,18 +626,59 @@ func (a *Agent) syncBusy() {
 	if st.published != a.publishedStateLocked() {
 		err = a.publishStatusFileLocked() // records what it wrote in st.published
 	}
-	var announce bool
-	if err == nil && st.announced != st.published { // a tick may have written the file first: the line is still due
-		err = st.diaria.append(statusEvent(st.id, st.now(), st.published))
-		if err == nil {
-			st.announced = st.published
-			announce = true
-		}
+	state, announce := st.published, false
+	if err == nil {
+		state, announce, err = a.announceStatusLocked()
 	}
-	state := st.published
 	st.pubMu.Unlock()
 	if err != nil {
 		st.logf("status %q: %v", state, err)
+		return
+	}
+	if announce {
+		st.emit(StatusEvent{State: state})
+	}
+}
+
+// announceStatusLocked is the tail syncBusy and publishReport share: the diarium status line, when
+// the file already says what the listeners have not seen yet (a tick that wrote busy first does not
+// lose the line, D-8), and the state the caller emits the StatusEvent with, after pubMu. Only the
+// idle state can have a line pending: inactive and error are setState's, which write theirs. The
+// caller holds the publication mutex.
+func (a *Agent) announceStatusLocked() (state StatusState, announce bool, err error) {
+	st := a.cur()
+	if st.current != StatusIdle || st.announced == st.published {
+		return st.published, false, nil
+	}
+	if err := st.diaria.append(statusEvent(st.id, st.now(), st.published)); err != nil {
+		return st.published, false, err
+	}
+	st.announced = st.published
+	return st.published, true, nil
+}
+
+// publishReport is D-26's coalesced publish: status.json with the latest reported values, and no
+// diarium line of its own, so a queue counter never floods the diarium. It returns when nothing is
+// unpublished (a flip, a tick, a ping or an earlier window already carried the values) and once the
+// status belongs to the stop, in inactive. A failed write is logged; the values stay, and the next
+// publish carries them, as the heartbeat rule says.
+func (a *Agent) publishReport() {
+	st := a.cur()
+	st.pubMu.Lock()
+	if st.current == StatusInactive || !a.shared.reports.pending() {
+		st.pubMu.Unlock()
+		return
+	}
+	err := a.publishStatusFileLocked() // D-26: it carries the reports and spends them
+	state, announce := st.published, false
+	if err == nil {
+		// A select may pick this timer before a pending busy kick: the line of a flip the file already
+		// carries is still due, and this tail writes it.
+		state, announce, err = a.announceStatusLocked()
+	}
+	st.pubMu.Unlock()
+	if err != nil {
+		st.logf("report: %v", err)
 		return
 	}
 	if announce {
@@ -631,20 +703,24 @@ func (a *Agent) tick() error {
 // setState changes the lifecycle state: the state first, then the status file, then the diarium
 // event, and then the StatusEvent, outside the publication mutex, as every event is. A failed
 // publish keeps the state as chosen, logs it, and reports the error — and it is published again by
-// the next setState: a stop that fails C1 is retried, and the retry must land.
+// the next setState: a stop that fails C1 is retried, and the retry must land. The line and the
+// event carry the state the file says, which can be busy when a report or a handler was already
+// there (D-26, D-8): the first status after a start with a busy report is busy everywhere.
 func (a *Agent) setState(s StatusState) error {
 	st := a.cur()
 	st.pubMu.Lock()
 	changed := st.current != s || st.pubFailed // a retry publishes what the last try failed to
 	st.current = s
 	var err error
+	published := st.published
 	if changed {
 		err = a.publishStatusFileLocked()
 		if err == nil {
-			err = st.diaria.append(statusEvent(st.id, st.now(), s))
+			published = st.published
+			err = st.diaria.append(statusEvent(st.id, st.now(), published))
 		}
 		if err == nil {
-			st.announced = s
+			st.announced = published
 		}
 	}
 	st.pubFailed = err != nil
@@ -654,31 +730,49 @@ func (a *Agent) setState(s StatusState) error {
 		return err
 	}
 	if changed {
-		st.emit(StatusEvent{State: s})
+		st.emit(StatusEvent{State: published})
 	}
 	return nil
 }
 
 // publishStatusFileLocked writes status.json for the live state: the state as published (busy when
-// work is in flight, D-8), a fresh datetime, and the capability counters as they are now. The
-// caller holds the publication mutex.
+// work is in flight or reported, D-8 and D-26), a fresh datetime, the capability counters as they
+// are now, and the reported fields. `inactive` is the end of the run (D-9): it carries the
+// library's own counters only and spends no report, so a report made during the stop reaches the
+// next start's first status. The caller holds the publication mutex.
 func (a *Agent) publishStatusFileLocked() error {
+	st := a.cur()
 	var caps []CapabilityStatus
-	if a.cur().recv != nil {
-		caps = a.cur().recv.capabilityStatus()
+	if st.recv != nil {
+		caps = st.recv.capabilityStatus()
 	}
 	state := a.publishedStateLocked()
-	status := buildStatus(a.cur().id, state, a.cur().now(), caps)
-	if err := publishStatus(a.cur().files, a.cur().folders.agent, &status); err != nil {
+	carries := state != StatusInactive
+	reports := a.shared.reports.snapshot(carries)
+	status := buildStatus(st.id, state, st.now(), caps)
+	if carries {
+		for i := range status.CapabilityStatus {
+			reported := reports.work[status.CapabilityStatus[i].Name]
+			status.CapabilityStatus[i].Running += reported.running
+			status.CapabilityStatus[i].Queue = reported.queue
+		}
+		if reports.msg != nil {
+			status.Msg = *reports.msg
+		}
+		status.Load = reports.load
+		status.Contention = reports.contention
+		status.Tasks = reports.tasks
+	}
+	if err := publishStatus(st.files, st.folders.agent, &status); err != nil {
 		return err
 	}
-	a.cur().published = state
+	st.published = state
 	return nil
 }
 
 // publishedStateLocked is the state as the peers will see it: busy when the lifecycle state is
-// idle and work is in flight, an inbound exchange (the receiver's counters) or an outbound one (B2)
-// (D-8). The caller holds the publication mutex.
+// idle and work is in flight, an inbound exchange (the receiver's counters), an outbound one (B2)
+// or the agent's own report (D-8, D-26). The caller holds the publication mutex.
 func (a *Agent) publishedStateLocked() StatusState {
 	if a.cur().current == StatusIdle && a.busy() {
 		return StatusBusy
@@ -686,12 +780,17 @@ func (a *Agent) publishedStateLocked() StatusState {
 	return a.cur().current
 }
 
-// busy is D-8: busy iff an inbound exchange is running or an outbound one (B2) is in flight.
+// busy is D-8 as amended by D-26: busy iff an inbound exchange is running, an outbound one (B2) is
+// in flight, the agent reported itself busy, or a capability reported work it is still running. The
+// four conditions are ORed: a reported busy=false never forces idle while an exchange is in flight.
 func (a *Agent) busy() bool {
 	if a.cur().recv != nil && a.cur().recv.busy() {
 		return true
 	}
-	return a.cur().req != nil && a.cur().req.outboundCount() > 0
+	if a.cur().req != nil && a.cur().req.outboundCount() > 0 {
+		return true
+	}
+	return a.reportedBusy()
 }
 
 // rebuildSpec builds the spec from the options and the registrations, re-applies the run's enabled
@@ -844,7 +943,10 @@ func (a *Agent) cmdStop(ctx context.Context, params json.RawMessage, cmd *Comman
 }
 
 // cmdEnable is the `enable` command: the disabled flag belongs to the built spec, not to the
-// options (D-10), so every later rebuild keeps it, and only a fresh start clears it.
+// options (D-10), so every later rebuild keeps it, and only a fresh start clears it. A real change
+// of the flag is reported as an EnableEvent (D-26): after the spec write, so a listener reading
+// spec.json sees the new disabled, and even when that write failed, so the event and Disabled()
+// agree. The event is observational: the command keeps its duties either way.
 func (a *Agent) cmdEnable(ctx context.Context, params json.RawMessage, cmd *CommandContext) error {
 	var p struct {
 		Enabled bool `json:"enabled"`
@@ -853,12 +955,16 @@ func (a *Agent) cmdEnable(ctx context.Context, params json.RawMessage, cmd *Comm
 	disabled := !p.Enabled
 	st := a.cur()
 	st.pubMu.Lock()
+	was := st.enabled != nil && *st.enabled
 	st.enabled = &disabled
 	spec, err := a.rebuildSpec(st)
 	if err == nil {
 		err = publishSpec(st.files, st.folders.agent, spec)
 	}
 	st.pubMu.Unlock()
+	if was != disabled {
+		st.emit(EnableEvent{Enabled: p.Enabled})
+	}
 	if err != nil {
 		return err
 	}
@@ -979,21 +1085,23 @@ type agentState struct {
 	published  StatusState   // the state in status.json, under pubMu: every status write sets it
 	announced  StatusState   // the state of the last diarium status line and StatusEvent, under pubMu
 	busyKick   chan struct{} // capacity 1: work started or ended (D-8); busyLoop republishes
+	reportKick chan struct{} // capacity 1: a report was stored (D-26); busyLoop arms the debounce
 	specNow    atomic.Pointer[Spec]
 	view       atomic.Pointer[peerSet]
 
 	*agentShared
 }
 
-// agentShared is what outlives a run: the registrations, the two agent-owned mutexes (publication
-// and the OnEvent dispatch), the lifecycle gate, and Done. Embedded by pointer in every run, so
-// st.caps and the rest read the same way.
+// agentShared is what outlives a run: the registrations, what the agent reported about itself
+// (D-26), the two agent-owned mutexes (publication and the OnEvent dispatch), the lifecycle gate,
+// and Done. Embedded by pointer in every run, so st.caps and the rest read the same way.
 type agentShared struct {
 	opts     Options
 	caps     map[string]Capability
 	capOrder []string
 	handlers map[string]CapabilityHandler
 	cmds     map[string]CommandHandler
+	reports  reportState // D-26: durable, so a report outlives a run; guarded by its own leaf mu
 
 	pubMu       sync.Mutex // 1: the publication of status, spec, the announce and the state's diarium
 	dispatchMu  sync.Mutex // 2: the OnEvent queue, never a callback (see "Runtime model" in internals.md)

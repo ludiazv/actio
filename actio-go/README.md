@@ -111,7 +111,7 @@ err = a.Capability(actio.Capability{
     Actio:       actio.CapabilityActio{Result: json.RawMessage(`{"type":"object"}`)}, // AcceptsFrom empty: every agent may call it
 }, echoHandler)
 err = a.OnCommand("noop", noopHandler)
-a.OnEvent(func(e actio.Event) { ... })     // status, announce, inreq, outreq, log, ignored
+a.OnEvent(func(e actio.Event) { ... })     // status, announce, enable, inreq, outreq, log, ignored
 err = a.Start(ctx)
 <-a.Done()
 ```
@@ -179,6 +179,47 @@ whose path resolves outside it through a symlink, is refused with code `109 atta
 runs. A response attachment that fails the same check is left out of `out.Attachments` and the callback and logged once.
 A hard link, or a file swapped after the check, is not covered. Commands carry no attachments.
 
+### Reporting activity
+
+The library publishes `busy` and `idle` from the exchanges it carries. Only you know about the work it does not see — a
+worker pool, a queue you poll, a job started outside any request — and you hand that over with two calls. They are safe
+from any goroutine, and the library stays the only writer of `status.json`.
+
+```go
+// from your own loop, wherever the numbers come from
+_ = a.Report(actio.WithBusy(running > 0),
+    actio.WithMsg(fmt.Sprintf("%d/%d workers, queue %d", running, pool, queued)),
+    actio.WithLoad(40))
+_ = a.ReportWork("process", processRunning, processQueued)
+```
+
+- **`Report(opts ...ReportOption)`** — the state and the optional `Status` fields. Each option has three states: omit it
+  to leave the previous value, `With*` sets it, `Clear*` removes it and the key leaves `status.json` (`WithBusy` has no
+  clear: it is `false` until you report `true`). The constructors are `WithBusy`, `WithMsg`/`ClearMsg`,
+  `WithLoad`/`ClearLoad`, `WithContention`/`ClearContention` and `WithTasks`/`ClearTasks`; the last option for a field
+  wins.
+- **`ReportWork(name, running, queue)`** — per registered capability: `running` adds to the handlers already in flight
+  for it in `capability_status`, `queue` is published as reported.
+- **What makes the agent `busy`** is an OR over four things: an inbound exchange running its handler, an outbound one
+  in flight, `busy: true` from you, or any capability reporting `running > 0`. So a reported `false` never makes an
+  agent idle while an exchange is in flight.
+- **When it is written.** A busy/idle flip is written at once and puts a `status` line in the diarium, as every state
+  change does. Any other change coalesces into **one** `status.json` write per `ReportDebounce` (default 1 s), with no
+  diarium line — a queue counter cannot flood the log — and the heartbeat carries the values whatever the window is.
+- **A rejected call changes nothing**: validation comes first, and the error matches
+  `errors.Is(err, actio.ErrInvalidReport)` and names the field. A capability you never registered, a negative count, a
+  `load` outside `0…100` or not finite, a task item the status schema refuses, more than 100 tasks, and a `msg` longer
+  than 1 000 runes are all rejected.
+- **`Disabled()`** — the flag the `enable` command sets: disabled for this run, cleared by the next start.
+- **`EnableEvent`** — `OnEvent` also sees that flag change, including the `true` a `restart` or a `Start` produces, and
+  sees it after the spec write, so a listener reading `spec.json` sees the new `disabled`. The event fires even when
+  that write failed, so it and `Disabled()` always agree. Nothing reads what the listener returns: the event is there to
+  watch, not to steer, and it writes no diarium line.
+- **Reports belong to the run.** `Stop` clears them at its first step, so a `restart` starts from fresh state. The
+  `inactive` status never shows a report — not even one made while the agent is stopping — and such a late report is
+  kept for the next start, as are reports made before `Start`, which decide whether the first published state is `idle`
+  or `busy`.
+
 The rest: `Agmen()` and `Refresh()` for the discovery view, `Fail()` and `Stop()`, `Diarium()` and `ReadDiarium()`,
 `HealthOf()`, `Scan()` and the eight callability rules, `CheckParams()`, `Call` and `SendCommand` and `Broadcast` for
 the CLI-shaped exchanges, `Validate` and `KindOf` for the file contract, and the vocabulary constants (`Code*`, `Final*`,
@@ -187,9 +228,9 @@ the CLI-shaped exchanges, `Validate` and `KindOf` for the file contract, and the
 ## Configuration
 
 `Config` holds `Root`, `Sync`, `HeartbeatInterval`, `ConfirmTimeout`, `CancelWaitTimeout`, `AnnounceDelay`,
-`NuntiumDebounce`, `StopGrace` and `Clock func() time.Time`. Resolution is defaults, then the environment, then the
-overrides you pass; a zero field in the overrides means "not set". The environment values are in **seconds** and must be
-positive.
+`NuntiumDebounce`, `StopGrace`, `ReportDebounce` and `Clock func() time.Time`. Resolution is defaults, then the
+environment, then the overrides you pass; a zero field in the overrides means "not set". The environment values are in
+**seconds** and must be positive.
 
 | env | key | default |
 |---|---|---|
@@ -198,6 +239,7 @@ positive.
 | `ACTIO_HEARTBEAT` | `HeartbeatInterval` | 30 s |
 | `ACTIO_CONFIRM_TIMEOUT` | `ConfirmTimeout` | 120 s |
 | `ACTIO_CANCEL_WAIT` | `CancelWaitTimeout` | 60 s |
+| `ACTIO_REPORT_DEBOUNCE` | `ReportDebounce` | 1 s |
 | `ACTIO_MUTAGEN_BIN` | (the mutagen binary) | `mutagen` |
 | none | `AnnounceDelay` / `NuntiumDebounce` / `StopGrace` | 100 ms / 1 s / 30 s |
 
@@ -220,6 +262,8 @@ The differences we know of are listed here. Why Go does what it does is in `inte
   `confirmed` in the diarium.
 - **Invalid UTF-8 is accepted.** `actio-ts` ignores a protocol file that is not valid UTF-8; here the JSON decoder
   replaces the bad bytes with U+FFFD and the file is used.
+- **`WithMsg("")` and an empty `WithTasks` remove the key.** `status.json`'s `msg` and `tasks` cannot carry `""` or `[]`
+  here (both have `omitempty`), so those calls clear the field; `actio-ts` writes the empty string and the empty array.
 - **Attachment paths may not leave `forum` through a symlink.** Both implementations apply the same name rule; only
   this implementation also resolves symlinks (see Attachments above), for a request (code 109) and for the callback.
 - **A response attachment that fails the name rule or the symlink check is also left out of `Outcome.Attachments`.**
@@ -245,6 +289,11 @@ The differences we know of are listed here. Why Go does what it does is in `inte
   counterpart for them (its CLI uses internal helpers). `Validate(path, "")` settles a nameless file by its bytes.
 - **TS-only exports:** `clampRestartDelay`, `RESTART_DELAY_MAX_SECONDS` and `ATTACHMENTS_DEADLINE_MARGIN_MS`. Here those
   values are internal.
+- **Report options are `With*`/`Clear*` constructors.** `actio-ts` takes one object per call and uses
+  `undefined`/`null` for unset and clear; here `actio.Report(actio.WithBusy(true), actio.ClearMsg())` is the same call
+  through the type system.
+- **A report rejection is an `error` wrapping `ErrInvalidReport`.** `actio-ts` throws `TypeError` for a wrong type and
+  `RangeError` for a bad value; here both are one sentinel, matched with `errors.Is`, and the message names the field.
 
 **CLI**
 
@@ -261,7 +310,8 @@ The differences we know of are listed here. Why Go does what it does is in `inte
 - No security features: no signatures, encryption or issuer signatures; `security_support` is empty and the posture is
   `trusted`. A peer with another posture is not callable, and error codes 200 to 299 are never produced.
 - The optional acceptance check 104 is not made; 105 to 108 are (as in `actio-ts`).
-- No queueing: a request over `max_parallel` is rejected with 107, and `capability_status.queue` is always 0.
+- No queueing: a request over `max_parallel` is rejected with 107. `capability_status.queue` is what the agent reports
+  with `ReportWork`, never a queue this library keeps.
 - No housekeeping beyond the protocol: no stale-file sweep and no diarium rotation.
 
 ## Testing

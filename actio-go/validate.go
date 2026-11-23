@@ -50,7 +50,7 @@ const (
 var compiledSchemas = sync.OnceValues(compileProtocolSchemas)
 
 // protocolSchemas is the compiled protocol set: one schema per pointer the validators use, the
-// ten file roots and the four body definitions (*Schemas*).
+// ten file roots, the four body definitions and the status task item (D-26) (*Schemas*).
 type protocolSchemas struct {
 	schemas map[string]*jsonschema.Schema
 }
@@ -106,6 +106,7 @@ func compileProtocolSchemas() (*protocolSchemas, error) {
 		"cancellation.schema.json#/$defs/body",
 		"response.schema.json#/$defs/body",
 		"confirmation.schema.json#/$defs/body",
+		"status.schema.json#/properties/tasks/items",
 	}
 	for _, p := range pointer {
 		sch, err := c.Compile(p)
@@ -161,7 +162,7 @@ func decodeInto(doc any, out any) error {
 // schema failures as the error. A file that does not conform is never used and never written.
 //
 // checkShape is the shared body of every validate*: validate the bytes against the compiled
-// schema at pointer, then decode the validated document as a new value of T. The fourteen
+// schema at pointer, then decode the validated document as a new value of T. The fifteen
 // validators differ only in the pointer of the schema that pins their shape and in the type they
 // decode to; the pointer stays at each call site, so the error names the same file and rule it
 // always did.
@@ -229,6 +230,12 @@ func validateResponseBody(raw []byte) (*ResponseBody, error) {
 
 func validateConfirmationBody(raw []byte) (*ConfirmationBody, error) {
 	return checkShape[ConfirmationBody]("confirmation.schema.json#/$defs/body", raw)
+}
+
+// validateStatusTask validates one item of status.json's tasks array on its own (D-26): a report's
+// task is checked by the same schema rule the file is, never by a hand-written copy of it.
+func validateStatusTask(raw []byte) (*StatusTask, error) {
+	return checkShape[StatusTask]("status.schema.json#/properties/tasks/items", raw)
 }
 
 // Validate reports whether the file at path conforms to the schema of kind. kind "" infers the

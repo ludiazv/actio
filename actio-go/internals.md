@@ -15,6 +15,7 @@ disagree, fix this file.
 | Path | Responsibility |
 |---|---|
 | `agent.go` | `Agent`: `New`, `Capability`, `OnCommand`, `OnEvent`, `Start`, `Stop`, `Done`, `Request`, `Command`, `Fail`, `Agmen`, `Refresh`, `Diarium`, `Log`. Lifecycle, lane C commands (`cmdStop`, `cmdEnable`, `cmdRestart`, `cmdPing`), status publication, event dispatch, discovery loop. Owns `agentState` (one run) and `agentShared` (survives restarts). |
+| `report.go` | The agent's own activity (D-26): `Report` with its `ReportOption` constructors, `ReportWork`, `Disabled`, and `reportState` — the reported busy flag, the optional `status.json` fields, one running/queue pair per capability and the pending flag — with its validation, its task deep copy and its leaf mutex. |
 | `receiver.go` | Lanes A and D (inbound): one loop goroutine owns all inbound exchange state; acceptance checks (`accept`), work goroutines, responses, archive, command lane. |
 | `requestor.go` | Lane B (outbound): `request`, `command`, `beginOutbound`, `confirm`, `cancelAndWait`, `abandon`; also `Call` and `SendCommand` (agent-less "vehicle" used by the CLI). |
 | `attachments.go` | Attachment rules in one place: the name rule (`attachmentNameOk`), item resolution (`attachmentNameOf`), item writer, handler paths, response-name filter (`attachmentsOutcome`), callback runner and deadline signal, `CopyAttachmentsTo`. The resolved-path half of containment is `fileIO.resolvedInside` in `io.go`. |
@@ -44,10 +45,10 @@ Entry points by owner: agent lifecycle and exchanges from an agent in `agent.go`
 ## Runtime model
 
 **State ownership**
-- `Agent` holds `shared *agentShared` (registrations, the two agent mutexes, the lifecycle gate, `Done`) and an
-  `atomic.Pointer[agentState]` for the current run. `agentState` is built completely by `Agent.startUp`, published by
-  `a.run.Store`, and never rewritten. A goroutine that outlives its run reads a stale run, which is harmless. Always
-  read the run once through `a.cur()`.
+- `Agent` holds `shared *agentShared` (registrations, the reported activity, the two agent mutexes, the lifecycle gate,
+  `Done`) and an `atomic.Pointer[agentState]` for the current run. `agentState` is built completely by `Agent.startUp`,
+  published by `a.run.Store`, and never rewritten. A goroutine that outlives its run reads a stale run, which is
+  harmless. Always read the run once through `a.cur()`.
 - The **receiver loop** goroutine owns every inbound exchange (`exchanges`, `archived`, `deferred`, `commands`, ...). No
   lock guards that state; other goroutines reach it only through channels (`completions`, `commandDone`,
   `timerFired`, `stopReq`, all buffered) or the copy-on-write `capView` (`atomic.Pointer`) of registrations.
@@ -55,35 +56,45 @@ Entry points by owner: agent lifecycle and exchanges from an agent in `agent.go`
   (outbound count, dedup sets, deadline signals, stopped flag) are under `requestor.mu`.
 - Discovery state is one `atomic.Pointer[peerSet]` (callable views plus unfiltered specs, swapped together). The
   agent's own spec is `atomic.Pointer[Spec]`.
+- What the agent reports about itself is `agentShared.reports`, a `reportState` (D-26): the reported busy flag, the
+  optional `status.json` fields, one running/queue pair per capability that reported, and the pending flag, all under
+  `reportState.mu`. It belongs to the agent, not to a run, so a report made before a start or after a stop is kept for
+  the next one, and only a stop clears it.
 
 **Goroutines per running agent** (all tracked; none outlives `Stop` except what a stuck user callback holds)
 - receiver loop (`receiver.loop`); one goroutine per running capability handler and per running command handler
   (the standard commands run untracked and are never waited for).
 - discovery loop (`Agent.discoveryLoop`): one debounced `rescan` per burst of nuntium wake-ups.
 - heartbeat (`heartbeat.start`): ticks `Agent.tick`; the first tick comes one full interval after start.
-- busy republisher (`Agent.busyLoop`, D-8): waits on `busyKick` and on the heartbeat's stop channel, and calls `syncBusy`
-  per kick. It is joined with the heartbeat (`hbDone` waits for both), so every stop path ends it with the heartbeat.
+- busy republisher and report coalescer (`Agent.busyLoop`, D-8, D-26): waits on `busyKick`, on `reportKick` and on the
+  heartbeat's stop channel. A busy kick calls `syncBusy`; the first report kick of a window arms one
+  `ReportDebounce` timer whose fire calls `publishReport`. The timer belongs to this goroutine and its callback only
+  sends on a capacity-1 channel; the loop stops it when the heartbeat's stop channel closes. It is joined with the
+  heartbeat (`hbDone` waits for both), so every stop path ends it with the heartbeat.
 - watcher (`watcher.run`): the single fsnotify goroutine.
 - per `Request`: the caller's goroutine, plus a callback goroutine while an attachments callback runs.
 
-**Mutexes** (the complete list: eight declarations in non-test code, and a ninth needs a decision recorded here; the comment on each declaration says what it guards and which are leaves)
+**Mutexes** (the complete list: nine declarations in non-test code, and a tenth needs a decision recorded here; the comment on each declaration says what it guards and which are leaves)
 
 | Mutex | Guards | Notes |
 |---|---|---|
 | `agentShared.pubMu` | the publication of `status.json`, `spec.json`, the announce file and the state's diarium line; `current`, `published`, `announced`, `pubFailed` | The outermost lock. Held across file writes. Events are emitted after it is released. |
+| `agentShared.reports.mu` | the reported activity (D-26): `busy`, `msg`, `load`, `contention`, `tasks`, the per-capability work map, the pending flag | Leaf. Taken alone by `Report` and `ReportWork`, and under `pubMu` by the status build and by `busy()`. Never held across a write, a send or a callback. A report therefore never waits on `pubMu`, which is held across disk I/O and the provider's hooks. |
 | `requestor.mu` | outbound count, `stopped`, dedup sets, deadline-signal registry | Taken under `pubMu` by `Agent.busy`. Never held across I/O or a send that can block. |
 | `agentShared.dispatchMu` | the `OnEvent` queue and listener list | Never nested with another lock; never held across a callback. |
 | `watcher.mu` | the folder table and the wake/loss sends | Leaf. Sends are non-blocking (loss channel: once, capacity 1). |
 | per-exchange `attsMu` (`receiver.startWork`) | names published by one handler | Leaf. One per exchange, created in the handler goroutine's closure, not reachable from the receiver loop. Held only to check and reserve a name before its write, to release it after a failed write, and to take the snapshot (`slices.Clone`) for the completion; never across the write or user code. |
 | `heartbeat.mu`, `mutagenProvider.mu`, `mutagenRun.mu` | the heartbeat's start/stop flags; the provider's closed flag, timer and run slots; one run's process handle | Leaves. |
 
-Order: `pubMu` then `requestor.mu` (and sync-provider leaves, because writes happen under `pubMu`). There is no
-lifecycle mutex: the lifecycle gate is `agentShared.life`, a channel of capacity 1.
+Order: `pubMu` then `requestor.mu` and then `reportState.mu` (and sync-provider leaves, because writes happen under
+`pubMu`); `Report` and `ReportWork` take `reportState.mu` alone and never `pubMu`. There is no lifecycle mutex: the
+lifecycle gate is `agentShared.life`, a channel of capacity 1.
 
 **Event dispatch.** `Agent.onEvent` appends to a queue under `dispatchMu`; whichever goroutine finds nobody
 delivering becomes the deliverer and drains the queue in order, one callback at a time, outside any lock. A callback
-may call any API. Events: `StatusEvent`, `AnnounceEvent`, `InreqEvent`, `OutreqEvent`, `LogEvent`, `IgnoredEvent`.
-`Agent.Log` and `Agent.logf` write a diarium `log` line and emit no event.
+may call any API. Events: `StatusEvent`, `AnnounceEvent`, `EnableEvent`, `InreqEvent`, `OutreqEvent`, `LogEvent`,
+`IgnoredEvent`. `EnableEvent` is live only: it has no diarium line. `Agent.Log` and `Agent.logf` write a diarium `log`
+line and emit no event.
 
 **Watcher.** One `fsnotify.Watcher` per agent (inbox, nuntium, and each destination inbox with an outstanding request).
 `subscribe(dir)` returns a `folderWatch` with `changed()` (capacity 1, non-blocking send) and `lost()`. An event only
@@ -107,17 +118,22 @@ faking time.
 3. Build the receiver (register capabilities, wire the four standard commands, then custom commands) and the
    requestor; build the heartbeat.
 4. `a.run.Store(st)`: from here the run is visible. Start the discovery loop, the receiver (subscribes the inbox, one
-   initial `scanFolder`, then the loop), the heartbeat and the busy republisher.
-5. Publish `spec.json`; `setState(idle)` (status file, then `status` diarium line, then `StatusEvent`); first
-   `rescan`; announce after `AnnounceDelay`. Status always precedes the announce. The delay is bounded by ctx: a `Start`
-   whose ctx ends inside it fails through `abortStart`, which republishes `inactive`.
+   initial `scanFolder`, then the loop), the heartbeat and the busy republisher (D-8), whose `busyKick` and
+   `reportKick` channels (capacity 1 each, D-26) were made with the run.
+5. Publish `spec.json`; a start that cleared a previous run's `disabled` flag emits `EnableEvent{true}` right after that
+   write (D-26, D-10). Then `setState(idle)`: the status file, its `status` diarium line and its `StatusEvent` all carry
+   the *published* state — `busy` when a running handler or a stored report says so — and the status carries the stored
+   reports (D-8, D-26). Then the first `rescan`, and the announce after `AnnounceDelay`. Status always precedes the
+   announce. The delay is bounded by ctx: a `Start` whose ctx ends inside it fails through `abortStart`, which
+   republishes `inactive`.
 Any failure runs `abortStart`: heartbeat and busy republisher stopped, `inactive` published if `idle` was, receiver and requestor stopped,
 discovery stopped, watcher and provider closed, `running` cleared. Waits are bounded by ctx. `Start` returns an error
 if the agent is already started. A restart still in its delay is cancelled by a start.
 
 **Stop** (`Agent.Stop` and the `stop` command both run `stopInternal`, under the gate; a second stop waits for the first):
 1. Stop the heartbeat and the busy republisher and wait for both (before C1, so neither a tick nor a late kick can
-   overwrite `inactive`).
+   overwrite `inactive`). The republisher's report timer ends with it, and the reports are cleared here (D-26, D-10): a
+   report made from this point on is stored for the next start and never reaches C1's `inactive`.
 2. `receiver.stop`: stop accepting, wait for running handlers up to `StopGrace` (skipped with `Force`), cancel
    handlers, answer every unanswered accepted request with code 300, archive every exchange.
 3. `requestor.stop`: in-flight exchanges abandon (their `outreq` lines land); wait for them (`inflight`).
@@ -129,19 +145,25 @@ context bounded by `StopGrace + 30 s`. `Done` closes once per agent life.
 
 **Restart** (`cmdRestart`): `stopInternal` without closing `Done` and with a fresh `restartAbort` channel; wait the delay
 (clamped to 60 s) or `restartAbort`; re-take the gate, check the restart was not superseded, `startLocked`. Registrations
-survive; the disabled flag from `enable` does not. A stop or start during the delay cancels the restart (a stop then
-closes `Done`); a failed restart start closes `Done`.
+survive; the disabled flag from `enable` does not, and neither do the reports, because the restart's own stop is a stop
+(D-26). A start that cleared a disabled flag says so with `EnableEvent{true}`. A stop or start during the delay cancels
+the restart (a stop then closes `Done`); a failed restart start closes `Done`.
 
 **Fail** (`Agent.Fail`): publish `error`, announce `agent X failed: ...`. The agent keeps running in `error` until
 stopped; a second call does nothing. An own-inbox or own-nuntium loss calls it (`failWatch`).
 
-**Enable** (`cmdEnable`): sets `agentState.enabled`, rebuilds and republishes the spec under `pubMu`, announces.
+**Enable** (`cmdEnable`): sets `agentState.enabled`, rebuilds and republishes the spec under `pubMu`, announces. A real
+change of the flag emits `EnableEvent` after `pubMu` is released — after the spec write, and even when that write
+failed, so the event and `Disabled` agree; a repeated value emits nothing. The event is observational: the spec write and
+the announce do not depend on a listener (D-26).
 **Ping** (`cmdPing`): rebuilds the spec (fresh datetime, enabled flag kept), republishes spec and status, announces.
 
 **Published state.** `current` is `inactive`, `idle` or `error`; `busy` is derived at publication time
-(`publishedStateLocked`): `idle` plus a running inbound handler or an outbound exchange in B2. `status.json` is rewritten
-by `setState`, the heartbeat `tick`, `ping`, and `syncBusy` (D-8). The diarium `status` line is written on a change of
-the lifecycle state and on a change of `busy`/`idle` (D-8), not by `tick` or `ping`.
+(`publishedStateLocked`): `idle` plus a running inbound handler, an outbound exchange in B2, a reported `busy`, or any
+capability's reported `running > 0` (D-8, D-26). `status.json` is rewritten by `setState`, the heartbeat `tick`, `ping`,
+`syncBusy` (D-8) and `publishReport` (D-26, the debounced report publish). The diarium `status` line is written on a
+change of the lifecycle state — carrying the state the file says, which can be `busy` — and on a change of
+`busy`/`idle` (D-8), not by `tick`, `ping` or `publishReport`.
 
 ## Exchanges
 
@@ -234,21 +256,27 @@ Numbers are the project's decision ids and match `actio-ts`; deviations from it 
   path, because the protocol ends an exchange with a response or a timeout.
 - **D-7, optional acceptance checks.** 105, 106, 107 and 108 are made; **104 is not**. 106 compares namespaces against
   the requestor's spec as discovered by the last scan, before callability filtering (an unknown requestor skips it). 107
-  rejects, there is no queue (`capability_status.queue` is always 0). The self spec and the peer spec used by 106 are two
+  rejects: the library never queues work. `capability_status.queue` is what the capability reported with `ReportWork`
+  (D-26), `0` when it never reported. The self spec and the peer spec used by 106 are two
   atomics and can be one scan apart; accepted, the next scan corrects it.
-- **D-8, busy.** Published `busy` = `idle` and (a running inbound handler, or an outbound exchange in B2). It is published
-  when work starts and ends: the four edges (handler start and end in `receiver.startWork`, outbound start and end in
-  `requestor.request`) call `agentState.kickBusy`, a non-blocking send on the capacity-1 `busyKick`, never under
-  `requestor.mu`. The run's `busyLoop` goroutine wakes and calls `syncBusy`: under `pubMu` it returns unless `current` is
-  `idle` (no transition out of `inactive` or `error`), writes `status.json` if the computed state differs from
-  `published`, appends the `status` line and emits `StatusEvent` (after `pubMu`, as `setState` does) if the state
-  differs from `announced`. `published` is what is in the file and every status write sets it; `announced` is what the
-  diarium and the listeners last saw, so a `tick` that writes `busy` first does not lose the line. Kicks coalesce: a
+- **D-8, busy.** Published `busy` = `idle` and (a running inbound handler, an outbound exchange in B2, a reported
+  `busy`, or any capability's reported `running > 0`) — the last two are D-26's, and the four conditions are ORed. It is
+  published when work starts and ends: the four protocol edges (handler start and end in `receiver.startWork`, outbound
+  start and end in `requestor.request`) call `agentState.kickBusy`, a non-blocking send on the capacity-1 `busyKick`,
+  never under `requestor.mu`; a valid `Report` or `ReportWork` sends it too (D-26). The run's `busyLoop` goroutine wakes
+  and calls `syncBusy`: under `pubMu` it returns unless `current` is `idle` (no transition out of `inactive` or `error`),
+  writes `status.json` if the computed state differs from `published`, appends the `status` line and emits `StatusEvent`
+  (after `pubMu`, as `setState` does) if the state differs from `announced`. `published` is what is in the file and every
+  status write sets it; `announced` is what the diarium and the listeners last saw, so a `tick` that writes `busy` first
+  does not lose the line. `setState` records, appends and emits the state the file carries, so a lifecycle state whose
+  publication is `busy` — a handler already running, or a stored report (D-26) — writes one `busy` line and one `busy`
+  event, not `idle`. Kicks coalesce: a
   fast busy, idle, busy blip may leave no diarium line or event, while `status.json` is always right. A failed write is
   logged; the next kick retries the line and the event, a heartbeat tick retries only the file. The goroutine is the reason the edges never take `pubMu`, which would put
   file I/O in the receiver loop and invert the lock order. Inbound counts only running handlers, not the confirmation
   wait. A busy publication never writes the announce file: announces belong to the active/inactive transitions,
-  `enable`, `ping` and `Fail`. `capability_status.running` is the per-capability running-handler count at write time.
+  `enable`, `ping` and `Fail`. `capability_status.running` is the per-capability running-handler count at write time,
+  plus what the capability reported (D-26).
 - **D-9, one run is one object; ordered, bounded stop.** The run state is immutable once published; durable state lives
   in `agentShared`. One lifecycle gate (channel, capacity 1) serializes start and stops so every wait for it is bounded
   by ctx. Stop order is heartbeat and busy republisher, receiver, requestor, discovery, then C1 and C2. Deviation: the reference's command
@@ -326,6 +354,67 @@ Numbers are the project's decision ids and match `actio-ts`; deviations from it 
   `attachments` is `[]`, never null. Deadline signals have capacity 1 and every send is non-blocking (`fireSignal`):
   a signal registered after `stop` or after the deadline fires at once. A blocking send would hang `callbackCtx` while it
   holds `requestor.mu` whenever the signal is already full (a `ConfirmTimeout` below the margin).
+- **D-26, agent activity reports.** What the agent knows about work the protocol cannot see, published by the library.
+  *API:* `Report(opts ...ReportOption) error`, `ReportWork(name string, running, queue int) error` and
+  `Disabled() bool`. The options come from the package's constructors only (`reportPatch` is unexported), one `With*`
+  and one `Clear*` per field, and `WithBusy` has no clear. Each option has three states: omitted leaves the stored value,
+  a `With*` sets it, a `Clear*` removes the key from `status.json`; within one call the last option for a field wins, and
+  `Report()` with no option is a valid call that still counts as a change. The values are inputs to the status the
+  library builds and nothing here writes a file, so the library stays the only writer of `status.json` (D-8).
+  *Validation* comes before any application, holding no lock, so a rejected call changes nothing: every rejection is an
+  `error` wrapping `ErrInvalidReport`, matched with `errors.Is`, whose message names the field. Rejected: a `nil` option;
+  a `msg` that is not valid UTF-8 or longer than `maxReportMsg` = 1 000 runes; a `load` that is not finite or outside
+  0–100 (Go's floats have NaN and ±Inf, so finiteness is checked, not just the bounds); more than `maxReportTasks` = 100
+  tasks; a task that fails the marshal (a NaN `progress`), the status schema's own item rule (`validateStatusTask`, the
+  compiled pointer `status.schema.json#/properties/tasks/items`, never a hand-written copy), or has a `name` or `title`
+  that is not valid UTF-8 — refused here because the JSON writer would replace the bad bytes silently; a task's
+  capability, or `ReportWork`'s name, that is not registered; a `running` or `queue` below 0. Registered means present in
+  `agentShared.caps`, the map fixed before `Start`, so registering a capability concurrently with a report is not
+  supported.
+  *Go's form of a clear:* `msg` and `tasks` have `omitempty`, so the struct cannot carry `""` or `[]`: `WithMsg("")` and
+  a `WithTasks` whose slice is nil or empty are stored as a clear and the key is absent (the reference writes `""` and
+  `[]`). The stored tasks are a deep copy — a new slice and a new `Progress` pointer per item — so a caller mutating its
+  slice changes nothing published.
+  *Lock.* The reports live in `agentShared.reports`, a `reportState` with its own leaf `mu` (see "Runtime model"), so
+  they outlive a run. `Report` and `ReportWork` take that lock alone and never `pubMu`: `pubMu` is held across disk
+  writes and the provider's hooks, and a report must not wait on either. The status build and `busy()` take it under
+  `pubMu`; the order is `pubMu`, then `reportState.mu`, and it is never held across a write, a send or a callback.
+  *Busy* (D-8): a reported `busy` and any capability's reported `running > 0` are two more ORed conditions, so a reported
+  `busy=false` never forces `idle` while an exchange is in flight. In `inactive` and `error` a report only stores: it
+  causes no transition.
+  *`capability_status`:* for each entry, `running` is the library's running handlers plus what the capability reported,
+  and `queue` is what it reported, `0` when it never reported (D-7).
+  *Publishing:* a valid call sets the pending flag under the report lock, then, holding nothing, sends `busyKick` and
+  `reportKick` (capacity 1 each, non-blocking) on the current run. A change that flips `busy`/`idle` is a state change:
+  `syncBusy` publishes it at once, with its diarium `status` line and its `StatusEvent` (D-8). Every other change waits:
+  the first `reportKick` of a window arms one `ReportDebounce` timer in `busyLoop`, and on its fire `publishReport`
+  writes `status.json` with the latest values and **no** diarium line, so a queue counter cannot flood the diarium. There
+  is no equality check, so a repeated call still counts as a change. The status build spends the pending flag whenever
+  the status carries the reports, so a heartbeat `tick`, a `ping` or a flip always carries the latest values and a timer
+  that fires afterwards publishes nothing; `publishReport` runs the same tail as `syncBusy`, so a timer picked before a
+  pending kick still writes the flip's line and event. It writes in `error` too (the state stays `error`, only the
+  fields change) and does nothing in `inactive`. A failed write is logged `report: <reason>`; the values stay stored and
+  the next publish carries them. The timer is `busyLoop`'s: it stops when that loop ends, so nothing is armed after
+  `Stop` (D-9).
+  *`inactive` never carries a report.* The status of a stop has the library's own counters only and no reported field —
+  for every report, including one made during the grace wait — and it does not spend that report: the next start's first
+  status carries it.
+  *Lifecycle:* reports made before `Start` are kept and used by the first status, whose state, diarium line and
+  `StatusEvent` are then `busy`; `Stop` clears them right after the heartbeat and `busyLoop` end, so a restart begins
+  from fresh state (D-10) and a report made from that point on belongs to the next start; a failed start keeps them,
+  because a failed start is not a stop.
+  *Enabled state:* `Disabled` reads `agentState.enabled` under `pubMu` — the flag the `enable` command writes, nil (not
+  disabled) before the first start, and the stopped run's value after `Stop` (D-10). A real change of the flag emits
+  `EnableEvent` after `pubMu` is released — after the spec write, and even when that write failed, so the event and
+  `Disabled` agree — and a repeated value emits nothing. A start that cleared a `disabled` flag emits
+  `EnableEvent{true}` right after its spec write succeeds, whether it came from the restart command or from a caller's
+  `Stop` then `Start`. The event is observational: `enable` keeps its duties (the spec, the announce) whatever a
+  listener does, and the event has no diarium line.
+  *Config:* `Config.ReportDebounce` (default 1 s) and `ACTIO_REPORT_DEBOUNCE` in seconds, like the protocol timers; a
+  zero field means "not set", so an explicit zero in an override is not expressible.
+  *Deviations from the reference:* a rejection is a Go error wrapping one sentinel rather than a `TypeError` or
+  `RangeError`; `""` and an empty `tasks` clear the key instead of being written; the calls are safe from any goroutine
+  (they take the leaf mutex), where the reference is single-threaded.
 
 ### Protocol interpretations
 
@@ -334,7 +423,7 @@ Places where the protocol text leaves room and this code chose a reading.
 - **Team metadata is never written.** The protocol makes the team's `actio.json` read-only for agents. Its place is the
   root of the tree (the protocol's `.actio` folder is the scan root). Nothing in the module writes it, and `Scan` skips
   every non-directory entry, so the file is never taken for an agent. `Validate` and `KindOf` know it as kind `actio`.
-- **Configuration.** The protocol says the root should be configurable. Resolution is defaults, then the five `ACTIO_*`
+- **Configuration.** The protocol says the root should be configurable. Resolution is defaults, then the six `ACTIO_*`
   names, then the caller's overrides; the default root is `<home>/.actio`. The library and the CLI share one loader.
 - **Each envelope file is written once.** From its first appearance to its removal at the archive, an envelope is created
   by one atomic rename, never written in place, and removed once. The response is written once per exchange (a second
@@ -389,7 +478,7 @@ Layout:
 |---|---|---|
 | Unit | `*_test.go` next to each source file (package `actio`) | One file per source file; internal seams allowed (`requestor.scanFn`/`callableFn`, `Config.Clock`). |
 | Cross-cutting | `envelope_writes_test.go`, `mechanism_rules_test.go` | Rules that no one source file owns: each envelope name is created once and never written in place (the test's own fsnotify watcher on the inbox), numbers keep their bytes, a peer schema's external `$ref` is refused without a read, an answer that could not be written leaves the exchange unsettled. |
-| Public-API | `attachments_api_test.go` (package `actio_test`) | The attachment flows through exported identifiers only; if one needs an internal, the API is incomplete. |
+| Public-API | `attachments_api_test.go`, `report_api_test.go` (package `actio_test`) | The attachment flows and the report API (D-26) through exported identifiers only; if one needs an internal, the API is incomplete. |
 | End to end | `e2e_a_test.go`, `e2e_b_test.go` | Multi-agent scenarios through the public API on real folders: files, diarium final statuses, events, answer codes. |
 | Vectors | `vectors_test.go`, `../actio-common/vectors` (the shared copy) | Each valid/invalid vector per kind against its validator; valid ones round-trip through the structs. |
 | Drift | `protocol_drift_test.go`, `scaffold_test.go` | Structs match schemas by reflection; the validator refuses a schema with an unknown `type` at compile (the control for a peer's bad schema). Embedded schemas compile through the vector and validate tests. |
@@ -429,14 +518,15 @@ Conventions:
   unrelated events, exact log wording beyond the documented prefixes, timings.
 - `scripts/code-rules.sh` (part of the standing check) greps what no linter does: outside the five, any `os` call not in the
   script's allow-list of non-filesystem functions (tests and `cmd/` exempt), and the mutex declarations against the mutex
-  table's eight.
+  table's nine.
 
 ## Known gaps
 
 - Security features: no signatures, no encryption, no issuer signatures, `security_support: []`, posture `trusted`. A peer
   with any other posture is discarded by `callable`; a base64 body is ignored by the receiver (a base64 response is received without a body, D-14). Codes 200 to 299 are never produced.
 - Acceptance check 104 (`version_not_supported`) is not made; the version is informative.
-- No queueing: a request over `max_parallel` is rejected with 107; `capability_status.queue` is always 0.
+- No queueing: a request over `max_parallel` is rejected with 107. `capability_status.queue` is what the capability
+  reported with `ReportWork` (D-26), never a queue this library keeps.
 - No housekeeping beyond the protocol: no stale-file sweep, no diarium rotation.
 - Local storage must deliver change notifications; there is no polling fallback. Linux is the tested platform.
 - A zero timer in `Config` means "not set"; an explicit zero cannot be expressed.

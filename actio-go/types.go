@@ -5,6 +5,7 @@ package actio
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -135,6 +136,10 @@ func (e *CallError) Error() string {
 	return fmt.Sprintf("actio: cannot call %s/%s: %s", e.Dst, e.Name, e.Reason)
 }
 
+// ErrInvalidReport is what every rejection of Report and ReportWork wraps, so a caller matches it
+// with errors.Is whatever the reason (D-26).
+var ErrInvalidReport = errors.New("actio: invalid report")
+
 // ResultError is an exchange that ended with a response whose result does not follow the
 // capability's published result schema.
 type ResultError struct {
@@ -145,7 +150,7 @@ type ResultError struct {
 func (e *ResultError) Error() string { return "actio: " + e.Message }
 
 // Event is one observability event (agent.OnEvent). Switch on the concrete type:
-// StatusEvent, AnnounceEvent, InreqEvent, OutreqEvent, LogEvent, IgnoredEvent.
+// StatusEvent, AnnounceEvent, EnableEvent, InreqEvent, OutreqEvent, LogEvent, IgnoredEvent.
 type Event interface{ isEvent() }
 
 // StatusEvent reports a change of our own published state.
@@ -153,6 +158,11 @@ type StatusEvent struct{ State StatusState }
 
 // AnnounceEvent reports that we announced ourselves.
 type AnnounceEvent struct{ Text string }
+
+// EnableEvent reports that the agent's enabled state changed: the enable command's new value, or
+// true when a start cleared a disabled flag (D-26). It is emitted after the spec is on disk, and it
+// is observational: the agent cannot veto or delay the enable command (D-26, D-10).
+type EnableEvent struct{ Enabled bool }
 
 // InreqEvent reports an archived incoming exchange and its final status.
 type InreqEvent struct {
@@ -177,6 +187,7 @@ type IgnoredEvent struct {
 
 func (StatusEvent) isEvent()   {}
 func (AnnounceEvent) isEvent() {}
+func (EnableEvent) isEvent()   {}
 func (InreqEvent) isEvent()    {}
 func (OutreqEvent) isEvent()   {}
 func (LogEvent) isEvent()      {}

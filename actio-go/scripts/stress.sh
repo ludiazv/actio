@@ -7,12 +7,14 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-LIFECYCLE='^TestAgent(StartPublishesAndAnnounces|StartAfterStop|StartFailureArmsNothing|BusyWhileWorking|StopIsIdempotent|StopPublishesInactive|RestartHonoursDelay|RestartFailsAtStartClosesDone|StartCancelledDuringAnnounceLeavesInactive|StopDuringStartNoCrash|NuntiumChangeTriggersScan|StopWritesAbandonLinesBeforeInactive|StartFailsAtFirstPublishReturns|SecondStartRootGoneReturns)$'
+LIFECYCLE='^TestAgent(Report[A-Za-z0-9_]*|StartPublishesAndAnnounces|StartAfterStop|StartFailureArmsNothing|BusyWhileWorking|StopIsIdempotent|StopPublishesInactive|RestartHonoursDelay|RestartFailsAtStartClosesDone|StartCancelledDuringAnnounceLeavesInactive|StopDuringStartNoCrash|NuntiumChangeTriggersScan|StopWritesAbandonLinesBeforeInactive|StartFailsAtFirstPublishReturns|SecondStartRootGoneReturns)$'
 # The flake-prone group. TestEnvelopeFilesWrittenOnceAtTheFileLevel asserts an event count (one create, zero
 # writes, one remove per envelope name), so a collector that falls behind, or an archive that races a
 # confirmation, shows up as a short count only under -count>1. TestWatchRealOverflowWakesEverySubscriber
 # floods more files than fsnotify's 4096-event read buffer so the kernel queue can really fill (about 2 s a run).
-FLAKY='^(TestRecvStaleResponseAtStartDoesNotRunWork|TestWatchRealOverflowWakesEverySubscriber|TestRecvInboxLostStopForceSettles|TestAgentRequestRacesStopRaceFree|TestEnvelopeFilesWrittenOnceAtTheFileLevel)$'
+# TestAgentReport05CoalescesIntoOneWrite counts status.json's Create events, so a collector that falls behind
+# shows up as a short count only under -count>1.
+FLAKY='^(TestRecvStaleResponseAtStartDoesNotRunWork|TestWatchRealOverflowWakesEverySubscriber|TestRecvInboxLostStopForceSettles|TestAgentRequestRacesStopRaceFree|TestAgentReport05[A-Za-z0-9_]*|TestEnvelopeFilesWrittenOnceAtTheFileLevel)$'
 # The attachment family: attachment work is file-system work with a callback in the middle of it, so a
 # forum folder left behind, a callback that outruns an archive, or a stop that waits on a callback are
 # things a single pass can miss.
