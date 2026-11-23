@@ -10,6 +10,7 @@ package actio
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -252,15 +253,15 @@ func (a *Agent) checkReport(patch *reportPatch) error {
 	return nil
 }
 
-// checkTask validates one task item: the same rule status.json's tasks array applies (D-26, A3a),
-// the capability it names must be registered, and its text must be valid UTF-8, which the JSON
-// writer would otherwise replace silently.
+// checkTask validates one task item: the same rule status.json's tasks array applies (D-26), the
+// capability it names must be registered, and its text must be valid UTF-8, which the JSON writer
+// would otherwise replace silently.
 func (a *Agent) checkTask(task StatusTask) error {
 	if !utf8.ValidString(task.Name) {
-		return fmt.Errorf("name is not valid UTF-8")
+		return errors.New("name is not valid UTF-8")
 	}
 	if !utf8.ValidString(task.Title) {
-		return fmt.Errorf("title is not valid UTF-8")
+		return errors.New("title is not valid UTF-8")
 	}
 	raw, err := json.Marshal(task) // a NaN progress has no JSON form: that is a rejection too
 	if err != nil {
