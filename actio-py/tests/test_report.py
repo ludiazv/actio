@@ -335,11 +335,21 @@ class ReportTest(ActioTestCase):
             agent.on_event(events.append)
             await bounded(agent.start(), BOUND, "start")
             agent.report(busy=True)
-            await wait_for("a busy file", lambda: doc(status_path(root))["status"] == "busy")
-            self.assertEqual(status_lines(root), ["idle", "busy"])
+            await wait_for(
+                "the busy file and its line",
+                lambda: (
+                    doc(status_path(root))["status"] == "busy"
+                    and status_lines(root) == ["idle", "busy"]
+                ),
+            )
             agent.report(busy=False)
-            await wait_for("an idle file", lambda: doc(status_path(root))["status"] == "idle")
-            self.assertEqual(status_lines(root), ["idle", "busy", "idle"])
+            await wait_for(
+                "the idle file and its line",
+                lambda: (
+                    doc(status_path(root))["status"] == "idle"
+                    and status_lines(root) == ["idle", "busy", "idle"]
+                ),
+            )
             self.assertEqual(live_states(events), ["idle", "busy", "idle"])
             await asyncio.sleep(QUIET)
             self.assertEqual(status_lines(root), ["idle", "busy", "idle"])
@@ -758,8 +768,8 @@ class ReportTest(ActioTestCase):
             await bounded(
                 alpha.command(PEER, "enable", {"enabled": False}), BOUND, "the disable command"
             )
-            await wait_for("the disabled state", lambda: beta.disabled)
-            self.assertEqual(enable_values(events), [False])
+            await wait_for("the disable event", lambda: enable_values(events) == [False])
+            self.assertTrue(beta.disabled)
             before = len(status_lines(root, PEER))
             await bounded(
                 alpha.command(PEER, "restart", {"force": True, "delay": 0}),
@@ -780,7 +790,7 @@ class ReportTest(ActioTestCase):
             await bounded(
                 alpha.command(PEER, "enable", {"enabled": False}), BOUND, "the disable command"
             )
-            await wait_for("the disabled state", lambda: beta.disabled)
+            await wait_for("the disable event", lambda: enable_values(events) == [False])
             await bounded(beta.stop(), BOUND, "stop")
             await bounded(beta.start(), BOUND, "start")
             await wait_for("Enable(True) after the start", lambda: len(enable_values(events)) == 2)
