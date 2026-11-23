@@ -47,6 +47,7 @@ const (
 	goodResponseBody = `{"ts":1792836060,"nonce":"52ffe97b3a5e6e2f00a69edb27551465","signature":null,` +
 		`"error":true,"cancellation":false,"result":{"code":101,"msg":"unknown_capability"},"attachments":[]}`
 	goodConfirmationBody = `{"ts":1792836062,"nonce":"52ffe97b3a5e6e2f00a69edb27551465","signature":null}`
+	goodStatusTask       = `{"capability":"summarize","status":"running"}`
 )
 
 // mutate replaces one top-level key of a JSON document, or deletes it when value is nil.
@@ -105,6 +106,8 @@ func TestValidateAcceptsGoodAndRejectsMinimalBreaks(t *testing.T) {
 			mutate(t, goodResponseBody, "result", nil), "missing result"},
 		{"confirmation body", func(raw []byte) (any, error) { return validateConfirmationBody(raw) }, goodConfirmationBody,
 			mutate(t, goodConfirmationBody, "signature", nil), "missing signature"},
+		{"status task", func(raw []byte) (any, error) { return validateStatusTask(raw) }, goodStatusTask,
+			mutate(t, goodStatusTask, "status", nil), "missing status"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -806,5 +809,35 @@ func TestRequestFileKeepsTheEnvelopeAsWritten(t *testing.T) {
 	}
 	if !bytes.Equal(file.Request, []byte(body)) {
 		t.Errorf("the request envelope came back reordered:\n got %s\nwant %s", file.Request, body)
+	}
+}
+
+// TestValidateStatusTaskRejections: the task item of a report is checked by status.schema.json's own
+// items rule (D-26), not by a hand-written copy of it: a key the schema forbids and a progress above
+// its maximum are rejected the same way the file's array would be.
+func TestValidateStatusTaskRejections(t *testing.T) {
+	bad := []struct {
+		what string
+		raw  string
+	}{
+		{"an unknown key", `{"capability":"summarize","status":"running","note":"x"}`},
+		{"a progress above the maximum", `{"capability":"summarize","status":"running","progress":101}`},
+		{"a status outside the enum", `{"capability":"summarize","status":"almost"}`},
+		{"an eta outside the hh:mm:ss pattern", `{"capability":"summarize","status":"running","eta":"2 min"}`},
+		{"a missing capability", `{"status":"running"}`},
+	}
+	for _, tc := range bad {
+		if _, err := validateStatusTask([]byte(tc.raw)); err == nil {
+			t.Errorf("%s was accepted, want a rejection naming the schema", tc.what)
+		} else if !strings.Contains(err.Error(), "status.schema.json") {
+			t.Errorf("%s: the error does not name the schema: %v", tc.what, err)
+		}
+	}
+	task, err := validateStatusTask([]byte(goodStatusTask))
+	if err != nil {
+		t.Fatalf("the good task item was rejected: %v", err)
+	}
+	if task.Capability != "summarize" || task.Status != "running" {
+		t.Errorf("the decoded task: %+v", task)
 	}
 }

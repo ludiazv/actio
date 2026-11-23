@@ -27,6 +27,9 @@ type Config struct {
 	AnnounceDelay     time.Duration // between a status write and the announce file
 	NuntiumDebounce   time.Duration // one debounced scan per burst of nuntium changes
 	StopGrace         time.Duration // how long Stop waits for the work in progress
+	// ReportDebounce is how long report changes that do not flip busy/idle coalesce into one status
+	// write (D-26).
+	ReportDebounce time.Duration
 
 	Clock func() time.Time // tests replace it; never nil after LoadConfig
 }
@@ -39,16 +42,19 @@ const (
 	defaultAnnounceDelay     = 100 * time.Millisecond
 	defaultNuntiumDebounce   = 1 * time.Second
 	defaultStopGrace         = 30 * time.Second
+	defaultReportDebounce    = 1 * time.Second
 	defaultSync              = "none"
 )
 
-// Environment overrides (*Timers and thresholds*): the three protocol timers are given in seconds.
+// Environment overrides (*Timers and thresholds*): the three protocol timers are given in seconds,
+// and so is the report debounce.
 const (
 	EnvRoot           = "ACTIO_DIR"
 	EnvSync           = "ACTIO_SYNC"
 	EnvHeartbeat      = "ACTIO_HEARTBEAT"
 	EnvConfirmTimeout = "ACTIO_CONFIRM_TIMEOUT"
 	EnvCancelWait     = "ACTIO_CANCEL_WAIT"
+	EnvReportDebounce = "ACTIO_REPORT_DEBOUNCE"
 	EnvMutagenBin     = "ACTIO_MUTAGEN_BIN" // the mutagen provider's binary path
 )
 
@@ -70,6 +76,7 @@ func LoadConfig(overrides Config) (Config, error) {
 		AnnounceDelay:     defaultAnnounceDelay,
 		NuntiumDebounce:   defaultNuntiumDebounce,
 		StopGrace:         defaultStopGrace,
+		ReportDebounce:    defaultReportDebounce,
 		Clock:             time.Now,
 	}
 	// An empty value is different from an unset one: ACTIO_DIR="" is the empty root, which
@@ -89,6 +96,7 @@ func LoadConfig(overrides Config) (Config, error) {
 		{EnvHeartbeat, &cfg.HeartbeatInterval},
 		{EnvConfirmTimeout, &cfg.ConfirmTimeout},
 		{EnvCancelWait, &cfg.CancelWaitTimeout},
+		{EnvReportDebounce, &cfg.ReportDebounce},
 	} {
 		seconds, err := envSeconds(env.key)
 		if err != nil {
@@ -115,6 +123,7 @@ func LoadConfig(overrides Config) (Config, error) {
 		{overrides.AnnounceDelay, &cfg.AnnounceDelay},
 		{overrides.NuntiumDebounce, &cfg.NuntiumDebounce},
 		{overrides.StopGrace, &cfg.StopGrace},
+		{overrides.ReportDebounce, &cfg.ReportDebounce},
 	} {
 		if over.value != 0 {
 			*over.into = over.value
@@ -137,6 +146,7 @@ func LoadConfig(overrides Config) (Config, error) {
 		{"AnnounceDelay", cfg.AnnounceDelay},
 		{"NuntiumDebounce", cfg.NuntiumDebounce},
 		{"StopGrace", cfg.StopGrace},
+		{"ReportDebounce", cfg.ReportDebounce},
 	} {
 		if timed.value <= 0 {
 			return Config{}, fmt.Errorf("actio: config %s must be above zero, got %s", timed.key, timed.value)

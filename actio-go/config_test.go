@@ -17,7 +17,7 @@ import (
 // uses t.Setenv. The tests never run in parallel, so the process environment is safe to mutate.
 func withCleanEnv(t *testing.T) {
 	t.Helper()
-	names := []string{EnvRoot, EnvSync, EnvHeartbeat, EnvConfirmTimeout, EnvCancelWait}
+	names := []string{EnvRoot, EnvSync, EnvHeartbeat, EnvConfirmTimeout, EnvCancelWait, EnvReportDebounce}
 	saved := make(map[string]string, len(names))
 	for _, n := range names {
 		if v, ok := os.LookupEnv(n); ok {
@@ -336,5 +336,51 @@ func TestConfigEmptyHomeYieldsRootSlashActioUnlikeReference(t *testing.T) {
 	}
 	if cfg.Root != "/.actio" {
 		t.Fatalf("Root = %q, want the file system root .actio", cfg.Root)
+	}
+}
+
+// The report debounce (D-26): the default is one second, the environment gives it in seconds like
+// the protocol timers, a bad value is an error naming the variable, and an override wins — while a
+// zero override still means "not set".
+func TestConfigReportDebounce(t *testing.T) {
+	withCleanEnv(t)
+	cfg, err := LoadConfig(Config{})
+	if err != nil {
+		t.Fatalf("LoadConfig with no environment: %v", err)
+	}
+	if cfg.ReportDebounce != time.Second {
+		t.Fatalf("ReportDebounce = %v, want the default 1s", cfg.ReportDebounce)
+	}
+	t.Setenv("ACTIO_REPORT_DEBOUNCE", "0.25") // spelled as the user spells it, not through EnvReportDebounce
+	cfg, err = LoadConfig(Config{})
+	if err != nil {
+		t.Fatalf("LoadConfig with ACTIO_REPORT_DEBOUNCE=0.25: %v", err)
+	}
+	if cfg.ReportDebounce != 250*time.Millisecond {
+		t.Fatalf("ReportDebounce = %v, want 250ms", cfg.ReportDebounce)
+	}
+	cfg, err = LoadConfig(Config{ReportDebounce: 2 * time.Second})
+	if err != nil {
+		t.Fatalf("LoadConfig with an override: %v", err)
+	}
+	if cfg.ReportDebounce != 2*time.Second {
+		t.Fatalf("ReportDebounce = %v, want the override 2s", cfg.ReportDebounce)
+	}
+	cfg, err = LoadConfig(Config{ReportDebounce: 0})
+	if err != nil {
+		t.Fatalf("LoadConfig with a zero override: %v", err)
+	}
+	if cfg.ReportDebounce != 250*time.Millisecond {
+		t.Fatalf("ReportDebounce = %v, want the environment's 250ms (a zero override is not set)", cfg.ReportDebounce)
+	}
+	for _, bad := range []string{"abc", "0", "-1"} {
+		t.Setenv("ACTIO_REPORT_DEBOUNCE", bad)
+		_, err := LoadConfig(Config{})
+		if err == nil {
+			t.Fatalf("ACTIO_REPORT_DEBOUNCE=%s: no error, want one", bad)
+		}
+		if !strings.Contains(err.Error(), "ACTIO_REPORT_DEBOUNCE") {
+			t.Errorf("ACTIO_REPORT_DEBOUNCE=%s: error %q does not name the variable", bad, err)
+		}
 	}
 }

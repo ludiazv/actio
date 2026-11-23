@@ -6,9 +6,9 @@
 #   1. Every write, copy and removal in the tree goes through fileIO: no os file functions outside
 #      io.go, sync.go, watch.go, discovery.go and diarium.go. Tests and cmd/ are exempt (the tests
 #      build fixtures with os directly; the CLI has its own file layer for --as).
-#   2. The sync.(RW)?Mutex declarations in non-test code are exactly the eight the mutex table in
+#   2. The sync.(RW)?Mutex declarations in non-test code are exactly the nine the mutex table in
 #      internals "Runtime model" names (the table below is the source of truth for the check). A
-#      ninth declaration, or a table label with no declaration behind it, fails.
+#      tenth declaration, or a table label with no declaration behind it, fails.
 #
 # Each pattern is self-tested against a fixture line, so a typo in a pattern is a FAIL here rather
 # than a green gate forever. A failing check prints its hits; the script exits 1 at the end.
@@ -52,13 +52,14 @@ selftest "os.Symlink is a hit" "$OSCALL" '	_ = os.Symlink(target, link)'
 selftest "os.Lstat is a hit" "$OSCALL" '	st, err := os.Lstat(path)'
 selftest "os.Getenv is not a hit" "$OSCALL" '	v := os.Getenv("ACTIO_DIR")'
 
-say "2. the mutex declarations are the mutex table's eight"
+say "2. the mutex declarations are the mutex table's nine"
 # The table, by file and field (internals "Runtime model", the mutex table). `sync.go mu` twice on
 # purpose: the provider's run state and one run's process handle are different structs with the
 # same field name in the same file.
 expected='agent.go dispatchMu
 agent.go pubMu
 receiver.go attsMu
+report.go mu
 requestor.go mu
 status.go mu
 sync.go mu
@@ -74,7 +75,7 @@ malformed=$(printf '%s\n' "$actual" | grep -vE '^[A-Za-z0-9_./-]+ [A-Za-z_][A-Za
 [ -z "$malformed" ] && printf 'ok: every declaration parsed into file and field\n' || { printf '%s\n' "$malformed"; bad "a mutex line that is not a declaration (look at it)"; }
 actual=$(printf '%s\n' "$actual" | grep -E '^[A-Za-z0-9_./-]+ [A-Za-z_][A-Za-z0-9_]*$' | sort)
 diffs=$(diff <(printf '%s\n' "$expected") <(printf '%s\n' "$actual"))
-if [ -z "$diffs" ]; then printf 'ok: the eight declarations, exactly\n'; else printf '%s\n' "$diffs"; bad "the mutex declarations differ from the table"; fi
+if [ -z "$diffs" ]; then printf 'ok: the nine declarations, exactly\n'; else printf '%s\n' "$diffs"; bad "the mutex declarations differ from the table"; fi
 selftest "a struct field declaration parses" '(^|[[:space:]])[A-Za-z_][A-Za-z0-9_]*[[:space:]]+sync\.Mutex' '	pubMu       sync.Mutex // the publication of status, spec, announce, the state diarium'
 selftest "a var declaration parses" '[[:space:]]var[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]+sync\.(RW)?Mutex' '		var attsMu sync.Mutex'
 
