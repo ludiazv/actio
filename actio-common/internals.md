@@ -33,8 +33,8 @@ copy differs from `../doc/schemas`, so the copies stay identical.
 
 One JSON file per implementation, `adapters/<impl>.json`, where `<impl>` is `py`, `ts` or `go`. It
 says how to build that implementation and how to start its two test targets: the **echo agent** (a
-long-running process with five capabilities `echo`, `sleep`, `fail`, `off`, `private` and the command
-`noop`) and the **CLI** (`ls`, `diarium`, `call`, `cmd`, `broadcast`, `validate`).
+long-running process with five capabilities `echo`, `sleep`, `fail`, `off`, `private` and the commands
+`noop` and `report`) and the **CLI** (`ls`, `diarium`, `call`, `cmd`, `broadcast`, `validate`).
 
 ```json
 {
@@ -141,6 +141,7 @@ diarium as `completed`, or `dropped` when the source is not listed or the name i
 | `restart` | `{force: bool, delay: seconds}` | Archives the command, goes `inactive`, and after `delay` seconds is `idle` again in the same process. |
 | `ping` | `null` | Refreshes `spec.json` and `status.json` and re-announces. |
 | `noop` | any | The custom command of the examples: does nothing, archived as `completed`. |
+| `report` | `{"busy": bool, "work": {"name": str, "running": int, "queue": int}}`, both keys optional | The other custom command of the examples: the library reports it; `busy` and `capability_status` follow (D-26). A rejected value is a command failure the library logs; the command is still archived `completed`. |
 
 ## CLI contract
 

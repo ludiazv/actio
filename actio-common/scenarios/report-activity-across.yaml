@@ -1,0 +1,69 @@
+# report-activity-across: the D-26 interop scenario. The receiver's echo agent reports its own
+# activity on command (`report`), and the requestor's CLI — another implementation — reads it back:
+# `busy` in its own `ls`, and the reported work in the receiver's `capability_status`.
+#
+# Kind "pair": 9 cells. $requestor supplies the CLI, $receiver supplies the echo agent. What each
+# implementation does with a report (the debounce, msg, tasks, the enabled state) is its own suite's
+# business; here only what crosses the folder tree is asserted: the state and capability_status.
+name: report-activity-across
+about: An agent reports its activity on command, and the peer implementation's CLI reads busy and the reported work from its status.json.
+kind: pair
+
+# The receiver's echo agent, which takes commands from the requestor's CLI.
+agents:
+  rx:
+    commanders: [cli]
+
+steps:
+  # The agent is up: its announce exists and is valid before anything reports.
+  - json:
+      file: nuntium/rx.n.json
+      valid: announce
+
+  # The command that makes the agent report: busy, and the work `echo` accepted (1 running, 4 queued).
+  - cli:
+      args: [cmd, cli, rx, report, '{"busy":true,"work":{"name":"echo","running":1,"queue":4}}']
+      stdout: ["rid: "]
+
+  # The receiver wrote its own status.json: busy, and the reported counts in capability_status.
+  - json:
+      file: rx/status.json
+      expect:
+        status: busy
+        "capability_status[name=echo].running": 1
+        "capability_status[name=echo].queue": 4
+      valid: status
+
+  # The other implementation's reader sees the same state through its own `ls`.
+  - cli:
+      args: [--json, ls]
+      json: {"agents[id=rx].status": busy}
+
+  # And the file that reader just used is valid by its own validator too.
+  - cli:
+      args: [validate, "{root}/rx/status.json"]
+      stdout: ["OK status"]
+
+  # The same command the other way: clear busy and the reported work.
+  - cli:
+      args: [cmd, cli, rx, report, '{"busy":false,"work":{"name":"echo","running":0,"queue":0}}']
+      stdout: ["rid: "]
+
+  # idle again, and the counts back at 0/0. The counts follow the busy flip inside the debounce
+  # window, so this step polls; the default bound is far above the one-second debounce.
+  - json:
+      file: rx/status.json
+      expect:
+        status: idle
+        "capability_status[name=echo].running": 0
+        "capability_status[name=echo].queue": 0
+
+  # Each flip of the state has its own diarium line (D-8), in order.
+  - diarium:
+      agent: rx
+      order:
+        - {event: status, event_data: busy}
+        - {event: status, event_data: idle}
+
+  # Every protocol file of the cell still validates.
+  - validateTree: {}

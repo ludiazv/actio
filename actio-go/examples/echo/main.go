@@ -94,6 +94,31 @@ func main() {
 	if err := agent.OnCommand("noop", noopHandler); err != nil {
 		fatalf("actio echo: OnCommand(noop): %v", err)
 	}
+	// D-26: lets a scenario make the agent report its activity
+	if err := agent.OnCommand("report", func(ctx context.Context, params json.RawMessage, cmd *actio.CommandContext) error {
+		var p struct {
+			Busy *bool `json:"busy"`
+			Work *struct {
+				Name    string `json:"name"`
+				Running int    `json:"running"`
+				Queue   int    `json:"queue"`
+			} `json:"work"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil {
+			return err
+		}
+		if p.Busy != nil {
+			if err := agent.Report(actio.WithBusy(*p.Busy)); err != nil {
+				return err
+			}
+		}
+		if p.Work != nil {
+			return agent.ReportWork(p.Work.Name, p.Work.Running, p.Work.Queue)
+		}
+		return nil
+	}); err != nil {
+		fatalf("actio echo: OnCommand(report): %v", err)
+	}
 	// The library never installs signal handlers; the example does, before Start (as the py example
 	// does): SIGINT/SIGTERM stop the agent gracefully. A signal that arrives during Start waits in
 	// the channel until Start returns. A stop command stops it too; when it is stopped, exit 0.

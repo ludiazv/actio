@@ -100,6 +100,13 @@ agent.capability(OFF, async () => ({}));
 agent.capability(PRIVATE, async () => ({}));
 agent.onCommand("noop", async () => undefined);
 
+// D-26: lets a scenario make the agent report its activity
+agent.onCommand("report", async (params) => {
+  const p = (params ?? {}) as { busy?: boolean; work?: { name: string; running: number; queue: number } };
+  if ("busy" in p) agent.report({ busy: p.busy });
+  if (p.work) agent.reportWork(p.work.name, { running: p.work.running, queue: p.work.queue });
+});
+
 // The library never installs signal handlers; the example does, before start: SIGINT/SIGTERM →
 // graceful lane C, then exit 0. A signal that arrives during start waits for start to settle.
 // (A `stop` command stops the agent too; with every watcher closed, the process then exits 0
