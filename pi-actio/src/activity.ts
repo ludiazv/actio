@@ -5,10 +5,12 @@ import type { ActioAgent } from "actio-ts";
 
 /** What the prompt service reports about its own work, after each transition of D-23. */
 export interface PromptWork {
-  /** Prompts running, the deferred compaction included (D-16): it holds the queue back. */
+  /** Prompts running — prompts only (D-23): a deferred compaction is not a running prompt. */
   running: number;
   /** Prompts waiting in the FIFO queue. */
   queue: number;
+  /** The prompt service's deferred compaction (D-16): it makes the agent busy, not busy-with-a-prompt. */
+  compacting: boolean;
   /** `prompt <id> from <src>` for the oldest running prompt; `null` when none runs. */
   msg: string | null;
 }
@@ -24,10 +26,12 @@ export interface PromptWork {
 export class Activity {
   private agent: ActioAgent;
   private exposePrompt: boolean;
-  // The three inputs of busy (D-23): a pi run, a compaction, and prompt-service work.
+  // The four inputs of busy (D-23): a pi run, a compaction, prompt-service work, and the
+  // prompt service's own deferred compaction.
   private run = false;
   private compaction = false;
   private promptRunning = 0;
+  private promptCompacting = false;
   // What was reported last, so only a change is reported.
   private busy = false;
   private work: { running: number; queue: number } | null = null;
@@ -53,6 +57,7 @@ export class Activity {
   /** The prompt service's counts and message, after each transition of D-23. */
   setPromptWork(work: PromptWork): void {
     this.promptRunning = work.running;
+    this.promptCompacting = work.compacting;
     this.publishBusy();
     if (!this.exposePrompt) return;
     if (this.work === null || this.work.running !== work.running || this.work.queue !== work.queue) {
@@ -67,9 +72,14 @@ export class Activity {
     }
   }
 
-  /** busy = a run, a compaction, or prompt-service work; reported only when it flips (D-23). */
+  /**
+   * busy = a run, a compaction, a running prompt, or the prompt service's deferred compaction;
+   * reported only when it flips (D-23). The deferred compaction holds busy because pi's own
+   * `session_before_compact` comes later than the deferral, and a compaction with nothing to
+   * compact never fires it.
+   */
   private publishBusy(): void {
-    const busy = this.run || this.compaction || this.promptRunning > 0;
+    const busy = this.run || this.compaction || this.promptRunning > 0 || this.promptCompacting;
     if (busy === this.busy) return;
     this.busy = busy;
     this.safely(() => this.agent.report({ busy }));

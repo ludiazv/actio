@@ -124,8 +124,8 @@ test("busy holds through a compaction and clears when it fails (D-23)", () => {
 test("a running prompt makes the agent busy with no pi run, and it clears when the prompt ends (D-23, D-14)", () => {
   const agent = makeAgent();
   const activity = new Activity(agent.agent, true);
-  activity.setPromptWork({ running: 1, queue: 0, msg: "prompt aaaaaaaa from peer-1" });
-  activity.setPromptWork({ running: 0, queue: 0, msg: null });
+  activity.setPromptWork({ running: 1, queue: 0, compacting: false, msg: "prompt aaaaaaaa from peer-1" });
+  activity.setPromptWork({ running: 0, queue: 0, compacting: false, msg: null });
   assert.deepEqual(agent.reports, [
     { busy: true },
     { msg: "prompt aaaaaaaa from peer-1" },
@@ -142,9 +142,21 @@ test("with exposePrompt off busy is still reported and reportWork is never calle
   const agent = makeAgent();
   const activity = new Activity(agent.agent, false);
   activity.setRun(true);
-  activity.setPromptWork({ running: 2, queue: 3, msg: "prompt aaaaaaaa from peer-1" });
+  activity.setPromptWork({ running: 2, queue: 3, compacting: false, msg: "prompt aaaaaaaa from peer-1" });
   assert.deepEqual(agent.reports, [{ busy: true }]);
   assert.deepEqual(agent.work, []);
+});
+
+test("a deferred compaction makes the agent busy and reports no prompt running (D-23, D-16)", () => {
+  const agent = makeAgent();
+  const activity = new Activity(agent.agent, true);
+  activity.setPromptWork({ running: 0, queue: 1, compacting: true, msg: null });
+  assert.deepEqual(agent.reports, [{ busy: true }]);
+  // The count names prompts only: a peer must not see one running.
+  assert.deepEqual(agent.work, [{ name: "prompt", running: 0, queue: 1 }]);
+  activity.setPromptWork({ running: 0, queue: 1, compacting: false, msg: null });
+  assert.deepEqual(agent.reports, [{ busy: true }, { busy: false }]);
+  assert.deepEqual(agent.work.length, 1); // the counts did not change, so nothing was reported
 });
 
 // -- item 7: the work counts and msg ----------------------------------------------------------
@@ -191,7 +203,7 @@ test("a cancel changes the reported work (D-23, D-15)", async () => {
   assert.deepEqual(h.counts().at(-1), ["prompt", 0, 0]);
 });
 
-test("the deferred compaction counts as running work and holds busy (D-23, D-16)", async () => {
+test("a deferred compaction holds busy and reports no prompt running (D-23, D-16)", async () => {
   const h = makeService();
   h.state.autoError = false;
   await h.call("prompt", { msg_prompt: "first" });
@@ -199,13 +211,12 @@ test("the deferred compaction counts as running work and holds busy (D-23, D-16)
   h.pi.settled(false, h.ctx); // the settle ends the prompt and starts the compaction
   assert.deepEqual(h.counts(), [
     ["prompt", 1, 0],
-    ["prompt", 0, 0],
-    ["prompt", 1, 0], // the compaction in flight is running work: it holds the queue back
+    ["prompt", 0, 0], // the compaction in flight adds no running prompt
   ]);
   assert.deepEqual(h.busy(), [true, false, true]);
   h.state.compact!.onComplete?.();
+  assert.deepEqual(h.busy(), [true, false, true, false]);
   assert.deepEqual(h.counts().at(-1), ["prompt", 0, 0]);
-  assert.deepEqual(h.busy().at(-1), false);
 });
 
 // -- item 8: a report never breaks a prompt ---------------------------------------------------

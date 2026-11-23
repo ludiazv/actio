@@ -258,7 +258,7 @@ export class PromptService {
   private startCompaction(): void {
     if (this.ctx === undefined) return;
     this.compacting = true;
-    // D-23: a deferred compaction is running work of the prompt service: it holds the queue back.
+    // D-23: the deferral is a change of the reported work: busy, with no prompt running.
     this.publishWork();
     const after = (): void => {
       // pi runs `onError` even when `onComplete` throws, so the callback must fire once. And it
@@ -276,13 +276,15 @@ export class PromptService {
 
   /**
    * D-23: the prompt service's work, published after each transition of the queue and the run.
-   * The deferred compaction counts as running work (D-16), which is what makes busy hold.
+   * `running` counts prompts only; the deferred compaction (D-16) is its own flag, which makes the
+   * agent busy without claiming a prompt that is not running.
    */
   private publishWork(): void {
     if (this.activity === undefined) return;
     this.activity.setPromptWork({
-      running: this.running.size + (this.compacting ? 1 : 0),
+      running: this.running.size,
       queue: this.queue.length,
+      compacting: this.compacting,
       msg: this.workMsg(),
     });
   }
