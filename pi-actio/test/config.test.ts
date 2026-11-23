@@ -24,6 +24,9 @@ test("loadConfig: a missing file means all defaults", () => {
     assert.equal(config.disabled, false);
     assert.equal(config.json, false);
     assert.equal(config.reportActivity, false);
+    // D-22 and D-24: the two new keys, at their defaults.
+    assert.equal(config.cleanContext, true);
+    assert.equal(config.compactThinking, undefined);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -43,6 +46,8 @@ test("loadConfig: a full valid file is returned as written", () => {
         disabled: true,
         json: true,
         reportActivity: true,
+        cleanContext: false,
+        compactThinking: "low",
       }),
     );
     assert.deepEqual(loadConfig(file, cwd), {
@@ -54,7 +59,47 @@ test("loadConfig: a full valid file is returned as written", () => {
       disabled: true,
       json: true,
       reportActivity: true,
+      cleanContext: false,
+      compactThinking: "low",
     });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// D-22 and D-24: the two keys of this change, in both states.
+test("loadConfig: cleanContext absent means true, an explicit false is kept (D-22)", () => {
+  const { dir, file, cwd } = scratch();
+  try {
+    writeFileSync(file, JSON.stringify({ agentId: "alpha" }));
+    assert.equal(loadConfig(file, cwd).cleanContext, true);
+    writeFileSync(file, JSON.stringify({ agentId: "alpha", cleanContext: false }));
+    assert.equal(loadConfig(file, cwd).cleanContext, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("loadConfig: every pi thinking level is accepted for compactThinking (D-24)", () => {
+  const { dir, file, cwd } = scratch();
+  try {
+    for (const level of ["off", "minimal", "low", "medium", "high", "xhigh", "max"]) {
+      writeFileSync(file, JSON.stringify({ agentId: "alpha", compactThinking: level }));
+      assert.equal(loadConfig(file, cwd).compactThinking, level, level);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("loadConfig: a compactThinking outside pi's levels is an invalid file naming the path (D-24, D-2)", () => {
+  const { dir, file, cwd } = scratch();
+  try {
+    writeFileSync(file, JSON.stringify({ agentId: "alpha", compactThinking: "ultra" }));
+    assert.throws(
+      () => loadConfig(file, cwd),
+      (err: Error) => err.message.startsWith(`${file}: `) && err.message.includes("compactThinking"),
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

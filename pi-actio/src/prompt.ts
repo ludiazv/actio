@@ -3,6 +3,7 @@
 import { randomBytes } from "node:crypto";
 import type { AgentEndEvent, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { ActioError, type ActioAgent, type Capability, type CapabilityContext } from "actio-ts";
+import type { Activity } from "./activity.js";
 import type { History } from "./history.js";
 
 /** The part of the extension API the queue needs; `on` is used for `agent_end`/`agent_settled`. */
@@ -15,6 +16,8 @@ export interface PiSurface {
 interface PromptEntry {
   status: "queued" | "running" | "done";
   msg?: string;
+  /** The peer that sent it, so the reported `msg` can name it (D-23). */
+  src: string;
   answer?: string;
 }
 
@@ -32,10 +35,13 @@ export class PromptService {
   // D-16: a compaction is in flight, or was requested while busy and is deferred.
   private compacting = false;
   private compactPending = false;
+  /** D-23: the reported work, when the prompt service is on. */
+  private activity: Activity | undefined;
 
-  constructor(pi: PiSurface, history: History) {
+  constructor(pi: PiSurface, history: History, activity?: Activity) {
     this.pi = pi;
     this.history = history;
+    this.activity = activity;
     // `agent_end` can fire more than once per settle (retries), so keep the last answer.
     pi.on("agent_end", (event) => {
       this.lastAnswer = PromptService.answerOf(event.messages);
@@ -51,6 +57,8 @@ export class PromptService {
         }
       }
       this.running.clear();
+      // D-23: the settle ended the running prompts.
+      this.publishWork();
       // Then, if idle: a deferred compaction starts before the queue (D-16).
       if (ctx.isIdle()) {
         if (this.compactPending) {
@@ -60,6 +68,8 @@ export class PromptService {
           this.sendNext();
         }
       }
+      // D-23: a deferred compaction started, or a queued prompt was sent.
+      this.publishWork();
     });
   }
 
@@ -149,17 +159,19 @@ export class PromptService {
     const busy = this.busy();
     let outcome: string;
     if (!busy) {
-      this.send(id, p.msg_prompt);
+      this.send(id, p.msg_prompt, ctx.src);
       outcome = "running";
     } else if (p.asap === true && !this.compacting) {
-      this.send(id, p.msg_prompt, { deliverAs: "steer" });
+      this.send(id, p.msg_prompt, ctx.src, { deliverAs: "steer" });
       outcome = "running";
     } else {
-      this.entries.set(id, { status: "queued", msg: p.msg_prompt });
+      this.entries.set(id, { status: "queued", msg: p.msg_prompt, src: ctx.src });
       this.queue.push(id);
       outcome = "queued";
     }
     this.history.addPrompt({ src: ctx.src, capability: "prompt", promptId: id, outcome });
+    // D-23: a prompt accepted, sent or queued, is a change of the reported work.
+    this.publishWork();
     return { prompt_id: id };
   }
 
@@ -174,6 +186,8 @@ export class PromptService {
     this.queue = this.queue.filter((queued) => queued !== id);
     if (this.running.delete(id)) this.ctx?.abort();
     this.history.addPrompt({ src: ctx.src, capability: "cancel", promptId: id, outcome: "cancelled" });
+    // D-23: a cancel changes the reported work.
+    this.publishWork();
     return null;
   }
 
@@ -220,8 +234,8 @@ export class PromptService {
   }
 
   /** Sends a prompt (plain, or steered) and marks it running. */
-  private send(id: string, msg: string, options?: { deliverAs: "steer" }): void {
-    this.entries.set(id, { status: "running", msg });
+  private send(id: string, msg: string, src: string, options?: { deliverAs: "steer" }): void {
+    this.entries.set(id, { status: "running", msg, src });
     this.running.add(id);
     this.pi.sendUserMessage(msg, options);
   }
@@ -232,7 +246,7 @@ export class PromptService {
     if (id === undefined) return;
     const entry = this.entries.get(id);
     if (entry === undefined || entry.msg === undefined) return;
-    this.send(id, entry.msg);
+    this.send(id, entry.msg, entry.src);
   }
 
   /** D-14/D-16: busy = !isIdle, a prompt running, or a compaction in flight. */
@@ -244,14 +258,42 @@ export class PromptService {
   private startCompaction(): void {
     if (this.ctx === undefined) return;
     this.compacting = true;
+    // D-23: a deferred compaction is running work of the prompt service: it holds the queue back.
+    this.publishWork();
     const after = (): void => {
       // pi runs `onError` even when `onComplete` throws, so the callback must fire once. And it
       // checks busy(), not isIdle(): a plain send while a prompt is running breaks D-14.
       if (!this.compacting) return;
       this.compacting = false;
+      // D-23: the compaction ended.
+      this.publishWork();
       if (!this.busy()) this.sendNext();
+      // D-23: and the queue may have moved with it.
+      this.publishWork();
     };
     this.ctx.compact({ onComplete: after, onError: after });
+  }
+
+  /**
+   * D-23: the prompt service's work, published after each transition of the queue and the run.
+   * The deferred compaction counts as running work (D-16), which is what makes busy hold.
+   */
+  private publishWork(): void {
+    if (this.activity === undefined) return;
+    this.activity.setPromptWork({
+      running: this.running.size + (this.compacting ? 1 : 0),
+      queue: this.queue.length,
+      msg: this.workMsg(),
+    });
+  }
+
+  /** D-23: `prompt <id> from <src>` names the oldest running prompt; `null` when none runs. */
+  private workMsg(): string | null {
+    for (const id of this.running) {
+      const entry = this.entries.get(id);
+      if (entry !== undefined) return `prompt ${id} from ${entry.src}`;
+    }
+    return null;
   }
 
   /** The last assistant text of an `agent_end` ("" when there is none). */

@@ -17,7 +17,18 @@ export interface Config {
   disabled: boolean;
   json: boolean;
   reportActivity: boolean;
+  /** D-22: what an absent `clean_context` means for a `prompt`. */
+  cleanContext: boolean;
+  /** D-24: the thinking level of every compaction summary; absent leaves compaction exactly pi's. */
+  compactThinking?: CompactThinking;
 }
+
+/**
+ * pi's thinking levels, `off` included (D-24). pi calls this union `ThinkingLevel` in
+ * `pi-agent-core/dist/types.d.ts:300`, the type `compact()` takes, but the extension API does not
+ * re-export it, so the seven members are written out here and matched by the schema below.
+ */
+export type CompactThinking = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
 /** The TypeBox schema of the file; every key optional, no extras (D-1…D-5). */
 const Schema = Type.Object(
@@ -30,6 +41,20 @@ const Schema = Type.Object(
     disabled: Type.Optional(Type.Boolean()),
     json: Type.Optional(Type.Boolean()),
     reportActivity: Type.Optional(Type.Boolean()),
+    // D-22: the default of the `prompt` parameter `clean_context`.
+    cleanContext: Type.Optional(Type.Boolean()),
+    // D-24: pi's seven thinking levels; any other value is an invalid file (D-2). Absent means pi's own.
+    compactThinking: Type.Optional(
+      Type.Union([
+        Type.Literal("off"),
+        Type.Literal("minimal"),
+        Type.Literal("low"),
+        Type.Literal("medium"),
+        Type.Literal("high"),
+        Type.Literal("xhigh"),
+        Type.Literal("max"),
+      ]),
+    ),
   },
   { additionalProperties: false },
 );
@@ -77,6 +102,7 @@ export function loadConfig(file?: string, cwd?: string): Config {
         disabled: false,
         json: false,
         reportActivity: false,
+        cleanContext: true,
       };
     }
     throw err;
@@ -100,6 +126,8 @@ export function loadConfig(file?: string, cwd?: string): Config {
     disabled?: boolean;
     json?: boolean;
     reportActivity?: boolean;
+    cleanContext?: boolean;
+    compactThinking?: CompactThinking;
   };
   return {
     agentId: d.agentId ?? defaultAgentId(dir),
@@ -110,5 +138,7 @@ export function loadConfig(file?: string, cwd?: string): Config {
     disabled: d.disabled ?? false,
     json: d.json ?? false,
     reportActivity: d.reportActivity ?? false,
+    cleanContext: d.cleanContext ?? true,
+    compactThinking: d.compactThinking,
   };
 }
