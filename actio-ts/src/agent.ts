@@ -516,7 +516,7 @@ export class ActioAgent {
     this.scanTimer = undefined;
     if (this.reportTimer !== undefined) clearTimeout(this.reportTimer); // D-26: no report publish survives lane C
     this.reportTimer = undefined;
-    this.clearReports(); // D-26, D-10: a fresh start begins from fresh state; D-9 keeps C1 clean elsewhere
+    this.clearReports(); // D-26, D-10: the next start begins from fresh state (`statusFor` keeps C1's `inactive` free of reports)
     // (2) the grace wait (D-9: only in-flight WORK). The requestor is NOT stopped yet: a handler may
     // still issue a request and receive its response inside `stopGrace`. `force` skips the wait,
     // it does not reorder the steps.
