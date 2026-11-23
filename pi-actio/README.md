@@ -14,6 +14,7 @@ team, calls other agents' capabilities, and can let the team send prompts into t
 | one tool | `actio`, with three commands: `list-team`, `info`, `call` |
 | one command | `/actio`, the Actio Explorer overlay |
 | optional | the **prompt service**: the capabilities `prompt`, `cancel`, `retrieve`, `compact` |
+| automatic | the agent **reports its work**: `busy` while pi runs or compacts, and the prompt counts |
 | optional | **activity notifications** (`reportActivity`) |
 | configuration | one JSON file, `actio.json`, read on load and on `/reload` |
 
@@ -39,7 +40,7 @@ checkout's dependencies first ([internals.md](internals.md) §11).
 
 Location: the pi agent directory — `$PI_CODING_AGENT_DIR/actio.json`, by default `~/.pi/agent/actio.json`.
 
-**Every key is optional**, and those eight keys are the whole language: a file that is not valid JSON, has an
+**Every key is optional**, and those ten keys are the whole language: a file that is not valid JSON, has an
 unknown key, has a wrong type, or has a bad agent id (`agentId` or an `acceptPrompt` item) registers
 **nothing** and shows one notification naming the file and the first error. Fix it and `/reload`.
 
@@ -54,7 +55,9 @@ A complete file, every key spelled out:
   "acceptPrompt": ["oracle-9c1e", "scribe-7b3d"],
   "disabled": false,
   "json": false,
-  "reportActivity": true
+  "reportActivity": true,
+  "cleanContext": true,
+  "compactThinking": "low"
 }
 ```
 
@@ -84,6 +87,8 @@ and the shortest file there is, which means the same as no file at all:
 | `disabled` | boolean | `false` | `true`: the extension is fully off — no agent, no tool, no command |
 | `json` | boolean | `false` | `true`: tool results are JSON instead of Markdown |
 | `reportActivity` | boolean | `false` | notify the pi user about received requests and finished calls |
+| `cleanContext` | boolean | `true` | what a `prompt` without `clean_context` means: `true` starts the run with no earlier conversation (§The prompt service) |
+| `compactThinking` | `off` `minimal` `low` `medium` `high` `xhigh` `max` | unset | the thinking level of every compaction summary of the session; unset leaves compaction exactly pi's |
 
 The default `agentId` is the current folder's name, with characters outside `[a-zA-Z0-9_-]` replaced by `_`,
 cut to 27 characters, plus `-` and four random hex characters. It stays the same across `/reload`, `/new` and
@@ -98,7 +103,7 @@ The model uses it; parameters in italics are optional.
 | Command | Does |
 | --- | --- |
 | `actio {command: "list-team"}` | a fresh scan of the team, one bullet per agent: id, description, capability names. `No visible agents.` when the team is empty |
-| `actio {command: "info", id: "<agent>", capability: *"name"*}` | that agent's status, health and namespaces, and its capabilities with their parameters and result schemas. Without `capability`, all of them. An unknown name is an error that lists the real ones |
+| `actio {command: "info", id: "<agent>", capability: *"name"*}` | that agent's status, health and namespaces, and its capabilities with their parameters and result schemas. Without `capability`, all of them. An unknown name is an error that lists the real ones. It also shows what that agent **reported about its own work** (§The prompt service) |
 | `actio {command: "call", target: "<id>/<capability>", params: *{…}*}` | calls a peer and **waits** for the answer. Press Escape to cancel it |
 
 Before a call is sent, the target is checked against the team and the parameters against the published
@@ -115,7 +120,7 @@ Set `exposePrompt: true`. The agent then publishes four capabilities. A peer cal
 
 | Capability | Parameters | Answers |
 | --- | --- | --- |
-| `prompt` | `{ msg_prompt, asap? }` | `{ prompt_id }` — 8 lower-case hex characters |
+| `prompt` | `{ msg_prompt, asap?, clean_context? }` | `{ prompt_id }` — 8 lower-case hex characters |
 | `retrieve` | `{ prompt_id }` | `{ status: "queued" \| "running" \| "done", response }` — `response` is the run's final text |
 | `cancel` | `{ prompt_id }` | `null` |
 | `compact` | `{}` | `null`, always |
@@ -124,6 +129,31 @@ Behavior worth knowing:
 
 - When the session is busy, a new prompt is **queued** and sent when the run settles. `asap: true` instead
   **steers** the running one, and a steered prompt shares that run's answer.
+- **Clean and keep.** `clean_context: true` starts the run with no earlier conversation: the model sees the
+  system prompt and that prompt, and the session is **cut** at that point — everything before it is replaced by
+  the one-line summary `The earlier conversation was cleared for a new prompt.` `clean_context: false` continues
+  the context as it is: everything since the last cut. An absent `clean_context` means `cleanContext` from
+  `actio.json` (default `true`), and the `prompt` schema publishes that default, so a peer learns it from
+  `info`. The cut is a real session boundary, not a filter: the context stays small enough that pi's own
+  threshold compaction never fires for messages the model was never sent, and a later compaction summarizes
+  only what came after the last cut — never an unrelated task.
+- **`asap: true` with `clean_context: true` is refused** with `ActioError 1001`: a steered prompt joins a run
+  that is already going, so it cannot start clean. Nothing is queued and no id is drawn. `asap: true` with
+  `clean_context` absent is accepted and continues the context — the default applies only to a prompt that can
+  honour it.
+- **What the team sees while pi works.** The agent reports itself **`busy`** from the start of a run to its
+  settle — whoever started it, the local user included — and while a compaction runs. With the prompt service
+  on, its `capability_status` says how many prompts are `running` and how many are `queue`d, and `msg` names the
+  oldest running one as `prompt <id> from <peer>` — the sender, never the content. A peer reads all of it from
+  the `info` call it already makes: JSON gains `capability_status`, `contention` and `msg`; Markdown gains one
+  `Work:` line, e.g. `Work: prompt 1 running, 2 queued · msg: prompt 4f2a9c31 from oracle-9c1e`. A run the local
+  user typed reports `busy` and nothing else about it. A flip of `busy` is published at once; the counts are
+  published at most once a second, so a peer's numbers can lag by up to that.
+- **The compaction level.** With `compactThinking` set, every summary pi writes for this session — `/compact`,
+  the threshold, overflow recovery, and the `compact` capability — is produced at that level instead of the
+  session's, and the session's own level is untouched. It changes nothing for a model registered with
+  `reasoning: false`: pi sends a thinking level only to a reasoning model, and the switch for the others is
+  model configuration (`samplingParams`, `thinkingLevelMap`), not a key of this extension.
 - Two prompts sent back to back while the session is idle: the second is queued.
 - `retrieve` of a `done` prompt returns the answer and **forgets** the id; a second `retrieve` of the same id
   is `ActioError 1000`. `cancel` forgets it in any state. An unknown id is the same error 1000.
@@ -167,10 +197,15 @@ means.
 - The prompt service answers with the run's final text: no streaming, no mid-run output, no model choice.
 - The Explorer cannot show the resolved actio root when `actioDir` is unset; set `actioDir` to see the path in
   the header.
-- A compaction started **by the pi user** (`/compact`) is outside the extension's view: a prompt queued during
-  it waits for the next run, and an `asap` prompt sent during it never reaches the model and is later reported
-  `done` with the next run's answer. Every compaction requested through the prompt service is waited for and
-  then run.
+- A compaction started **by the pi user** (`/compact`) is outside the prompt service's queue: a prompt queued
+  during it waits for the next run, and an `asap` prompt sent during it never reaches the model and is later
+  reported `done` with the next run's answer. The team does at least see the agent `busy` while it runs. Every
+  compaction requested through the prompt service is waited for and then run.
+- `compactThinking` does nothing for a model registered with `reasoning: false`, and pi keeps the **last**
+  `session_before_compact` result it is given: with another compaction extension loaded, the extension order
+  decides which one wins.
+- A clean prompt's cut is a session boundary, not a filter: nothing a peer can undo, and a cut that had not
+  reached its `turn_end` when the session reloaded is lost with the rest of the prompt service's state.
 - No protocol commands, no attachments, no retries.
 
 ## Where the details are

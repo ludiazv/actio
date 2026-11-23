@@ -11,27 +11,30 @@ document is the map to them.
 
 ## 1. The shape of the code
 
-Eight source modules, about 1 070 lines, and four test files plus a fake-Pi harness.
+Ten source modules, about 1 480 lines, seven test files, a fake model provider, and an end-to-end smoke run.
 
 ```
-src/index.ts     98  the extension entry: config, the tool, the command, the prompt service, the lifecycle
-src/config.ts    113 one JSON file: its schema, defaults, the computed agent id (D-1…D-5)
-src/team.ts      128 the ActioAgent wrapper: lifecycle, the team view without this agent, calls with history
-src/tool.ts       57 the single `actio` tool: list-team, info, call — three commands, nothing else
-src/format.ts     92 rendering of tool results: Markdown for humans, JSON for `json: true` (D-20)
-src/prompt.ts    268 the prompt service: four capabilities, the queue, the compaction interplay
-src/history.ts    67 in-memory records of what this session did and received, plus change listeners (D-19)
-src/explorer.ts  248 the /actio overlay: the team, the outgoing calls, the received prompt requests
+src/index.ts      115  the extension entry: config, the tool, the command, the prompt service, the reported work, the lifecycle
+src/config.ts     143  one JSON file: its schema, defaults, the computed agent id (D-1…D-5, D-22, D-24)
+src/team.ts       128  the ActioAgent wrapper: lifecycle, the team view without this agent, calls with history
+src/tool.ts        67  the single `actio` tool: list-team, info, call — three commands, nothing else
+src/format.ts     113  rendering of tool results: Markdown for humans, JSON for `json: true` (D-20, D-25)
+src/activity.ts    96  the reported work: the only module that calls `report` and `reportWork` (D-23, actio-ts D-26)
+src/prompt.ts     406  the prompt service: four capabilities, the queue, the compaction interplay, the clean-context cut (D-22)
+src/compaction.ts  94  compaction summaries at the configured thinking level (D-24)
+src/history.ts     67  in-memory records of what this session did and received, plus change listeners (D-19)
+src/explorer.ts   248  the /actio overlay: the team, the outgoing calls, the received prompt requests
 ```
 
 Imports from outside the package, in full:
 
 | Specifier | Used by | Where it comes from at runtime |
 | --- | --- | --- |
-| `actio-ts` | `team.ts`, `prompt.ts`, `index.ts` | our one real dependency (`dependencies`) |
-| `@earendil-works/pi-coding-agent` | `index.ts`, `team.ts`, `tool.ts`, `explorer.ts` | the host, aliased by Pi's loader |
-| `@earendil-works/pi-tui`, `@earendil-works/pi-ai` | `explorer.ts`, `prompt.ts` | the host, aliased by Pi's loader |
-| `typebox`, `typebox/value` | `config.ts`, `prompt.ts` | the host, aliased by Pi's loader |
+| `actio-ts` | `activity.ts`, `format.ts`, `prompt.ts`, `team.ts` | our one real dependency (`dependencies`) |
+| `@earendil-works/pi-coding-agent` | `compaction.ts`, `config.ts`, `explorer.ts`, `index.ts`, `prompt.ts`, `tool.ts` | the host, aliased by Pi's loader |
+| `@earendil-works/pi-tui` | `explorer.ts` | the host, aliased by Pi's loader |
+| `@earendil-works/pi-ai` | `compaction.ts`, `tool.ts` | the host, aliased by Pi's loader |
+| `typebox`, `typebox/value` | `config.ts`, `tool.ts` | the host, aliased by Pi's loader |
 
 Two rules follow from that table. The host-provided packages are declared in `peerDependencies` with `"*"`
 and never in `dependencies`: Pi *"suppresses automatic peer installation"*, and a physical copy of them
@@ -39,8 +42,11 @@ and never in `dependencies`: Pi *"suppresses automatic peer installation"*, and 
 initialization work"*, which Pi reports as an extension warning. And this package holds **no protocol
 logic**: it never reads or writes the actio root, it only calls the `actio-ts` package entry.
 
-`test/faux.ts` is a 83-line fake of the Pi extension API: an `ExtensionAPI` that records registrations and an
-`ExtensionContext` with the hooks the extension uses. Everything here is testable without a terminal.
+`test/faux.ts` is a fake **model provider**: pi's own faux core behind `pi.registerProvider("faux", …)`, so
+`npm run smoke` drives the extension inside real pi with no LLM call. The unit tests need no pi at all: each
+builds the `ExtensionAPI` and `ExtensionContext` surface it uses as a recording stub (`makePi` and `makeCtx` in
+`test/prompt.test.ts`, `test/activity.test.ts`, `test/compaction.test.ts`). Everything but the smoke run is
+testable without a terminal.
 
 ## 2. Entry and lifecycle (`index.ts`)
 
@@ -49,16 +55,51 @@ The default export receives `ExtensionAPI` and does, in order:
 1. `loadConfig()`; an invalid file applies D-2 and a `disabled` file returns — **nothing is registered**, not
    even the command (D-3).
 2. Register the `actio` tool and the `/actio` command (registration is cheap; the agent is not started yet).
-3. Build `Team`, `History`, and `PromptService` when `exposePrompt` is on; register the four prompt
-   capabilities **before** `start()`.
+3. Build `Team`, `History`, `Activity` (D-23), and `PromptService` when `exposePrompt` is on — the service
+   gets `config.cleanContext` — and register the four prompt capabilities **before** `start()`.
 4. `session_start`: bind the latest `ctx`, then `await team.start()`; a failure is notified and the tool then
    answers "actio agent is not running" (D-7).
-5. `session_shutdown`: `team.stop({ force: true })` — quitting must never wait out actio-ts's 30 s grace
-   period. In-flight inbound requests are answered `300`, outbound ones are abandoned (D-7).
-6. `agent_settled` / `agent_end`: the prompt service's clock (D-14, D-16).
+5. The activity hooks and `registerCompaction(pi, config)` (§6): `agent_start`, `agent_settled`,
+   `session_before_compact`, `session_compact`, `session_compact_failed`.
+6. `session_shutdown`: `team.stop()` → `agent.stop({ force: true })` — quitting must never wait out actio-ts's
+   30 s grace period. In-flight inbound requests are answered `300`, outbound ones are abandoned (D-7).
+
+The prompt service registers its own hooks in its constructor (`agent_end`, `agent_settled`, `context`,
+`turn_end`), so its state and its handlers are built together.
 
 `ctx` is re-bound on every `session_start` because Pi hands a fresh context per session; the handlers close
 over a mutable cell, not over the first context.
+
+### The Pi hooks, and what each is used for
+
+| Hook | Registered by | Used for |
+| --- | --- | --- |
+| `session_start` | `index.ts` | re-bind `ctx`, `prompt.bind(ctx)`, `team.start()` (D-7) |
+| `session_shutdown` | `index.ts` | `team.stop()` (D-7) |
+| `agent_start` | `index.ts` | `activity.setRun(true)`: busy for a run whoever started it (D-23) |
+| `agent_settled` | `index.ts`, `prompt.ts` | busy off (D-23); the running prompts become `done`, and the queue or the deferred compaction runs (D-14, D-16) |
+| `agent_end` | `prompt.ts` | the run's last assistant text, kept as the answer (D-14) |
+| `context` | `prompt.ts` | the clean-context filter, only while a cut is pending (D-22) |
+| `turn_end` | `prompt.ts` | the clean-context boundary, once (D-22) |
+| `session_before_compact` | `index.ts` (busy) and `compaction.ts` (the level, only when `compactThinking` is set) | D-23, D-24 |
+| `session_compact`, `session_compact_failed` | `index.ts` | busy off: Pi closes every compaction that opened with one of the two (D-23) |
+
+What the code relies on Pi 1.4/1.5 to do, hook by hook — each of these is load-bearing, and all of them are
+pinned by a test or a smoke step:
+
+- **`turn_end`** fires for every turn of a run that started, an aborted run included, and its result may carry
+  `entries`. A `compaction` draft — `{ type: "compaction", summary, firstKeptEntryId }` — is written to the
+  session exactly as Pi's own compaction is, so from then on Pi builds the context from that cut.
+- **`context`** hands over the messages that will be sent and may answer with a shorter list. Pi renders a
+  compaction entry into that list as a **user** message carrying its summary prefix, so a cut point is found by
+  **order**, never by counting user messages.
+- **`session_before_compact`** fires for the manual, threshold and overflow paths, and Pi keeps the **last**
+  handler result that is not `undefined` — with a second compaction extension loaded, the extension order
+  decides. It does **not** fire when Pi has nothing to prepare ("Nothing to compact (session too small)"), but
+  `session_compact_failed` does; that is why busy is cleared on the two closing events and not on the opening
+  one.
+- Pi's own summary takes the **session's** thinking level, and sends `reasoning` to a model only when that
+  model is registered with `reasoning: true`.
 
 ## 3. Configuration (`config.ts`)
 
@@ -69,7 +110,7 @@ One file: `join(getAgentDir(), "actio.json")` (D-1). The original requirements w
 - The shape is a TypeBox schema check, not a `Cast` swallow: an unknown key, a wrong type, or an id
   outside `^[a-zA-Z0-9_-]{1,32}$` throws an error that **names the path** (D-2). With
   `additionalProperties: false`, a typo in a key means a dead extension rather than a silent default — which
-  is why the README spells all eight keys out.
+  is why the README spells all ten keys out.
 - The config is **stricter than the protocol in one place**: `namespaces` is `string[]` here, while the
   protocol's `spec.schema.json` allows `null` items (`"*"` means all namespaces). Writing
   `"namespaces": [null]` in `actio.json` is a D-2 file, even though it would be a legal spec.
@@ -82,6 +123,13 @@ One file: `join(getAgentDir(), "actio.json")` (D-1). The original requirements w
   processes in one folder differ.
 - `actioDir` (D-5): when present, a leading `~/` is expanded and the value becomes `config.root`; when
   absent, `root` is not passed at all, so actio-ts applies `$ACTIO_DIR` or `~/.actio`. Same for `namespaces`.
+- `cleanContext` (D-22): a boolean, default **`true`**, and the meaning of an absent `clean_context` parameter
+  (§6). It is also the `default` annotation published in the `prompt` schema, so a peer learns it from `info`.
+- `compactThinking` (D-24): optional, one of Pi's seven thinking levels (`off`, `minimal`, `low`, `medium`,
+  `high`, `xhigh`, `max`); any other value is a D-2 file. Absent, no `session_before_compact` handler is
+  registered at all and compaction is exactly Pi's. Pi calls that union `ThinkingLevel`
+  (`pi-agent-core/dist/types.d.ts:300`) but its extension API does not re-export it, so `config.ts` writes the
+  seven members out and the schema matches them.
 
 ## 4. The team view (`team.ts`)
 
@@ -112,32 +160,126 @@ A peer's error answer is a **normal** tool result (D-11): it is the peer's answe
 throws. `format.ts` renders every result as Markdown, or as `JSON.stringify(value, null, 2)` of the same
 shape when `json: true` (D-20). Everything the tool prints is a peer's answer rendered as text or JSON: nothing is invented here.
 
-## 6. The prompt service (`prompt.ts`)
+`info` also shows what a peer **reported about its own work** (D-25, actio-ts D-26) — the fields that peer wrote
+with `report`/`reportWork`, read from `view.status`:
+
+- **JSON:** `capability_status` always (the protocol's own key, an array of `{ name, running, queue }`), plus
+  `contention` and `msg` when that peer set them.
+- **Markdown:** one `Work:` line after the `Status:` line, its parts joined with ` · `: each capability with
+  `running` or `queue` non-zero as `<name> <n> running, <m> queued`, then `msg: <text>`, then `contention` —
+  and only when it is true. No line at all when there is nothing to show, so a quiet peer reads as it always
+  did.
+
+`list-team` shows none of it: the numbers belong to `info`, which is the call a caller already makes.
+
+## 6. The prompt service (`prompt.ts`) and the compaction level (`compaction.ts`)
 
 Four capabilities, each with `accepts_from` from `acceptPrompt`, omitted when empty (D-17 — absent and empty
 both mean *every agent* in the protocol). Parameters and results are validated by the protocol; the shapes are
-in the plan's table and in `test/prompt.test.ts`. `PID` is `{ type: "string", pattern: "^[0-9a-f]{8}$" }`.
+in the README's table and in `test/prompt.test.ts`. `PID` is `{ type: "string", pattern: "^[0-9a-f]{8}$" }`.
 
 - **Ids** (D-12): `randomBytes(4)` → 8 lower-case hex, redrawn on a collision with a live id.
 - **States** (D-13): `queued`, `running`, `done`. `retrieve` of `done` returns the answer and **forgets** the
   id; `cancel` forgets it in any state; an unknown id in either is `ActioError(1000, "unknown prompt_id …")`.
-- **When a prompt is sent** (D-14): busy means `!ctx.isIdle() || running.size > 0` (Pi reports idle for a
-  moment after accepting a prompt, hence the second term). Not busy → send now. Busy and `asap` →
-  `deliverAs: "steer"`. Busy and not `asap` → `queued`, FIFO. On `agent_settled`, every `running` prompt
-  becomes `done` with the last `agent_end` answer (empty string after an abort), and the next queued prompt
-  goes if idle. A steered prompt shares its run's answer, including a run the local user started: accepted.
+- **When a prompt is sent** (D-14): busy means `ctx === undefined || !ctx.isIdle() || running.size > 0 ||
+  compacting` — an unbound `ctx` counts as busy, because before the first `session_start` there is no session to
+  send into or cut. Pi reports idle for a moment after accepting a prompt, hence the `running.size` term. Not
+  busy → send now. Busy and `asap` and not compacting → `deliverAs: "steer"`. Otherwise → `queued`, FIFO. On
+  `agent_settled`, every `running` prompt becomes `done` with the last `agent_end` answer (empty string after an
+  abort), and the next queued prompt goes if idle. A steered prompt shares its run's answer, including a run the
+  local user started.
 - **Cancel** (D-15): forget the id and `ctx.abort()`, which ends the whole run, so another prompt riding it
-  ends with the partial answer.
-- **`compact`** (D-16, refined twice during M2): `ctx.compact({ onError })` and answer `null` whatever
-  happens. While busy (`!ctx.isIdle() || running.size > 0 || compacting`) it sets `compactPending` and answers
-  immediately; on `agent_settled` it starts the pending compaction *instead of* `sendNext()`. `compacting`
-  counts as busy, so an `asap` prompt arriving mid-compaction is queued rather than steered — steering into a
-  run that will not reach the model would silently lose it. The completion callback **runs once**: Pi also
-  calls `onError` when `onComplete` throws, so it returns at once if the flag is already cleared, then calls
-  `sendNext()` only when `!busy()`. A `compact` arriving *while compacting* answers `null` and sets nothing:
-  the compaction in flight covers it.
+  ends with the partial answer. A cancel never clears a pending clean-context cut.
+- **`compact`** (D-16): `ctx.compact({ onComplete, onError })` and answer `null` whatever happens. While busy it
+  sets `compactPending` and answers immediately; on `agent_settled` it starts the pending compaction *instead
+  of* `sendNext()`. `compacting` counts as busy, so an `asap` prompt arriving mid-compaction is queued rather
+  than steered — steering into a run that will not reach the model would silently lose it. The completion
+  callback **runs once**: Pi also calls `onError` when `onComplete` throws, so it returns at once if the flag is
+  already cleared, then calls `sendNext()` only when `!busy()`. A `compact` arriving *while compacting* answers
+  `null` and sets nothing: the compaction in flight covers it.
 
-Handlers never notify. Only the `index.ts` history subscription does (R1 A-1).
+Handlers never notify. Only the `index.ts` history subscription does (D-18).
+
+### `clean_context`, and the cut (D-22)
+
+`prompt` takes `clean_context?: boolean`, published with `default: <cleanContext>` so that a peer reading `info`
+learns what an absent one means; the protocol's parameter check ignores `default`. The flag used is the
+parameter, else `cleanContext` from `actio.json` — except that `asap: true` with the parameter absent is
+`false`, because the default applies only to a prompt that can honour it. The flag is stored on the entry, so a
+prompt queued while busy is still clean when the settle sends it.
+
+- **`asap: true` with `clean_context: true` is refused** with `ActioError(1001, "clean_context cannot be
+  combined with asap")`, whatever the session's state: before an id is drawn, before anything queues, recorded
+  in the history as `error 1001`. A steered prompt joins a run that is already going, so it cannot start clean,
+  and a rule that does not depend on timing is one a caller can rely on.
+- **The cut is a session boundary, not only a filter.** At the **send** — never while queued — `markCut()`
+  records the entry last on `ctx.sessionManager.getBranch()`; the prompt's own user entry follows it. While that
+  mark is pending, the `context` handler answers with the messages from the n-th last user message onwards, n
+  being the number of user entries after the mark: the model sees this prompt and nothing before it, and a
+  prompt steered in before the first model call lands after the cut and is kept.
+- **The first `turn_end` that finds the prompt's entry writes it**: `{ entries: [{ type: "compaction", summary:
+  CUT_SUMMARY, firstKeptEntryId }] }`, `firstKeptEntryId` being the first user entry after the mark, found by
+  order and never by text. `CUT_SUMMARY` is `"The earlier conversation was cleared for a new prompt."`. That
+  `turn_end`, and only it, clears the mark — so the boundary lands at the next `turn_end` of any run, whichever
+  run it is and whatever its outcome: a clean prompt cancelled, aborted or errored before its first `turn_end`
+  still cuts, and a later `clean_context: false` prompt never sees what came before it. If the entry is not on
+  the branch yet, the handler answers nothing and the mark stays pending.
+- **Only the prompt service cuts.** A run the local user starts is neither filtered nor cut. `/reload` loses a
+  pending mark with the rest of the service's state (D-19). A cut is not a compaction for D-16: no summary call,
+  no callback, and the level of D-24 does not apply to it.
+
+What the boundary buys that a filter alone would not: the token estimate is the context after the cut, so a
+threshold compaction never fires for messages the model was never sent; a later compaction summarizes only what
+came after the last cut, never an unrelated task; and `clean_context: false` means something precise — since the
+last cut.
+
+### What the agent reports (`activity.ts`, D-23)
+
+`Activity` is the **only** module that calls `report` or `reportWork` (actio-ts D-26), and actio-ts has no
+equality check — every call counts as a change and republishes — so it reports only a flip or a change:
+
+- `report({ busy })` when busy flips, where busy is *a Pi run* (`agent_start` to `agent_settled`, whoever
+  started it), *a compaction* (`session_before_compact` to `session_compact`/`session_compact_failed`), *a
+  running prompt*, or *the service's own deferred compaction*. Busy is reported whether or not `exposePrompt`
+  is on: an agent without the prompt service is still busy while its user runs it. That last input exists
+  because Pi's `session_before_compact` fires later than the deferral, and not at all for a compaction with
+  nothing to prepare.
+- `reportWork("prompt", { running, queue })` with the prompt service on, after each transition: a prompt
+  accepted, one sent from the queue, the settle that ends the running ones, a cancel, and the start and the end
+  of the deferred compaction. `running` counts **prompts only** — a deferred compaction holds busy, it does not
+  claim a prompt that is not running.
+- `report({ msg: "prompt <id> from <src>" })` naming the oldest running prompt, `null` when none runs. A run the
+  local user typed sets no `msg`. The text names the sender, never the content: `msg` is public to the team.
+- Every call goes through one `safely`: actio-ts D-26 throws on bad input, and a report must never break the
+  work it describes — the capability that triggered it answers exactly as it would have.
+
+Before `start()` and after a failed start the calls still go to the agent, which keeps them for the next start
+(actio-ts D-26); `stop()` clears them. Nothing here consults the protocol's *enabled* state.
+
+### Compaction at the configured level (`compaction.ts`, D-24)
+
+With `compactThinking` unset nothing is registered and compaction is exactly Pi's. With it set, one
+`session_before_compact` handler runs Pi's own `compact()` — Pi's summary prompt, split-turn handling, file
+lists and `firstKeptEntryId` — with only the level replaced, and answers `{ compaction: result }`. The session's
+own thinking level is untouched, and the handler never calls `ctx.abort()`: that deadlocks the run the
+compaction belongs to.
+
+- It answers `undefined` — Pi's default summary, at the session level and with Pi's retries — for no model, for
+  a **virtual (routed)** model (`ctx.model.api === "pi-virtual"`; Pi resolves the route inside its own
+  summarization auth, where an extension cannot follow), for an auth lookup that is not `ok`, and for any
+  failure of the summary itself. A compaction that fails at overflow breaks the turn, so a second, dearer
+  summary is the better failure.
+- An **abort is not a failure**: with `event.signal.aborted` the handler rethrows, and Pi reports the
+  cancellation.
+- The request model is the catalogue's with the registry's `baseUrl` over it, deleted headers (`null` from
+  `getApiKeyAndHeaders`) are dropped, and the stream function is `ctx.modelRegistry.streamSimple`: Pi's global
+  registry does not know a provider that an extension registered, so without it the summary cannot reach one.
+  The call carries no retry policy — `ctx` exposes none — which is what makes the fallback above worth having.
+- A model registered with `reasoning: false` ignores the level: Pi sends `reasoning` only to a reasoning model.
+  The switch for those is model configuration (`samplingParams`, `samplingParamsByThinkingLevel`,
+  `thinkingLevelMap`), not something this extension sets. The README says the same.
+- Pi keeps the **last** non-`undefined` `session_before_compact` result, so with another compaction extension
+  loaded the extension order decides. A limit, not handled.
 
 ## 7. History (`history.ts`) and notifications (D-18)
 
@@ -145,8 +287,9 @@ In memory, per runtime: outgoing calls (including in-flight ones) and received p
 Lost on `/reload` — which is what *live sessions* means. No cap, on purpose. `onChange` is how the Explorer
 re-renders without a timer.
 
-`PromptRecord.outcome` is one of `prompt` → `running|queued`, `cancel` → `cancelled`, `retrieve` → the status
-it returned, `compact` → `compact`, unknown id → `error 1000` (R1 A-3).
+`PromptRecord.outcome` is one of `prompt` → `running` / `queued` / `error 1001`, `cancel` → `cancelled`,
+`retrieve` → the status it returned, `compact` → `compact`, and `error 1000` for an unknown id in either of the
+last two (D-18, D-22).
 
 `reportActivity: true` notifies the pi user with `ctx.ui.notify(…, "info")`: `actio: <src> → <capability>
 [<prompt_id>]` per received request, and `actio: <target> → <finalStatus or code>` once a call leaves
@@ -166,8 +309,7 @@ interactive terminal and says so otherwise. Two invariants, each pinned by a tes
 
 ## 9. Decisions
 
-The code cites these numbers in comments. They are recorded here rather than only in the plan so that the
-package explains itself.
+The code cites these numbers in comments. They are recorded here so that the package explains itself.
 
 | Id | Decision |
 | --- | --- |
@@ -192,13 +334,21 @@ package explains itself.
 | D-19 | The Explorer's history is in memory, per runtime, uncapped |
 | D-20 | `json: true` makes every tool result pretty-printed JSON, otherwise Markdown |
 | D-21 | *Packaging, as first written:* `pi.extensions: ["./src/index.ts"]` and `"dependencies": { "actio-ts": "file:../actio-ts" }`. **Superseded for a published package** — a `file:` specifier in a published manifest installs fine and breaks everywhere else; see §11 |
+| D-22 | `prompt` takes `clean_context`, whose absent value is `cleanContext` (default `true`): a clean prompt cuts the session at its own entry — the `context` filter while the cut is pending, the boundary at the next `turn_end` of any run — and `asap` with `clean_context: true` is error 1001, refused before an id is drawn |
+| D-23 | The agent reports its work through one module: `busy` for a Pi run, a compaction, a running prompt or the service's deferred compaction; `prompt` running/queue counts; `msg` naming the oldest running prompt. Only a change is reported, and a report that throws changes nothing |
+| D-24 | `compactThinking` makes every compaction summary of the session use that level, by running Pi's own `compact()` from `session_before_compact`; unset registers nothing. No model, a virtual model, failed auth or a failed summary falls back to Pi's default; an abort is rethrown |
+| D-25 | `info` shows a peer's reported work: `capability_status`, and `contention`/`msg` when present, in JSON; one `Work:` line in Markdown, absent when there is nothing to show |
 
 ## 10. Tests and development
 
-`npm run check` is `tsc --noEmit` plus `node --import tsx --test "test/*.test.ts"`: **35 tests** — 9 config,
-13 format, 9 prompt, 4 Explorer. `npm run check:publish` adds `scripts/pack-smoke.mjs` (§11); that is what the
-release workflow runs. There is no `npm test` script. `npm run smoke` (`test/smoke.ts`) drives the extension against a real
-`ActioAgent` in a temporary actio root: register, discover, call, prompt.
+`npm run check` is `tsc --noEmit` plus `node --import tsx --test "test/*.test.ts"`: **72 tests** — 20 prompt,
+17 format, 12 config, 9 activity, 7 compaction, 4 Explorer, 3 tool. `npm run check:publish` adds
+`scripts/pack-smoke.mjs` (§11); that is what the release workflow runs. There is no `npm test` script.
+`npm run smoke` (`test/smoke.ts`) runs the extension inside real pi on the faux model (`test/faux.ts`) beside a
+real `ActioAgent` peer in a temporary actio root: **13 steps** — discovery, `prompt` and `retrieve`, an unknown
+id, a peer's tool call round trip, the queue and a cancel, `compact`, the clean context (a clean prompt sees one
+user message and the keep prompt after it sees two; 50 clean prompts and the context stays bounded), the
+reported work as a peer reads it, and the compaction level reaching the model.
 
 - **The runner matters.** `node` on PATH here is a Bun shim, and Bun does not hand Node's quoted
   `test/*.test.ts` glob to the test runner. Use the real Node, or `bun test test/` with the glob expanded.
@@ -207,11 +357,16 @@ release workflow runs. There is no `npm test` script. `npm run smoke` (`test/smo
   joins a real team.
 - To try the extension without installing it: `pi -ne -e <path>/pi-actio/src/index.ts`. Nothing needs
   installing for that — but `node_modules/actio-ts` must exist, which the monorepo does with a symlink
-  (`node_modules/actio-ts -> ../../actio-ts`).
-- `test/` is deliberately thin: the plan's principle is *"Do not develop extensive testing with hard gates or
-  convoluted test harness"*. The tests pin the contracts that are easy to break by accident — config errors,
-  rendering, the prompt state machine, the Explorer frame — and the fake Pi in `test/faux.ts` is the whole
-  harness.
+  (`node_modules/actio-ts -> ../../actio-ts`, §11).
+- `test/` is deliberately thin: *"Do not develop extensive testing with hard gates or convoluted test
+  harness"*. The tests pin the contracts that are easy to break by accident — config errors, rendering, the
+  prompt state machine, the cut, the reported counts, the Explorer frame — and the harness is a recording stub
+  of `ExtensionAPI`/`ExtensionContext` in each test file. `test/faux.ts` is not a fake Pi: it is the fake model
+  the smoke run talks to.
+- The smoke's compaction step needs its **own** agent dir with a `settings.json` that leaves material to
+  summarize (`keepRecentTokens` small, `reserveTokens` far away). Pi prepares nothing for a two-turn session —
+  `compact` answers "Nothing to compact (session too small)" — and `session_before_compact` does not fire when
+  there is nothing to prepare, so with the default settings that step would test nothing.
 
 ## 11. Packaging and publishing
 
@@ -238,13 +393,38 @@ release workflow runs. There is no `npm test` script. `npm run smoke` (`test/smo
   the registry has never seen otherwise (*"Can't generate provenance for new or private package, you must
   set `access` to public"* — learned the hard way with `actio-ts@0.1.0`).
 - **The `actio-ts` dependency is an exact registry pin**, `"0.1.0"` — no caret, because a wire-format library
-  must not move underneath a project while it is 0.x. `pi-actio` therefore tests against the **published**
-  `actio-ts`, which is the point: the artifact users get is the one under test.
+  must not move underneath a project while it is 0.x. The rule is that `pi-actio` is tested against the
+  **published** `actio-ts`: the artifact users get must be the one under test. While the development link below
+  is in place that is not what the end-to-end step exercises, which is why it is spelled out.
 - **A pin change does not rewrite the lockfile on its own.** With only the manifest edited, `npm install` kept
   the old entry — `"node_modules/actio-ts": { "resolved": "../actio-ts", "link": true }` — so the tree still
   pointed at the sibling directory and CI would have linked it too. Deleting `node_modules` and
   `package-lock.json` first is what produced `resolved: "https://registry.npmjs.org/actio-ts/-/…tgz"`. Check
   for `"link": true` after any such change.
+- **The development link, and what it costs the gate.** `node_modules/actio-ts -> ../../actio-ts` is in place
+  in this working tree:
+
+  ```bash
+  cd actio-ts && npm run build                                   # dist/ is gitignored
+  cd ../pi-actio && rm -rf node_modules/actio-ts && ln -s ../../actio-ts node_modules/actio-ts
+  ```
+
+  It is there because the reported work (D-23) calls `report` and `reportWork`, and the registry's `actio-ts`
+  (0.1.0) has neither: the library change is merged but not published, and publishing it and moving the pin are
+  release steps, not part of a feature. There is no feature guard in the code — no capability sniffing, no
+  fallback — because a package that silently stops reporting is worse than one that fails loudly.
+  - **Never `npm install` with the link in place, and never commit a lockfile change.** `package.json` keeps
+    `"actio-ts": "0.1.0"` and `package-lock.json` keeps resolving it from the registry; the link is physical
+    only. After any pin change, grep the lockfile for `"link": true`.
+  - **What the gate does and does not prove with the link in place.** Measured: `npm run check:publish` is
+    green. Its consumer install takes `actio-ts` 0.1.0 from the registry and only checks that
+    `import('actio-ts')` resolves, and its end-to-end step runs `npm run smoke` **in this directory**, against
+    the link. So until the pin moves, the gate says nothing about the D-26 calls in the artifact a user gets —
+    and a `0.2.0` published with the `0.1.0` pin would install 0.1.0 and fail on the first `report`. That is the
+    reason for the order below, not a reason to skip the gate.
+  - **Release order:** publish `actio-ts` with the activity API → move this pin to it → rebuild the lockfile
+    from the registry (delete `node_modules` and `package-lock.json` first, as above) → `npm run
+    check:publish`, which then runs the smoke against the installed tree → publish `pi-actio 0.2.0`.
 - To develop against the monorepo copy anyway, re-create the link by hand:
   `rm -rf node_modules/actio-ts && ln -s ../../actio-ts node_modules/actio-ts` — and put it back before a
   release, or the gate tests something no user can install.
@@ -265,10 +445,10 @@ release workflow runs. There is no `npm test` script. `npm run smoke` (`test/smo
   `--config.auto-install-peers=false` (pnpm), which is why the peers stay unbundled; a local path install does
   **not** install dependencies at all.
 
-- **The gate, and why `smoke` is not in it.** `check:publish` = typecheck + the 35 tests + `pack-smoke`, and
+- **The gate, and why `smoke` is not in it.** `check:publish` = typecheck + the 72 tests + `pack-smoke`, and
   `pack-smoke` is the part that can only be done after a pack: no local specifier in the manifest;
   `publishConfig.access`; the `pi-package` keyword; **the `pi.extensions` entry present in the tarball**; the
-  eight `src/` modules, `README.md`, `internals.md`, `CHANGELOG.md`, `LICENSE` present; `test/`, `scripts/`,
+  ten `src/` modules, `README.md`, `internals.md`, `CHANGELOG.md`, `LICENSE` present; `test/`, `scripts/`,
   `orchestra/`, `tsconfig`, `dist`, `spec.md` and the two compaction notes absent; **every import in the
   published `src/*.ts` declared** in `dependencies` or `peerDependencies`; an install with `--legacy-peer-deps`
   (Pi's own flag) that gets `pi-actio`, `actio-ts` and `ajv` and **no** `@earendil-works/*` or `typebox` — a
@@ -279,15 +459,18 @@ release workflow runs. There is no `npm test` script. `npm run smoke` (`test/smo
   triggered the run: `actio-ts/v0.1.0` first pointed at a commit whose workflow file GitHub rejected, and the
   push produced no run at all. Before pushing a release tag: `git ls-tree --name-only <tag> .github/workflows/`.
 
-**Status: publish-ready, not yet published.** In place: `private: false`, the exact `actio-ts` pin and a
-lockfile that resolves it from the registry, `keywords`, the `files` allowlist, `publishConfig.access`,
-`repository`/`bugs`/`homepage`, `LICENSE` (the same BSD-3-Clause as `actio-ts`), `CHANGELOG.md`, the README's
-npm install line, `scripts/pack-smoke.mjs` (35 checks) and `publish-pi-actio.yml`. Left is the outside world:
-commit, `git tag -a pi-actio/v0.1.0 master`, make sure the `NPM_TOKEN` secret holds a live
-*Read and write (publish and stage)* bypass-2FA granular token scoped to *All Packages* (the `actio-ts` token
-already covers this package if it is still valid), push the branch and the tag, then configure `pi-actio`'s
-trusted publisher against `publish-pi-actio.yml` and prove it with `0.1.1` — within 2 days of creating the
-configuration.
+**Status: `0.1.0` and `0.1.1` are on the registry; `0.2.0` waits on `actio-ts`.** In place: `private: false`,
+the exact `actio-ts` pin and a lockfile that resolves it from the registry, `keywords`, the `files` allowlist,
+`publishConfig.access`, `repository`/`bugs`/`homepage`, `LICENSE` (the same BSD-3-Clause as `actio-ts`),
+`CHANGELOG.md`, the README's npm install line, `scripts/pack-smoke.mjs` (37 checks, 36 where no `pi` binary is
+on PATH) and `publish-pi-actio.yml`. What `0.2.0` needs is the order above: `actio-ts` published with the
+activity API, the pin moved, the lockfile rebuilt from the registry, `check:publish` green against the installed
+tree — then `git tag -a pi-actio/v0.2.0 <commit>` and push, the tag containing the workflow
+(`git ls-tree --name-only <tag> .github/workflows/`). Whether `pi-actio`'s trusted publisher against
+`publish-pi-actio.yml` is configured is worth checking before that push: it can only be configured for a
+package that already exists, and publishing with a token does not configure one. If it is missing, the
+`NPM_TOKEN` secret must hold a live *Read and write (publish and stage)* bypass-2FA granular token scoped to
+*All Packages* (the `actio-ts` token covers this package too).
 
 ## 12. Links
 
