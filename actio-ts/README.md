@@ -173,7 +173,7 @@ answer. Two things throw instead:
 agent down for as long as it likes); a peer you do not list in `acceptsCommandsFrom` cannot send you any of
 them. Add your own with `agent.onCommand(name, handler)`; the four built-in names cannot be replaced. A
 `restart` stops and starts the agent in the same process: registrations survive, an `enable` state does not,
-and neither do the reports below.
+and neither does what the agent reported about its activity ([Reporting activity](#reporting-activity)).
 
 ## Reporting activity
 
@@ -182,6 +182,7 @@ see — a worker pool, a queue you poll, a job started outside any request — a
 synchronous calls. The library stays the only writer of `status.json`.
 
 ```ts
+// from your own loop, wherever the numbers come from
 scriba.report({ busy: running > 0, msg: `${running}/${pool} workers, queue ${queued}`, load: 40 });
 scriba.reportWork("process", { running: processRunning, queue: processQueued });
 ```
@@ -222,7 +223,7 @@ scriba.reportWork("process", { running: processRunning, queue: processQueued });
 - **`health(status, nowMs)`** — rates a status at a moment: `healthy | online | degraded | zombie`
   (undefined for `inactive` and `error`).
 - **`agent.on("event", handler)`** — every protocol event on both sides: `status`, `announce`, `inreq`,
-  `outreq`, `enable` (D-26), `log`, `ignored`.
+  `outreq`, `enable`, `ignored`, `log`.
 
 ## The log (diarium)
 
