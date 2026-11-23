@@ -3,6 +3,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Activity } from "./activity.js";
 import { loadConfig } from "./config.js";
+import { registerCompaction } from "./compaction.js";
 import { openExplorer } from "./explorer.js";
 import { History, type CallRecord } from "./history.js";
 import { PromptService } from "./prompt.js";
@@ -90,6 +91,9 @@ export default function (pi: ExtensionAPI): void {
   });
   pi.on("session_compact", () => activity.setCompaction(false));
   pi.on("session_compact_failed", () => activity.setCompaction(false));
+
+  // 6c. Every compaction summary at the configured level; unset registers nothing (D-24).
+  registerCompaction(pi, config);
 
   // 7. Release in session_shutdown, idempotently (pi awaits the handler).
   pi.on("session_shutdown", async () => {
