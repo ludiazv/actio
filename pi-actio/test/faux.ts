@@ -4,9 +4,14 @@
 //   pi --mode rpc --no-session -ne -e test/faux.ts -e src/index.ts --provider faux --model echo
 import { createFauxCore, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ProviderConfig } from "@earendil-works/pi-coding-agent";
+import { appendFileSync } from "node:fs";
 
-const SLOW_MS = 1500;
+const SLOW_MS = 2500;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// When FAUX_LOG names a file, every provider call appends the model and the thinking level it was
+// asked for — how a smoke step sees what a compaction summary was sent with.
+const LOG = process.env.FAUX_LOG;
 
 interface Block {
   type: string;
@@ -40,8 +45,17 @@ function newestToolResult(messages: Message[]): string | undefined {
   return m && m.role === "toolResult" ? textOf(m) : undefined;
 }
 
+// pi turns a compaction entry into a user message with this prefix (messages.js). A prompt that
+// asks how many user messages it was given does not want the summary of an earlier cut counted.
+const SUMMARY_PREFIX = "The conversation history before this point was compacted into the following summary:";
+
+function userMessages(messages: Message[]): number {
+  return messages.filter((m) => m.role === "user" && !textOf(m).startsWith(SUMMARY_PREFIX)).length;
+}
+
 // A response is: the text of a fresh tool result (so a caller can see that a tool ran), otherwise a
-// tool call for `toolcall <tool> <json>`, otherwise `echo: <prompt>`. "slow" replies are delayed.
+// tool call for `toolcall <tool> <json>`, otherwise `users: <n>` for the prompt `count users`,
+// otherwise `echo: <prompt>`. "slow" replies are delayed.
 // The tool-result branch must come first: the prompt text stays the last user message, so checking the
 // `toolcall` shape first would make the model call the same tool again for every remaining response.
 async function respond(context: unknown) {
@@ -51,6 +65,7 @@ async function respond(context: unknown) {
   if (toolResult !== undefined) return fauxAssistantMessage(`tool: ${toolResult}`);
   const toolCall = /^toolcall\s+(\S+)\s+(\{[\s\S]*\})$/.exec(prompt);
   if (toolCall) return fauxAssistantMessage(fauxToolCall(toolCall[1], JSON.parse(toolCall[2])));
+  if (prompt === "count users") return fauxAssistantMessage(`users: ${userMessages(messages)}`);
   if (prompt.includes("slow")) await sleep(SLOW_MS);
   return fauxAssistantMessage(`echo: ${prompt}`);
 }
@@ -59,7 +74,7 @@ export default function (pi: ExtensionAPI): void {
   const faux = createFauxCore({
     provider: "faux",
     api: "faux-api",
-    models: [{ id: "echo" }],
+    models: [{ id: "echo" }, { id: "thinker" }],
     tokensPerSecond: 100000,
   });
   faux.setResponses(Array.from({ length: 200 }, () => respond));
@@ -67,12 +82,25 @@ export default function (pi: ExtensionAPI): void {
     baseUrl: "http://faux",
     apiKey: "x",
     api: faux.api as ProviderConfig["api"],
-    streamSimple: faux.streamSimple as ProviderConfig["streamSimple"],
+    streamSimple: ((model: { id: string }, context: unknown, options?: { reasoning?: string }) => {
+      if (LOG !== undefined) appendFileSync(LOG, `${JSON.stringify({ model: model.id, reasoning: options?.reasoning ?? null })}\n`);
+      return (faux.streamSimple as (m: unknown, c: unknown, o: unknown) => unknown)(model, context, options);
+    }) as ProviderConfig["streamSimple"],
     models: [
       {
         id: "echo",
         name: "echo",
         reasoning: false,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 100000,
+        maxTokens: 1000,
+      },
+      {
+        // A reasoning model: pi only sends a thinking level to one of these.
+        id: "thinker",
+        name: "thinker",
+        reasoning: true,
         input: ["text"],
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
         contextWindow: 100000,
