@@ -224,9 +224,9 @@ const draft = (firstKeptEntryId: string) => ({
   entries: [{ type: "compaction", summary: CUT_SUMMARY, firstKeptEntryId }],
 });
 
-test("clean_context absent with cleanContext true cuts: the filter, then the draft (D-22, U3)", async () => {
+test("clean_context absent with cleanContext true cuts: the filter, then the draft (D-22)", async () => {
   const h = makeService({ cleanContext: true });
-  // An empty branch has no mark: the prompt's entry is the first user entry of the run (R4).
+  // An empty branch has no mark: the prompt's entry is the first user entry of the run (D-22).
   await h.call("prompt", { msg_prompt: "fresh" });
   h.state.branch.push(entry("e1", "user"));
   const messages = [summaryMsg(), umsg("one"), amsg("a"), umsg("fresh")];
@@ -243,7 +243,7 @@ test("clean_context false continues the context: no filter, no draft (D-22)", as
   assert.equal(h.pi.turnEnd(), undefined);
 });
 
-test("clean_context absent with cleanContext false continues the context (D-22, U3)", async () => {
+test("clean_context absent with cleanContext false continues the context (D-22)", async () => {
   const h = makeService({ cleanContext: false });
   h.state.branch = [entry("e1", "user")];
   await h.call("prompt", { msg_prompt: "keep" });
@@ -256,7 +256,7 @@ test("a clean prompt queued first is clean when the settle sends it (D-22, D-14)
   const h = makeService({ cleanContext: true });
   h.state.idle = false;
   h.state.branch = [entry("e1", "user")];
-  await h.call("prompt", { msg_prompt: "fresh" }); // queued: nothing is marked while queued (R3)
+  await h.call("prompt", { msg_prompt: "fresh" }); // queued: nothing is marked while queued (D-22)
   assert.equal(h.pi.context([umsg("one")]), undefined);
   assert.equal(h.pi.turnEnd(), undefined);
   h.state.idle = true;
@@ -266,7 +266,7 @@ test("a clean prompt queued first is clean when the settle sends it (D-22, D-14)
   assert.deepEqual(h.pi.turnEnd(), draft("e2"));
 });
 
-test("asap with clean_context true is refused 1001, idle and busy: no id, nothing queued (D-22, A5)", async () => {
+test("asap with clean_context true is refused 1001, idle and busy: no id, nothing queued (D-22)", async () => {
   for (const idle of [true, false]) {
     const h = makeService({ cleanContext: true });
     h.state.idle = idle;
@@ -319,7 +319,7 @@ test("the filter acts only while a cut is pending, and the draft is written once
   assert.equal(h.pi.turnEnd(), undefined);
 });
 
-test("an asap prompt steered in before the first model call stays after the cut (D-22, R4)", async () => {
+test("an asap prompt steered in before the first model call stays after the cut (D-22)", async () => {
   const h = makeService({ cleanContext: true });
   h.state.branch = [entry("e1", "user")];
   await h.call("prompt", { msg_prompt: "fresh" }); // clean, sent at once
@@ -332,7 +332,7 @@ test("an asap prompt steered in before the first model call stays after the cut 
   assert.deepEqual(h.pi.turnEnd(), draft("e2")); // the cut keeps the clean prompt's entry, not the steered one
 });
 
-test("a clean prompt cancelled before turn_end leaves the cut pending (D-22, R3)", async () => {
+test("a clean prompt cancelled before turn_end leaves the cut pending (D-22)", async () => {
   const h = makeService({ cleanContext: true });
   h.state.branch = [entry("e1", "user")];
   const { prompt_id } = (await h.call("prompt", { msg_prompt: "fresh" })) as { prompt_id: string };

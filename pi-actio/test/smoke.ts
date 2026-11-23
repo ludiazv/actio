@@ -149,14 +149,14 @@ try {
     keepN >= 3 && cleanCount.answer === "users: 1" && afterCut.answer === "users: 2",
     `keep: ${keepCount.answer} · clean: ${cleanCount.answer} · after the cut: ${afterCut.answer}`);
 
-  // D-22, M4: 50 clean prompts in a row. Each sees one user message, and the keep prompt after
+  // D-22: 50 clean prompts in a row. Each sees one user message, and the keep prompt after
   // them sees two: the context never grew, so no compaction of another task ever ran.
   let everyClean = true;
   for (let i = 0; i < 50; i++) {
     if ((await askPi1("count users")).answer !== "users: 1") everyClean = false;
   }
   const bounded = await askPi1("count users", { clean_context: false });
-  step("50 clean prompts keep the context bounded and run no compaction (D-22, M4)",
+  step("50 clean prompts keep the context bounded and run no compaction (D-22)",
     everyClean && bounded.answer === "users: 2",
     `50 clean · keep after them: ${bounded.answer}`);
 

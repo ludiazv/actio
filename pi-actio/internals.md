@@ -90,9 +90,11 @@ pinned by a test or a smoke step:
 - **`turn_end`** fires for every turn of a run that started, an aborted run included, and its result may carry
   `entries`. A `compaction` draft — `{ type: "compaction", summary, firstKeptEntryId }` — is written to the
   session exactly as Pi's own compaction is, so from then on Pi builds the context from that cut.
-- **`context`** hands over the messages that will be sent and may answer with a shorter list. Pi renders a
-  compaction entry into that list as a **user** message carrying its summary prefix, so a cut point is found by
-  **order**, never by counting user messages.
+- **`context`** hands over the messages about to be sent and may answer with a shorter list. In that list a
+  compaction entry is a `compactionSummary` message; only on the way to the provider does it become a **user**
+  message carrying Pi's summary prefix (`core/messages.js`). The handler counts `role: "user"` messages and keeps
+  from the n-th last one, n being the number of user entries after the mark (§6) — so the summary of an earlier
+  cut is never counted, and it is dropped along with everything else before the cut.
 - **`session_before_compact`** fires for the manual, threshold and overflow paths, and Pi keeps the **last**
   handler result that is not `undefined` — with a second compaction extension loaded, the extension order
   decides. It does **not** fire when Pi has nothing to prepare ("Nothing to compact (session too small)"), but
@@ -251,7 +253,8 @@ equality check — every call counts as a change and republishes — so it repor
 - `report({ msg: "prompt <id> from <src>" })` naming the oldest running prompt, `null` when none runs. A run the
   local user typed sets no `msg`. The text names the sender, never the content: `msg` is public to the team.
 - Every call goes through one `safely`: actio-ts D-26 throws on bad input, and a report must never break the
-  work it describes — the capability that triggered it answers exactly as it would have.
+  work it describes — the capability that triggered it answers exactly as it would have. A `report` or
+  `reportWork` the installed actio-ts does not have at all is the same error, dropped the same way (§11).
 
 Before `start()` and after a failed start the calls still go to the agent, which keeps them for the next start
 (actio-ts D-26); `stop()` clears them. Nothing here consults the protocol's *enabled* state.
@@ -412,16 +415,20 @@ reported work as a peer reads it, and the compaction level reaching the model.
   It is there because the reported work (D-23) calls `report` and `reportWork`, and the registry's `actio-ts`
   (0.1.0) has neither: the library change is merged but not published, and publishing it and moving the pin are
   release steps, not part of a feature. There is no feature guard in the code — no capability sniffing, no
-  fallback — because a package that silently stops reporting is worse than one that fails loudly.
+  fallback — and what that costs is worth knowing: with the `0.1.0` pin the extension **installs and runs, and
+  reports nothing**. `Activity.safely` (§6) catches the `TypeError` of a missing `report`/`reportWork` and drops
+  it like any other report error, so the tool, the Explorer and the prompt service all keep working while
+  `status.json` never says `busy` and never carries the counts. The failure is silent, and that silence is why
+  the order below is not optional.
   - **Never `npm install` with the link in place, and never commit a lockfile change.** `package.json` keeps
     `"actio-ts": "0.1.0"` and `package-lock.json` keeps resolving it from the registry; the link is physical
     only. After any pin change, grep the lockfile for `"link": true`.
   - **What the gate does and does not prove with the link in place.** Measured: `npm run check:publish` is
     green. Its consumer install takes `actio-ts` 0.1.0 from the registry and only checks that
     `import('actio-ts')` resolves, and its end-to-end step runs `npm run smoke` **in this directory**, against
-    the link. So until the pin moves, the gate says nothing about the D-26 calls in the artifact a user gets —
-    and a `0.2.0` published with the `0.1.0` pin would install 0.1.0 and fail on the first `report`. That is the
-    reason for the order below, not a reason to skip the gate.
+    the link. So until the pin moves, the gate says nothing about the actio-ts D-26 calls in the artifact a user
+    gets — and a `0.2.0` published with the `0.1.0` pin would install, run, and report nothing at all, as above.
+    That is the reason for the order below, not a reason to skip the gate.
   - **Release order:** publish `actio-ts` with the activity API → move this pin to it → rebuild the lockfile
     from the registry (delete `node_modules` and `package-lock.json` first, as above) → `npm run
     check:publish`, which then runs the smoke against the installed tree → publish `pi-actio 0.2.0`.

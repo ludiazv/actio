@@ -27,9 +27,11 @@ carries the SHA-256 digests that fix a protocol revision.
   prompt (`prompt <id> from <peer>`). Nothing about the content of a run the local user typed is reported.
 - **`info` shows a peer's reported work**: `capability_status`, plus `contention` and `msg` when set, in JSON;
   one `Work:` line in Markdown, absent when there is nothing to show.
-- **Requires an `actio-ts` with the agent activity API (actio-ts D-26)** — `report` and `reportWork`. That API
-  is not in the published `actio-ts` 0.1.0, so this version installs and then fails on the first report: it is
-  publishable only once `actio-ts` is released with it and the pin in `package.json` moves.
+- **Requires an `actio-ts` with the agent activity API (actio-ts D-26)** — `report` and `reportWork`. With the
+  published `actio-ts` 0.1.0 this version still installs and still works, but it reports **nothing**: the
+  missing calls are dropped like any other report error, so `status.json` never shows `busy` and never carries
+  the prompt counts, and nothing announces that. The silence is why the order matters — this version is
+  publishable only once `actio-ts` is released with the activity API and the pin in `package.json` moves.
 
 
 ## 0.1.1 - 2026-11-16

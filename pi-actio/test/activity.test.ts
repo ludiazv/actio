@@ -149,7 +149,7 @@ test("with exposePrompt off busy is still reported and reportWork is never calle
   assert.deepEqual(agent.work, []);
 });
 
-test("a deferred compaction makes the agent busy and reports no prompt running (D-23, D-16)", () => {
+test("Activity alone: the compacting flag holds busy and reports no prompt running (D-23, D-16)", () => {
   const agent = makeAgent();
   const activity = new Activity(agent.agent, true);
   activity.setPromptWork({ running: 0, queue: 1, compacting: true, msg: null });
@@ -205,7 +205,7 @@ test("a cancel changes the reported work (D-23, D-15)", async () => {
   assert.deepEqual(h.counts().at(-1), ["prompt", 0, 0]);
 });
 
-test("a deferred compaction holds busy and reports no prompt running (D-23, D-16)", async () => {
+test("the prompt service: a deferred compaction holds busy and reports no prompt running (D-23, D-16)", async () => {
   const h = makeService();
   h.state.autoError = false;
   await h.call("prompt", { msg_prompt: "first" });

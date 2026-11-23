@@ -34,7 +34,7 @@ interface PromptEntry {
 /** The `prompt_id` schema (D-12): 8 lower-case hex characters. */
 const PID = { type: "string", pattern: "^[0-9a-f]{8}$" };
 
-/** D-22 (A6): what a clean prompt leaves as the summary of everything it cut away. */
+/** D-22: what a clean prompt leaves as the summary of everything it cut away. */
 const CUT_SUMMARY = "The earlier conversation was cleared for a new prompt.";
 
 export class PromptService {
@@ -179,7 +179,7 @@ export class PromptService {
   /** D-12 id, D-14 dispatch; returns `{ prompt_id }`. */
   private async onPrompt(params: unknown, ctx: CapabilityContext): Promise<unknown> {
     const p = params as { msg_prompt: string; asap?: boolean; clean_context?: boolean };
-    // D-22 (A5): a steered prompt joins a run that is already going, so it cannot start clean. The
+    // D-22: a steered prompt joins a run that is already going, so it cannot start clean. The
     // pair is refused whatever the session's state, before an id is drawn and before anything queues.
     if (p.asap === true && p.clean_context === true) {
       this.history.addPrompt({ src: ctx.src, capability: "prompt", outcome: "error 1001" });
@@ -273,7 +273,7 @@ export class PromptService {
     this.entries.set(id, { status: "running", msg, src, clean });
     this.running.add(id);
     // D-22: a clean prompt marks its cut before the message is appended, at the send and never
-    // while it is queued (R3). A steered prompt cannot be clean, so it never marks one.
+    // while it is queued. A steered prompt cannot be clean, so it never marks one.
     if (clean) this.markCut();
     this.pi.sendUserMessage(msg, options);
   }
@@ -338,14 +338,14 @@ export class PromptService {
 
   // -- clean context (D-22) ---------------------------------------------------
 
-  /** D-22 (R4): the mark is the entry last on the branch now; the prompt's own entry follows it. */
+  /** D-22: the mark is the entry last on the branch now; the prompt's own entry follows it. */
   private markCut(): void {
     const branch = this.ctx?.sessionManager.getBranch() ?? [];
     this.cut = { mark: branch.length === 0 ? null : branch[branch.length - 1].id };
   }
 
   /**
-   * D-22: while a cut is pending, the run sees nothing from before this prompt (R4). The count of
+   * D-22: while a cut is pending, the run sees nothing from before this prompt. The count of
    * user entries after the mark locates the prompt's message among the messages pi hands over —
    * an `asap` prompt steered in before the first model call adds one and stays after the cut.
    */
@@ -364,7 +364,7 @@ export class PromptService {
 
   /**
    * D-22: the first `turn_end` after a clean send writes the cut, whatever its outcome and
-   * whichever run it belongs to (R3, M5). If the prompt's entry is not on the branch yet, the
+   * whichever run it belongs to. If the prompt's entry is not on the branch yet, the
    * handler returns nothing and the cut stays pending.
    */
   private onTurnEnd(): TurnEndEventResult | undefined {
@@ -376,7 +376,7 @@ export class PromptService {
   }
 
   /**
-   * The session entries after the mark, by order and never by text (M3). An empty branch has no
+   * The session entries after the mark, by order and never by text. An empty branch has no
    * mark; an entry pi has since rewritten leaves nothing after it, which changes nothing.
    */
   private entriesAfterMark(): SessionEntry[] {
@@ -401,7 +401,7 @@ export class PromptService {
   }
 }
 
-/** A session entry that carries a user message: the cut is found by type and order (M3, R4). */
+/** A session entry that carries a user message: the cut is found by type and order (D-22). */
 function isUserEntry(entry: SessionEntry): boolean {
   return entry.type === "message" && entry.message.role === "user";
 }
