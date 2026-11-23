@@ -261,9 +261,25 @@ func commandedPair(t *testing.T, root string, mutateBeta func(*Options), beforeB
 	return beta, alpha
 }
 
-// servesAgain is a round trip that only succeeds once the restarted agent's receiver is armed — the
-// last thing a start arms — so a test that follows a restart command cannot leave its own Stop inside
-// a start in flight.
+// waitRestarted waits until a restart's stop has published its inactive and the fresh run has
+// published a status line of its own. A fresh run arms its receiver before that write, so a request
+// sent now is served by the new run, never by the one being torn down: a Stop that landed inside a
+// start in flight is what the wait rules out.
+func waitRestarted(t *testing.T, root, id string) {
+	t.Helper()
+	waitFor(t, reportBound, "the restarted run of "+id+" to publish a status", func() bool {
+		states := diariumStates(t, root, id)
+		for i, state := range states {
+			if state == "inactive" && i < len(states)-1 {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// servesAgain is a round trip that only succeeds once the restarted agent's receiver is armed and
+// serving: it is what waitRestarted's reader checks from the caller's side.
 func servesAgain(t *testing.T, alpha *Agent, name string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -689,17 +705,21 @@ func TestAgentReport09RestartClearsTheReports(t *testing.T) {
 	if _, err := alpha.Command(ctx, "beta", "restart", map[string]any{"force": true, "delay": 0}); err != nil {
 		t.Fatalf("Command(restart): %v", err)
 	}
+	waitRestarted(t, root, "beta")
 	servesAgain(t, alpha, "echo")
 	waitFor(t, reportBound, "beta's restarted status to say idle", func() bool { return statusState(t, root, "beta") == "idle" })
+	// The round trip that proved the restarted run serves is a busy/idle pair of its own (D-8 may write
+	// it to the diarium or coalesce it away), so the assertion is on the file the reports would reach.
+	lines := strings.Join(diariumStates(t, root, "beta"), ",")
+	if !strings.Contains(lines, "inactive") {
+		t.Errorf("beta's status lines: %s, want the restart's inactive line among them", lines)
+	}
 	after := readStatus(t, root, "beta")
 	if keys := statusKeys(t, root, "beta"); keys["msg"] {
 		t.Error("the restarted run carries the reported msg")
 	}
 	if entry, ok := countsOf(after, "echo"); !ok || entry.Running != 0 || entry.Queue != 0 {
 		t.Errorf("the restarted run's counters: %+v, want 0/0", entry)
-	}
-	if got := strings.Join(diariumStates(t, root, "beta"), ","); got != "idle,busy,inactive,idle" {
-		t.Errorf("status lines: %s, want idle,busy,inactive,idle", got)
 	}
 }
 
@@ -712,7 +732,34 @@ func TestAgentReport09GraceWaitStaysOutOfInactive(t *testing.T) {
 		o.Config.ReportDebounce = reportDebounce
 		o.Config.StopGrace = 5 * time.Second
 	})
-	release, outcome := holdInbound(t, root, a)
+	// The exchange is the agent's own self-call: a peer's request would lose its response when the
+	// stop archives the exchange before the peer reads it, and this test is about the reports.
+	entered := make(chan struct{})
+	letGo := make(chan struct{})
+	if err := a.Capability(holdCap(), func(ctx context.Context, params json.RawMessage, call *CallContext) (any, error) {
+		close(entered)
+		select {
+		case <-letGo:
+		case <-ctx.Done():
+		}
+		return map[string]any{}, nil
+	}); err != nil {
+		t.Fatalf("Capability(hold): %v", err)
+	}
+	if err := a.Start(startCtx(t)); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	callDone := make(chan struct{})
+	go func() {
+		defer close(callDone)
+		// The stop abandons this exchange at the requestor: its outcome is the stop's business.
+		_, _ = a.Request(ctxN(60*time.Second), a.cur().id, "hold", map[string]any{}, RequestOptions{Timeout: 0})
+	}()
+	select {
+	case <-entered:
+	case <-time.After(reportBound):
+		t.Fatalf("the held handler never started within %s", reportBound)
+	}
 	stopped := make(chan error, 1)
 	go func() { stopped <- a.Stop(ctxN(60*time.Second), StopOptions{}) }()
 	// The receiver's stop begins by unsubscribing the inbox, which is after step 1's clear: the
@@ -725,7 +772,7 @@ func TestAgentReport09GraceWaitStaysOutOfInactive(t *testing.T) {
 	if err := a.ReportWork("hold", 2, 5); err != nil {
 		t.Fatalf("ReportWork during the stop: %v", err)
 	}
-	releaseAndWait(t, release, outcome)
+	close(letGo)
 	select {
 	case err := <-stopped:
 		if err != nil {
@@ -733,6 +780,11 @@ func TestAgentReport09GraceWaitStaysOutOfInactive(t *testing.T) {
 		}
 	case <-time.After(reportBound):
 		t.Fatalf("Stop did not return within %s", reportBound)
+	}
+	select {
+	case <-callDone:
+	case <-time.After(reportBound):
+		t.Fatalf("the abandoned self-call did not return within %s", reportBound)
 	}
 	stoppedStatus := readStatus(t, root, "solo")
 	if stoppedStatus.Status != StatusInactive {
@@ -906,6 +958,7 @@ func TestAgentReport11RestartEmitsEnableTrue(t *testing.T) {
 	if _, err := alpha.Command(ctx, "beta", "restart", map[string]any{"force": true, "delay": 0}); err != nil {
 		t.Fatalf("Command(restart): %v", err)
 	}
+	waitRestarted(t, root, "beta")
 	waitFor(t, reportBound, "the restart's EnableEvent", func() bool { return len(events()) == 2 })
 	if got := events(); got[0] || !got[1] {
 		t.Errorf("the events: %v, want [false true]", got)
