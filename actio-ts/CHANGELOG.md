@@ -50,9 +50,9 @@ are in the header of `src/generated/schemas.ts`).
     JS type or an unknown option key, `RangeError` for an unregistered capability, a count that is not an
     integer ≥ 0, a `load` outside 0–100, a `tasks` item the status schema rejects (`validateStatusTask`), a
     `tasks` capability not registered, more than 100 tasks, or a `msg` over 1 000 code points.
-  - Reports belong to the run: `stop()` clears them (so `inactive` carries no stale `msg` or queue) and a
-    `restart` starts from fresh state, while reports made before `start()` are kept and decide whether the
-    first published state is `idle` or `busy`.
+  - Reports belong to the run: `stop()` clears them so a `restart` starts from fresh state; `inactive` never
+    shows a report, even one made while the agent is stopping, and such a report is kept for the next start.
+    Reports made before `start()` are kept and decide whether the first published state is `idle` or `busy`.
   - The event stream gains `{ event: "enable", enabled }`, emitted when that flag actually changes — after
     `spec.json` is written and before the announce, and also when a `restart` or a caller's `start()` clears
     it. Nothing reads what the listener returns, and it appends no diarium line.

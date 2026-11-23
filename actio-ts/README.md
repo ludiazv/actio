@@ -207,9 +207,10 @@ scriba.reportWork("process", { running: processRunning, queue: processQueued });
 - **`{ event: "enable", enabled }`** — `agent.on("event", …)` also sees that flag change, including the `true`
   a `restart` or a `start()` produces, and sees it after the new `spec.json` is on disk. Nothing reads what the
   listener returns: the event is there to watch, not to steer, and it writes no diarium line.
-- **Reports belong to the run.** `stop()` clears them, so the `inactive` it publishes says nothing about the old
-  queue, and a `restart` starts from fresh state. Reports made **before** `start()` are kept: they decide whether
-  the first published state is `idle` or `busy`.
+- **Reports belong to the run.** `stop()` clears them, so a `restart` starts from fresh state. The `inactive`
+  status never shows a report — not even one made while the agent is stopping — and that late report is kept
+  for the next start. Reports made **before** `start()` are kept: they decide whether the first published
+  state is `idle` or `busy`.
 
 ## Who can I talk to
 

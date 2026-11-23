@@ -87,8 +87,9 @@ is not running, so a failed `start()` leaves nothing armed.
 **stop** (`stop()`, idempotent, D-9). Every step after step 2 is guarded: a failure is logged as
 `stop: <step> failed: ...` and the next step still runs.
 1. Heartbeat and pending scan off: the heartbeat timer is stopped, so no new tick starts, and with it the
-   report debounce timer — whose stored reports are cleared too, so C1's `inactive` carries no stale `msg`,
-   `tasks` or queue (D-26). A tick already in flight is not awaited here: its write is on the status chain
+   report debounce timer; step 1 clears the reports so a restart begins from fresh state (D-10). Separately,
+   an `inactive` status carries none of the reported values, even one made during the grace wait (D-9, D-26).
+   A tick already in flight is not awaited here: its write is on the status chain
    (step 5), so it lands before C1's by construction.
 2. Grace wait: poll (10 ms steps, at most `stopGrace`) until no handler is `working`. `force: true` skips only
    this wait. The requestor is still open here: a handler may issue a request and get its answer.
@@ -323,10 +324,11 @@ whatever the window says and a timer that fires after a beat publishes nothing; 
 too (the state does not change) and skips when a state change already carried the values or the status belongs to
 lane C now; a failed write is logged `report: <why>` and the values stay in memory for the next publish.
 *Lifecycle:* before `start()` the calls only store, and the first status is `busy` when the stored reports say
-so; `stop()` step 1 clears the timer and every report (C1's `inactive` carries no stale `msg` or `tasks`, and a
-restart begins from fresh state, D-10); a failed start clears the timer but keeps the reports, because a failed
-start is not a stop; calls after `stop()` store for the next start, and nothing is armed when the stop returns
-(D-9). *Enabled state:* `agent.disabled` reads `enabledState === true`, the state of the run, which only `enable`
+so; `stop()` step 1 clears the timer and every report so a restart begins fresh (D-10), while an `inactive`
+status carries no reported values even when one was made during the grace wait and does not spend those values;
+calls made during or after `stop()` store for the next start; a failed start clears the timer but keeps the
+reports, because a failed start is not a stop; nothing is armed when the stop returns (D-9).
+*Enabled state:* `agent.disabled` reads `enabledState === true`, the state of the run, which only `enable`
 writes and a fresh start clears (D-10). When that state actually changes, `applyEnable` emits
 `{ event: "enable", enabled }` after the spec write and before the announce — `finally`, so the event and the
 getter cannot disagree after a failed spec write — and `startUp` emits `enabled: true` when the start cleared a
