@@ -206,6 +206,7 @@ async function makeEnv(
       announceDelay: 10,
       nuntiumDebounce: 50,
       stopGrace: 1_000,
+      reportDebounce: 1_000,
       clock,
     },
     id: "alpha",

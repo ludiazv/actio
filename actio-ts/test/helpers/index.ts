@@ -79,6 +79,7 @@ export function fastConfig(root: string, clock: () => number, overrides?: Partia
     announceDelay: 10,
     nuntiumDebounce: 50,
     stopGrace: 1_000,
+    reportDebounce: 50, // D-26: a report publish per 50 ms; tests raise it when they measure the window
     clock,
     ...overrides,
   };

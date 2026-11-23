@@ -24,9 +24,22 @@ function mustValidate<T>(what: string, validated: Validated<T>): T {
   return validated.value;
 }
 
-/** Builds a valid status object (id, state, fresh datetime, capability_status). */
-export function buildStatus(id: AgentId, state: StatusState, nowMs: number, capabilityStatus?: CapabilityStatusEntry[]): Status {
-  return { id, status: state, datetime: toIso(nowMs), capability_status: capabilityStatus ?? [] };
+/** Builds a valid status object (id, state, fresh datetime, capability_status). `extra` carries the
+ * reported fields of D-26: only the keys it defines are copied, so an unset field stays out of
+ * `status.json` (the schema allows `msg`, `load`, `contention` and `tasks`, nothing else). */
+export function buildStatus(
+  id: AgentId,
+  state: StatusState,
+  nowMs: number,
+  capabilityStatus?: CapabilityStatusEntry[],
+  extra?: Pick<Status, "msg" | "load" | "contention" | "tasks">,
+): Status {
+  const status: Status = { id, status: state, datetime: toIso(nowMs), capability_status: capabilityStatus ?? [] };
+  if (extra?.msg !== undefined) status.msg = extra.msg;
+  if (extra?.load !== undefined) status.load = extra.load;
+  if (extra?.contention !== undefined) status.contention = extra.contention;
+  if (extra?.tasks !== undefined) status.tasks = extra.tasks;
+  return status;
 }
 
 /** Writes spec.json (atomic; the caller publishes status before re-announcing). */

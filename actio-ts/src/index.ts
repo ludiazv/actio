@@ -29,5 +29,8 @@ export type {
   OutreqFinalStatus,
   RequestOptions,
   RequestOutcome,
+  ReportOptions,
   StatusState,
+  StatusTask,
+  WorkReport,
 } from "./types.js";

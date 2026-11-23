@@ -12,7 +12,7 @@ import { announce, buildStatus, publishSpec, publishStatus, startHeartbeat } fro
 import { createSyncProvider } from "./sync.js";
 import { ActioCallError, ActioResultError } from "./types.js";
 import { sleep } from "./util.js";
-import { compileCapability } from "./validate.js";
+import { compileCapability, validateStatusTask } from "./validate.js";
 import { watchDir } from "./watch.js";
 import type { ReceiverHooks } from "./receiver.js";
 import type { RequestorHooks } from "./requestor.js";
@@ -32,8 +32,11 @@ import type {
   CommandHandler,
   RequestOutcome,
   RequestOptions,
+  ReportOptions,
   StatusState,
+  StatusTask,
   SyncProvider,
+  WorkReport,
 } from "./types.js";
 
 /** The mandatory commands (*Commands*); `onCommand` cannot shadow them, and they are never advertised. */
@@ -41,6 +44,44 @@ const STANDARD_COMMANDS = new Set(["stop", "enable", "restart", "ping"]);
 
 /** Poll step of the `stopGrace` wait (D-9): counted, because `config.clock` may be a frozen fake clock. */
 const GRACE_STEP_MS = 10;
+
+/** D-26's cap on a reported `tasks` list: agents report the work in progress, not history, and the
+ * published file stays small. */
+const REPORT_MAX_TASKS = 100;
+
+/** D-26's cap on a reported `msg`, in code points (the same count as Python's `len()`). */
+const REPORT_MAX_MSG = 1_000;
+
+/** The option keys `report` accepts (D-26); anything else is a typo and a TypeError. */
+const REPORT_OPTION_KEYS = ["busy", "msg", "load", "contention", "tasks"] as const;
+
+/** The keys `reportWork` accepts (D-26). */
+const WORK_REPORT_KEYS = ["running", "queue"] as const;
+
+/** `typeof` with `null` and arrays named, for a rejection message. */
+function typeName(x: unknown): string {
+  if (x === null) return "null";
+  return Array.isArray(x) ? "array" : typeof x;
+}
+
+/** A validated `report` patch (D-26): a key that is absent was not given and changes nothing, a
+ * value sets the field, `null` clears it. */
+type ReportPatch = { busy?: boolean; msg?: string | null; load?: number | null; contention?: boolean | null; tasks?: StatusTask[] | null };
+
+/** A report argument must be a plain object (D-26): `null`, an array or a primitive is a call-site bug. */
+function requireObject(x: unknown, what: string): Record<string, unknown> {
+  if (x === null || typeof x !== "object" || Array.isArray(x)) {
+    throw new TypeError(`agent: ${what} must be an object, got ${typeName(x)}`);
+  }
+  return x as Record<string, unknown>;
+}
+
+/** Rejects a key the report does not know (D-26). */
+function requireKeys(obj: Record<string, unknown>, allowed: readonly string[], what: string): void {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.includes(key)) throw new TypeError(`agent: ${what} has no option "${key}"`);
+  }
+}
 
 /** B1: the `restart` delay is clamped at this many seconds — a commander cannot keep the agent
  * down for as long as it likes. */
@@ -94,6 +135,20 @@ export class ActioAgent {
   /** D-10: a caller's `stop()` was requested and no caller `start()` came after it. A restart checks it
    * before it starts, so it never starts behind a stop the caller asked for, whichever phase that landed in. */
   private stopWanted = false;
+  /** D-26: what the agent reported about itself. `busy` is the last reported flag (it has no clear),
+   * the rest are the optional status fields: absent means the key is absent from `status.json`.
+   * `stop()` clears them (step 1); calls before a start or after a stop are kept for the next start. */
+  private reported: { busy: boolean; msg?: string; load?: number; contention?: boolean; tasks?: StatusTask[] } = { busy: false };
+  /** D-26: per-capability accepted work (`running` adds to `capability_status.running`, `queue` is
+   * `capability_status.queue`). A capability that never reported is absent: `running` alone, queue 0. */
+  private readonly work = new Map<string, WorkReport>();
+  /** D-26: an unpublished reported change. `statusFor` clears it when the status carries the values
+   * (the flip publish, the heartbeat and the debounce timer) — but `inactive` carries none, so it does
+   * not spend a report made during the stop (D-9). */
+  private reportDirty = false;
+  /** D-26: the one coalescing timer of the report publishes; unref'd, and cleared by `stop()` step 1
+   * and by a failed start, so nothing survives lane C (D-9). */
+  private reportTimer: NodeJS.Timeout | undefined;
   /** The namespaces we own: the caller's array is cloned at construction, so a later
    * mutation of it cannot change what a rebuild (ping, enable) publishes. */
   private readonly namespaces: (string | null)[] | null | undefined;
@@ -178,14 +233,21 @@ export class ActioAgent {
     await io.makeDir(this.folders.agent);
     await io.makeDir(this.folders.inbox);
     for (const entry of this.capabilities.values()) entry.running = 0; // fresh counters after a restart
+    const wasDisabled = this.enabledState === true; // D-26: read the flag before this start clears it
     this.enabledState = undefined; // D-10: a `disabled` set by `enable` does not survive a restart
     this.buildSpecNow(); // a bad registration fails here, before anything lands in the tree
     await publishSpec(this.folders.agent, this.currentSpec);
-    await this.setStatus("idle"); // status.json (step 3) plus its diarium event (step 4)
+    // D-26: a start that cleared a `disabled` flag is a change of state, and the event follows the spec
+    // write as the `enable` command's does — whatever brought the start (D-10's restart or a `start()`).
+    if (wasDisabled) this.emit({ event: "enable", enabled: true });
+    // D-8 as amended by D-26: reports made before the start decide the first state (the protocol allows
+    // `busy` when the agent starts with pending work), and they carry the fields of this first status.
+    await this.setStatus(this.reportedBusy() ? "busy" : "idle"); // status.json (step 3) plus its diarium event (step 4)
     await this.reannounceAfterDelay(`agent ${this.options.id} is active`); // step 6, announceDelay after the status
 
     this.receiver = new Receiver(this.context(), this.receiverHooks(), this.capabilities, this.commands);
     this.requestor = new Requestor(this.context(), this.requestorHooks());
+    if (this.reportDirty) this.reportChanged(); // D-26: a report made during the awaits above publishes now
     // Nuntium watch (D-17): every event schedules one debounced full scan; the first discovery of the
     // workflow (step 4, scan & discover) runs now, not after the debounce.
     this.nuntiumWatcher = watchDir(
@@ -213,6 +275,8 @@ export class ActioAgent {
     this.nuntiumWatcher = undefined;
     if (this.scanTimer !== undefined) clearTimeout(this.scanTimer);
     this.scanTimer = undefined;
+    if (this.reportTimer !== undefined) clearTimeout(this.reportTimer); // D-26: a failed start arms nothing
+    this.reportTimer = undefined; // a failed start is not a stop: the reports survive for the next one
     this.receiver = undefined;
     this.requestor = undefined;
     this.view = new Map();
@@ -277,6 +341,129 @@ export class ActioAgent {
     return requestor.command(dst, name, params ?? null);
   }
 
+  /** D-26: reports the agent's own activity: `busy` with no exchange in flight, and the optional
+   * `status.json` fields `msg`, `load`, `contention` and `tasks`. Synchronous, and it never writes a
+   * file: the library stays the only writer of `status.json`, the reported values are inputs to the
+   * status it builds (D-8 as amended by D-26).
+   *
+   * Each option has three states: absent or `undefined` leaves the stored value alone, a value sets
+   * the field, `null` clears it (the key then disappears from `status.json`). A flip of `busy` is a
+   * state change: it publishes at once and writes the diarium `status` line, as D-8 does. Any other
+   * change is coalesced into one publish `config.reportDebounce` after the first unpublished one, and
+   * appends no diarium line. Every argument is validated before any of them is applied: a rejected
+   * call changes nothing. It throws `TypeError` for a wrong JS type (a bad option key included) and
+   * `RangeError` for a right type with a bad value (an unregistered capability, a count < 0, a `load`
+   * outside 0–100, a task item the status schema rejects, more than 100 tasks, a `msg` longer than
+   * 1000 code points). Before `start()` and after `stop()` the values are only stored. */
+  report(options: ReportOptions): void {
+    const opts = requireObject(options, "report options");
+    requireKeys(opts, REPORT_OPTION_KEYS, "report options");
+    const patch: ReportPatch = {};
+    if (opts["busy"] !== undefined) {
+      if (typeof opts["busy"] !== "boolean") {
+        throw new TypeError(`agent: report busy must be a boolean, got ${typeName(opts["busy"])}`);
+      }
+      patch.busy = opts["busy"];
+    }
+    if (opts["msg"] !== undefined) {
+      if (opts["msg"] !== null && typeof opts["msg"] !== "string") {
+        throw new TypeError(`agent: report msg must be a string, got ${typeName(opts["msg"])}`);
+      }
+      if (opts["msg"] !== null) {
+        const points = [...(opts["msg"] as string)].length; // code points, the same count as Python's len()
+        if (points > REPORT_MAX_MSG) {
+          throw new RangeError(`agent: report msg is ${points} code points, the cap is ${REPORT_MAX_MSG}`);
+        }
+      }
+      patch.msg = opts["msg"] as string | null;
+    }
+    if (opts["load"] !== undefined) {
+      if (opts["load"] !== null && typeof opts["load"] !== "number") {
+        throw new TypeError(`agent: report load must be a number, got ${typeName(opts["load"])}`);
+      }
+      if (opts["load"] !== null && !(Number.isFinite(opts["load"]) && (opts["load"] as number) >= 0 && (opts["load"] as number) <= 100)) {
+        throw new RangeError(`agent: report load must be a finite number within 0-100, got ${String(opts["load"])}`);
+      }
+      patch.load = opts["load"] as number | null;
+    }
+    if (opts["contention"] !== undefined) {
+      if (opts["contention"] !== null && typeof opts["contention"] !== "boolean") {
+        throw new TypeError(`agent: report contention must be a boolean, got ${typeName(opts["contention"])}`);
+      }
+      patch.contention = opts["contention"] as boolean | null;
+    }
+    if (opts["tasks"] !== undefined) {
+      if (opts["tasks"] !== null && !Array.isArray(opts["tasks"])) {
+        throw new TypeError(`agent: report tasks must be an array, got ${typeName(opts["tasks"])}`);
+      }
+      if (opts["tasks"] !== null) {
+        const items = opts["tasks"] as unknown[];
+        if (items.length > REPORT_MAX_TASKS) {
+          throw new RangeError(`agent: report tasks has ${items.length} items, the cap is ${REPORT_MAX_TASKS}`);
+        }
+        for (const item of items) {
+          const validated = validateStatusTask(item); // the schema's own rule, not a hand-written one
+          if (!validated.ok) throw new RangeError(`agent: report tasks: ${validated.errors.join("; ")}`);
+          if (!this.capabilities.has(validated.value.capability)) {
+            throw new RangeError(`agent: report tasks: capability "${validated.value.capability}" is not registered`);
+          }
+        }
+      }
+      patch.tasks = opts["tasks"] as StatusTask[] | null;
+    }
+    // Everything validated: apply. `undefined` skips the field, `null` deletes it, and the stored
+    // tasks are a deep copy, so a caller mutating its array cannot change a published status.
+    if (patch.busy !== undefined) this.reported.busy = patch.busy;
+    if (patch.msg !== undefined) {
+      if (patch.msg === null) delete this.reported.msg;
+      else this.reported.msg = patch.msg;
+    }
+    if (patch.load !== undefined) {
+      if (patch.load === null) delete this.reported.load;
+      else this.reported.load = patch.load;
+    }
+    if (patch.contention !== undefined) {
+      if (patch.contention === null) delete this.reported.contention;
+      else this.reported.contention = patch.contention;
+    }
+    if (patch.tasks !== undefined) {
+      if (patch.tasks === null) delete this.reported.tasks;
+      else this.reported.tasks = structuredClone(patch.tasks);
+    }
+    this.reportChanged();
+  }
+
+  /** D-26: reports the work a registered capability accepted: `running` adds to
+   * `capability_status.running` (the library's own in-flight handlers stay counted) and `queue` is
+   * `capability_status.queue`, which the library used to hardcode at 0. A `running` above 0 also makes
+   * the agent `busy` (D-8 as amended). Synchronous, validated before it stores anything: `TypeError`
+   * for a wrong type (`name` not a string, `work` not an object, an unknown key, a count missing or
+   * not a number) and `RangeError` for a bad one (an unregistered capability, a count that is not an
+   * integer >= 0). The publish is coalesced like `report`'s, unless the state flips. */
+  reportWork(name: string, work: WorkReport): void {
+    if (typeof name !== "string") throw new TypeError(`agent: reportWork name must be a string, got ${typeName(name)}`);
+    const w = requireObject(work, "reportWork work");
+    requireKeys(w, WORK_REPORT_KEYS, "reportWork work");
+    const count = (key: "running" | "queue"): number => {
+      const v = w[key];
+      if (v === undefined) throw new TypeError(`agent: reportWork ${key} is required and must be a number`);
+      if (typeof v !== "number") throw new TypeError(`agent: reportWork ${key} must be a number, got ${typeName(v)}`);
+      if (!Number.isInteger(v) || v < 0) throw new RangeError(`agent: reportWork ${key} must be an integer >= 0, got ${v}`);
+      return v;
+    };
+    const running = count("running");
+    const queue = count("queue");
+    if (!this.capabilities.has(name)) throw new RangeError(`agent: reportWork: capability "${name}" is not registered`);
+    this.work.set(name, { running, queue });
+    this.reportChanged();
+  }
+
+  /** D-26: whether this run was disabled by the `enable` command. False at start and after a fresh
+   * start, whatever a previous run's `enable` did (D-10). Read-only: `enable` stays the only writer. */
+  get disabled(): boolean {
+    return this.enabledState === true;
+  }
+
   /** Status "error" + announce (no recovery; spec note after the workflow). */
   async fail(message: string): Promise<void> {
     if (this.current === "error") return; // already failed: no second announce, no recovery
@@ -327,6 +514,9 @@ export class ActioAgent {
     this.heartbeat = undefined;
     if (this.scanTimer !== undefined) clearTimeout(this.scanTimer);
     this.scanTimer = undefined;
+    if (this.reportTimer !== undefined) clearTimeout(this.reportTimer); // D-26: no report publish survives lane C
+    this.reportTimer = undefined;
+    this.clearReports(); // D-26, D-10: the next start begins from fresh state (`statusFor` keeps C1's `inactive` free of reports)
     // (2) the grace wait (D-9: only in-flight WORK). The requestor is NOT stopped yet: a handler may
     // still issue a request and receive its response inside `stopGrace`. `force` skips the wait,
     // it does not reorder the steps.
@@ -485,15 +675,76 @@ export class ActioAgent {
     }
   }
 
-  /** D-8: busy iff an inbound exchange (A1/A2/A3) or an outbound one (B2) is in flight. */
+  /** D-8 as amended by D-26: busy iff an inbound exchange (A1/A2/A3) or an outbound one (B2) is in
+   * flight, or the agent reported itself busy, or any capability reported running work. The four
+   * conditions are ORed: a reported `busy: false` never forces `idle` while an exchange runs. */
   private async syncBusy(): Promise<void> {
     // The fields being gone means C2 ran; `stopping` means lane C began. Either way the status belongs
     // to lane C now: a work settle landing after `stop()` must not resurrect the agent (D-9), and with
     // the fields gone the counts are 0, which would publish `idle` over the `inactive` of C1.
     if (!this.receiver || !this.requestor || !this.running || this.stopping) return;
     if (this.current !== "idle" && this.current !== "busy") return; // inactive/error: no automatic transition
-    const busy = this.receiver.runningCount() > 0 || this.requestor.outboundCount() > 0;
+    const busy = this.receiver.runningCount() > 0 || this.requestor.outboundCount() > 0 || this.reportedBusy();
     await this.setStatus(busy ? "busy" : "idle"); // only on change; the heartbeat keeps freshness otherwise
+  }
+
+  /** D-26: may this agent publish a status of its own? `syncBusy`'s guard, in one place: false before
+   * `start()`, during or after `stop()`, and while `startUp` has not built the receiver yet, so a
+   * report made then only stores its values. */
+  private live(): boolean {
+    return this.running && !this.stopping && this.receiver !== undefined && this.requestor !== undefined;
+  }
+
+  /** D-26: the two new conditions of D-8: the last reported `busy` flag, or running work reported by
+   * any capability. */
+  private reportedBusy(): boolean {
+    if (this.reported.busy) return true;
+    for (const w of this.work.values()) if (w.running > 0) return true;
+    return false;
+  }
+
+  /** D-26: what a valid `report`/`reportWork` does next: a busy flip goes through `syncBusy`, which
+   * publishes at once and appends the diarium `status` line as D-8 does; everything else waits for one
+   * coalesced publish `reportDebounce` after the first unpublished change. There is no equality check:
+   * a repeated call still counts as a change. Not live: store only (the next start's first status). */
+  private reportChanged(): void {
+    this.reportDirty = true;
+    if (!this.live()) return;
+    void this.syncBusy();
+    this.armReportPublish();
+  }
+
+  /** D-26: one debounce timer per window, unref'd like the scan timer: a pending report publish must
+   * never hold the process open, and nothing is armed after `stop()` (D-9). */
+  private armReportPublish(): void {
+    if (this.reportTimer !== undefined) return; // one publish carries every change of the window
+    this.reportTimer = setTimeout(() => {
+      this.reportTimer = undefined;
+      void this.publishReport();
+    }, this.config.reportDebounce);
+    this.reportTimer.unref();
+  }
+
+  /** D-26: the coalesced publish: `status.json` with the latest reported values, and no diarium line,
+   * so a queue counter never floods the diarium. Skipped when a state change or a beat already carried
+   * the values, or when the status belongs to lane C now. A failed write is logged and the values stay
+   * in memory: the next publish, at the latest the next beat, carries them (the heartbeat's rule). */
+  private async publishReport(): Promise<void> {
+    if (!this.reportDirty || !this.live()) return;
+    try {
+      await this.queueStatus(() => publishStatus(this.folders.agent, this.statusFor(this.current)));
+    } catch (err) {
+      this.emit({ event: "log", message: `report: ${why(err)}` });
+    }
+  }
+
+  /** D-26 (with D-10): `stop()` clears every report so a restart begins from fresh state, and a call
+   * made after this point is stored for the next start. C1 carries no report even when one was made
+   * during the grace wait (D-9): `statusFor("inactive")` leaves the values out without spending them. */
+  private clearReports(): void {
+    this.reported = { busy: false };
+    this.work.clear();
+    this.reportDirty = false;
   }
 
   /** Publishes `status.json` and appends its diarium event; a no-op when the state did not change. */
@@ -524,13 +775,40 @@ export class ActioAgent {
     if (this.enabledState !== undefined) this.currentSpec.disabled = this.enabledState;
   }
 
+  /** The status of a state: the library's own counters plus the reported values, except for `inactive`
+   * (D-9, D-26). The end of the run reports only the handlers still in A1, no queue and no reported fields,
+   * and does not spend a late report: the first status of the next start carries it. Every other status
+   * carries the latest reported values and spends the pending report here. */
   private statusFor(state: StatusState): Status {
+    const carries = state !== "inactive"; // D-9, D-26: `inactive` is the end of the run, it says nothing of reports
+    if (carries) this.reportDirty = false;
     return buildStatus(
       this.options.id,
       state,
       this.now(),
-      [...this.capabilities.values()].map((e) => ({ name: e.capability.name, running: e.running, queue: 0 })),
+      [...this.capabilities.values()].map((e) => {
+        const reported = carries ? this.work.get(e.capability.name) : undefined;
+        return {
+          name: e.capability.name,
+          // D-26: `running` keeps its D-8 meaning (the handlers in A1) and adds what the capability
+          // accepted and is still running; on `inactive` only the handlers count (D-9). `queue` is the
+          // reported backlog, 0 when never reported.
+          running: e.running + (reported?.running ?? 0),
+          queue: reported?.queue ?? 0,
+        };
+      }),
+      carries ? this.reportedFields() : undefined,
     );
+  }
+
+  /** D-26: the reported optional fields that are set; an unset or cleared one is absent from the file. */
+  private reportedFields(): Pick<Status, "msg" | "load" | "contention" | "tasks"> {
+    const extra: Pick<Status, "msg" | "load" | "contention" | "tasks"> = {};
+    if (this.reported.msg !== undefined) extra.msg = this.reported.msg;
+    if (this.reported.load !== undefined) extra.load = this.reported.load;
+    if (this.reported.contention !== undefined) extra.contention = this.reported.contention;
+    if (this.reported.tasks !== undefined) extra.tasks = this.reported.tasks;
+    return extra;
   }
 
   /** The announce file after the status write, `announceDelay` later (rule 2), and its event. */
@@ -611,10 +889,18 @@ export class ActioAgent {
 
   /** `enable` (D2): `disabled` belongs to the built spec object, never to the options or the capabilities. */
   private async applyEnable(enabled: boolean): Promise<void> {
+    const changed = (this.enabledState === true) !== !enabled; // D-26: the event follows a real change only
     this.enabledState = !enabled; // D-10: state of the run, not of the options: every later rebuild
     // re-applies it (a `ping` keeps `disabled`), and only a fresh start clears it (D-10).
     this.buildSpecNow();
-    await publishSpec(this.folders.agent, this.currentSpec);
+    try {
+      await publishSpec(this.folders.agent, this.currentSpec);
+    } finally {
+      // D-26: the event is observational (the agent cannot veto or delay `enable`) and comes after the
+      // spec is on disk, so a listener reading `spec.json` sees the new `disabled`. The `finally` keeps
+      // it consistent with `agent.disabled` even when the spec write fails.
+      if (changed) this.emit({ event: "enable", enabled });
+    }
     await this.reannounceAfterDelay(`agent ${this.options.id} is ${enabled ? "enabled" : "disabled"}`);
   }
 

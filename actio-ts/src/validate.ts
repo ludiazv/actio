@@ -22,6 +22,7 @@ import type {
   Spec,
   Status,
 } from "./generated/types.js";
+import type { StatusTask } from "./types.js"; // type-only: types.ts imports this module's validator types back
 
 /** Result of a runtime validator: `ok` with the narrowed value, or the Ajv error texts. */
 export type Validated<T> = { ok: true; value: T } | { ok: false; errors: string[] };
@@ -78,6 +79,12 @@ export function validateSpec(x: unknown): Validated<Spec> {
 /** Validates an agent status (status.json). */
 export function validateStatus(x: unknown): Validated<Status> {
   return check<Status>("status.schema.json", x);
+}
+
+/** Validates one `tasks` item of status.json (D-26: what `agent.report` accepts before it stores a
+ * reported task). The rule is the schema's own, reached through a pointer: no re-implementation. */
+export function validateStatusTask(x: unknown): Validated<StatusTask> {
+  return check<StatusTask>("status.schema.json#/properties/tasks/items", x);
 }
 
 /** Validates an announce or broadcast file (nuntium). */

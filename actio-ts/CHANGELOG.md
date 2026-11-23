@@ -4,7 +4,7 @@ Format: keep-a-changelog style. The package implements **Actio protocol v0.1, co
 the protocol revision is fixed by the SHA-256 of the source schemas, listed per release (the full digests
 are in the header of `src/generated/schemas.ts`).
 
-## [Unreleased] — D-25 attachments + upstream fixes
+## [Unreleased] — D-25 attachments + D-26 agent activity + upstream fixes
 
 ### Added
 
@@ -31,6 +31,34 @@ are in the header of `src/generated/schemas.ts`).
   - New public exports: `AttachmentItem`, `AttachmentsCallback`, `AttachmentsInfo`,
     `copyAttachmentsTo`, `ATTACHMENTS_DEADLINE_MARGIN_MS`, `clampRestartDelay`,
     `RESTART_DELAY_MAX_SECONDS`.
+- **D-26 agent activity** — what the agent knows about work the protocol does not see:
+  - `agent.report({ busy?, msg?, load?, contention?, tasks? })` and
+    `agent.reportWork(name, { running, queue })` are synchronous and write nothing by themselves: the
+    library stays the only writer of `status.json`, and the reported values are inputs to every status it
+    publishes. `agent.disabled` reads the flag `enable` sets for the run.
+  - Three states per option: absent (or `undefined`) leaves the stored value, a value sets it, `null` clears
+    it and the key leaves `status.json`; `busy` has no clear state (`null` there is a `TypeError`).
+  - `busy` now ORs four conditions (D-8 amended): an inbound exchange not archived yet, an outbound one
+    waiting for its confirmation, a reported `busy: true`, or any capability reporting `running > 0`. In
+    `capability_status`, `running` is the handlers in flight plus the reported running count, and `queue` is
+    the reported queue (the library still never queues a request).
+  - Publishing: a busy/idle flip is written at once and appends its diarium `status` line; every other change
+    coalesces into one write `reportDebounce` after the first unpublished one, with **no** diarium line;
+    there is no equality check, so a repeated value still publishes; the heartbeat always carries the values,
+    and the timer publishes in `error` too.
+  - Validation happens before anything is stored, so a rejected call changes nothing: `TypeError` for a wrong
+    JS type or an unknown option key, `RangeError` for an unregistered capability, a count that is not an
+    integer ≥ 0, a `load` outside 0–100, a `tasks` item the status schema rejects (`validateStatusTask`), a
+    `tasks` capability not registered, more than 100 tasks, or a `msg` over 1 000 code points.
+  - Reports belong to the run: `stop()` clears them so a `restart` starts from fresh state; `inactive` never
+    shows a report, even one made while the agent is stopping, and such a report is kept for the next start.
+    Reports made before `start()` are kept and decide whether the first published state is `idle` or `busy`.
+  - The event stream gains `{ event: "enable", enabled }`, emitted when that flag actually changes — after
+    `spec.json` is written and before the announce, and also when a `restart` or a caller's `start()` clears
+    it. Nothing reads what the listener returns, and it appends no diarium line.
+  - New config key `reportDebounce` (ms, default 1 000; `ACTIO_REPORT_DEBOUNCE` in seconds), added to
+    `ActioConfig`.
+  - New public types: `ReportOptions`, `WorkReport`, `StatusTask`.
 
 ### Changed
 
@@ -66,6 +94,10 @@ are in the header of `src/generated/schemas.ts`).
   decoded-and-repaired by `readFile(…, "utf8")`.
 - **CLI entry point**: `src/cli.ts` resolves a symlinked `argv[1]` to its real path before the
   entry-point comparison — the CLI no longer exits 0 silently when started through a symlink.
+- **Busy (D-8, amended by D-26)**: `status.json`'s `state` is also `busy` when the agent reported itself busy
+  or a capability reported running work; the exchange conditions still win, so a reported `busy: false` cannot
+  make an agent with work in flight idle. `ActioConfig` gains the required key `reportDebounce` — code that
+  builds an `ActioConfig` literal by hand must set it (`loadConfig` fills the default).
 
 ### Fixed
 

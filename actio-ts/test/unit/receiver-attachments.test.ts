@@ -117,6 +117,7 @@ async function makeEnv(t: TestContext, entries: CapabilityEntry[]): Promise<Env>
       announceDelay: 10,
       nuntiumDebounce: 50,
       stopGrace: 1_000,
+      reportDebounce: 1_000,
       clock,
     },
     id: "alpha",
