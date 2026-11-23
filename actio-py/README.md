@@ -86,10 +86,10 @@ print(outcome.response["result"])  # {'text': 'hello'}
 print(outcome.final_status)  # 'confirmed'
 ```
 
-`examples/echo_agent.py` is a complete runnable agent (five capabilities and a `noop` command, with
-SIGINT/SIGTERM handling). Configure it with `ACTIO_DIR`, `ACTIO_AGENT_ID`, `ACTIO_COMMANDERS`
-(comma-separated ids allowed to send it commands) and `ACTIO_NAMESPACES`, and drive it from the
-command line:
+`examples/echo_agent.py` is a complete runnable agent (five capabilities and the `noop` and `report`
+commands, with SIGINT/SIGTERM handling). Configure it with `ACTIO_DIR`, `ACTIO_AGENT_ID`,
+`ACTIO_COMMANDERS` (comma-separated ids allowed to send it commands) and `ACTIO_NAMESPACES`, and
+drive it from the command line:
 
 ```bash
 uv run actio ls

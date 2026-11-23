@@ -116,6 +116,17 @@ def main() -> int:
     agent.capability(PRIVATE, _private)
     agent.on_command("noop", _noop)
 
+    # D-26: lets a scenario make the agent report its activity
+    async def _report(params: Any, ctx: Any) -> None:
+        p = params if isinstance(params, dict) else {}
+        if "busy" in p:
+            agent.report(busy=p["busy"])
+        work = p.get("work")
+        if work is not None:
+            agent.report_work(work["name"], running=work["running"], queue=work["queue"])
+
+    agent.on_command("report", _report)
+
     async def run() -> int:
         loop = asyncio.get_running_loop()
         code = 0
