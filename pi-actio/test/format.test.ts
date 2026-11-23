@@ -65,7 +65,9 @@ const bob: AgentView = {
 
 /** One `RequestOutcome` per outcome; `body` absent for the unreadable-response case. */
 function outcome(finalStatus: RequestOutcome["finalStatus"], body?: ResponseBody): RequestOutcome {
-  return body === undefined ? { finalStatus } : { finalStatus, response: body };
+  return body === undefined
+    ? { finalStatus, attachments: [] }
+    : { finalStatus, response: body, attachments: [] };
 }
 
 const response: ResponseBody = {
