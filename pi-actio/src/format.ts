@@ -52,12 +52,17 @@ export function formatInfo(view: AgentView, capability: string | undefined, json
   }
   const caps = (capability === undefined ? names : [capability]).map((n) => view.capabilities.get(n)!);
   if (json) {
+    // D-25: the peer's reported work, under the protocol's own keys.
+    const reported: Record<string, unknown> = { capability_status: view.status.capability_status };
+    if (view.status.contention !== undefined) reported.contention = view.status.contention;
+    if (view.status.msg !== undefined) reported.msg = view.status.msg;
     return JSON.stringify(
       {
         id: view.id,
         description: view.spec.description,
         status: view.status.status,
         health: view.health,
+        ...reported,
         namespaces: view.spec.namespaces,
         capabilities: caps,
       },
@@ -66,7 +71,23 @@ export function formatInfo(view: AgentView, capability: string | undefined, json
     );
   }
   const head = `# ${view.id}\n${view.spec.description}\nStatus: ${view.status.status} · Health: ${view.health} · Namespaces: ${namespacesText(view.spec.namespaces)}`;
-  return `${head}\n\n${caps.map(capabilitySection).join("\n\n")}`;
+  // D-25: a `Work:` line only when the peer has something to show.
+  const work = workItems(view);
+  const withWork = work.length === 0 ? head : `${head}\nWork: ${work.join(" · ")}`;
+  return `${withWork}\n\n${caps.map(capabilitySection).join("\n\n")}`;
+}
+
+/**
+ * The peer's reported work for the `Work:` line (D-25): each capability with `running` or
+ * `queue` non-zero, then `msg` and `contention` when present. Empty means nothing to show.
+ */
+function workItems(view: AgentView): string[] {
+  const items = view.status.capability_status
+    .filter((c) => c.running !== 0 || c.queue !== 0)
+    .map((c) => `${c.name} ${c.running} running, ${c.queue} queued`);
+  if (view.status.msg !== undefined && view.status.msg !== "") items.push(`msg: ${view.status.msg}`);
+  if (view.status.contention === true) items.push("contention");
+  return items;
 }
 
 /** The `result` of a peer error answer (code, msg, details). */

@@ -62,7 +62,7 @@ try {
   }
 
   // 4. The file list: what must be there, and what must not.
-  for (const need of ["package/src/index.ts", "package/src/config.ts", "package/src/team.ts", "package/src/prompt.ts", "package/src/tool.ts", "package/src/format.ts", "package/src/history.ts", "package/src/explorer.ts", "package/README.md", "package/internals.md", "package/CHANGELOG.md", "package/LICENSE"]) {
+  for (const need of ["package/src/index.ts", "package/src/config.ts", "package/src/activity.ts", "package/src/compaction.ts", "package/src/team.ts", "package/src/prompt.ts", "package/src/tool.ts", "package/src/format.ts", "package/src/history.ts", "package/src/explorer.ts", "package/README.md", "package/internals.md", "package/CHANGELOG.md", "package/LICENSE"]) {
     check(listed.includes(need), `${need} published`);
   }
   for (const bad of ["package/test/", "package/scripts/", "package/orchestra/", "package/node_modules/", "package/tsconfig", "package/dist", "package/spec.md", "package/compaction-extension.md", "package/compaction-proposal.md"]) {

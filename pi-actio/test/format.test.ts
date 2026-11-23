@@ -65,7 +65,9 @@ const bob: AgentView = {
 
 /** One `RequestOutcome` per outcome; `body` absent for the unreadable-response case. */
 function outcome(finalStatus: RequestOutcome["finalStatus"], body?: ResponseBody): RequestOutcome {
-  return body === undefined ? { finalStatus } : { finalStatus, response: body };
+  return body === undefined
+    ? { finalStatus, attachments: [] }
+    : { finalStatus, response: body, attachments: [] };
 }
 
 const response: ResponseBody = {
@@ -179,6 +181,7 @@ test("info JSON, all and one capability", () => {
     description: "The test peer",
     status: "idle",
     health: "online",
+    capability_status: [],
     namespaces: ["default", null],
     capabilities: [greet, slow],
   });
@@ -187,9 +190,60 @@ test("info JSON, all and one capability", () => {
     description: "The test peer",
     status: "idle",
     health: "online",
+    capability_status: [],
     namespaces: ["default", null],
     capabilities: [greet],
   });
+});
+
+// D-25: a peer's reported work, under the protocol's own keys.
+const working: AgentView = {
+  ...view,
+  status: {
+    ...view.status,
+    status: "busy",
+    msg: "prompt a1b2c3d4 from peer-1",
+    contention: true,
+    capability_status: [
+      { name: "prompt", running: 1, queue: 2 },
+      { name: "greet", running: 0, queue: 0 },
+    ],
+  },
+};
+
+test("info JSON shows capability_status, msg and contention when the peer reports them (D-25)", () => {
+  const parsed = JSON.parse(formatInfo(working, "greet", true));
+  assert.deepEqual(parsed.capability_status, [
+    { name: "prompt", running: 1, queue: 2 },
+    { name: "greet", running: 0, queue: 0 },
+  ]);
+  assert.equal(parsed.msg, "prompt a1b2c3d4 from peer-1");
+  assert.equal(parsed.contention, true);
+});
+
+test("info JSON leaves out contention and msg when the peer reports neither (D-25)", () => {
+  const parsed = JSON.parse(formatInfo(view, "greet", true)) as { [k: string]: unknown };
+  assert.equal("msg" in parsed, false);
+  assert.equal("contention" in parsed, false);
+});
+
+test("info text shows the reported work on one Work: line (D-25)", () => {
+  const text = formatInfo(working, "greet", false);
+  assert.equal(
+    text.slice(0, text.indexOf("\n\n")),
+    `# alice
+The test peer
+Status: busy · Health: online · Namespaces: default, void
+Work: prompt 1 running, 2 queued · msg: prompt a1b2c3d4 from peer-1 · contention`,
+  );
+});
+
+test("info text shows no Work: line when there is nothing to show (D-25)", () => {
+  const quiet: AgentView = {
+    ...view,
+    status: { ...view.status, capability_status: [{ name: "greet", running: 0, queue: 0 }], contention: false },
+  };
+  assert.equal(formatInfo(quiet, "greet", false), formatInfo(view, "greet", false));
 });
 
 test("info throws on an unknown capability", () => {

@@ -1,7 +1,9 @@
 // The extension entry: configuration, wiring of the tool, the command, the prompt service and
 // the session lifecycle. No resources are started here; they belong to `session_start` (D-7).
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Activity } from "./activity.js";
 import { loadConfig } from "./config.js";
+import { registerCompaction } from "./compaction.js";
 import { openExplorer } from "./explorer.js";
 import { History, type CallRecord } from "./history.js";
 import { PromptService } from "./prompt.js";
@@ -25,12 +27,13 @@ export default function (pi: ExtensionAPI): void {
 
   const cwd = process.cwd();
 
-  // 2. The history, the team, and (when exposed) the prompt service on the agent.
+  // 2. The history, the team, the reported work (D-23), and (when exposed) the prompt service.
   const history = new History();
   const team = new Team(config, cwd, history);
+  const activity = new Activity(team.agent, config.exposePrompt);
   let prompt: PromptService | undefined;
   if (config.exposePrompt) {
-    prompt = new PromptService(pi, history);
+    prompt = new PromptService(pi, history, activity, config.cleanContext);
     prompt.register(team.agent, config.acceptPrompt);
   }
 
@@ -74,9 +77,23 @@ export default function (pi: ExtensionAPI): void {
       if (ctx.hasUI) ctx.ui.notify(`actio: agent start failed: ${err instanceof Error ? err.message : String(err)}`, "error");
     }
   });
+  // 6b. The agent reports its work (D-23): a pi run, whoever started it, and a compaction. pi
+  // closes every compaction with `session_compact` or `session_compact_failed`, the failed and
+  // cancelled ones included.
+  pi.on("agent_start", () => activity.setRun(true));
   pi.on("agent_settled", (_event, ctx) => {
     latest = ctx;
+    activity.setRun(false);
   });
+  pi.on("session_before_compact", () => {
+    activity.setCompaction(true);
+    return undefined; // the handler reports only: pi's compaction, or compaction.ts's, decides
+  });
+  pi.on("session_compact", () => activity.setCompaction(false));
+  pi.on("session_compact_failed", () => activity.setCompaction(false));
+
+  // 6c. Every compaction summary at the configured level; unset registers nothing (D-24).
+  registerCompaction(pi, config);
 
   // 7. Release in session_shutdown, idempotently (pi awaits the handler).
   pi.on("session_shutdown", async () => {

@@ -30,6 +30,7 @@ function open(promptOn = false): ExplorerComponent {
     disabled: false,
     json: false,
     reportActivity: false,
+    cleanContext: true,
   };
   // The team is never started, so `view()` is empty and the Team tab renders its empty state.
   return new ExplorerComponent(noTui, plainTheme, new Team(config, "/cwd", new History()), new History(), promptOn, () => {});
@@ -94,6 +95,7 @@ test("a long tab grows past the minimum without breaking the frame", () => {
     disabled: false,
     json: false,
     reportActivity: false,
+    cleanContext: true,
   };
   for (let i = 0; i < 20; i++) {
     history.addPrompt({ src: `agent-${i}`, capability: "echo", promptId: `p${i}`, outcome: "done" });
