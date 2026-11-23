@@ -827,6 +827,8 @@ class ActioAgent:
     async def _debounced_report(self, run: _Run) -> None:
         """D-26: publish the latest reported fields with no diarium line; a failure keeps the values."""
         await asyncio.sleep(run.config.report_debounce)
+        # D-26: the window is over; a change landing during the publish below must arm a new one.
+        run.report_task = None
         if (
             run is not self._run
             or run.stopped.is_set()
