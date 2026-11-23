@@ -618,7 +618,7 @@ class ReportTest(ActioTestCase):
 
             await bounded(empty_values(), BOUND, "the empty values")
 
-    async def test_09a_a_report_before_start_feeds_the_first_status(self) -> None:
+    async def test_09_a_a_report_before_start_feeds_the_first_status(self) -> None:
         async with self.tree() as root:
             agent, _ = self.build(root, caps={"echo": quick_handler})
             events: list[ActioEvent] = []
@@ -634,7 +634,7 @@ class ReportTest(ActioTestCase):
             self.assertEqual(status_lines(root), ["busy"])
             self.assertEqual(live_states(events), ["busy"])
 
-    async def test_09b_stop_and_restart_clear_the_reports(self) -> None:
+    async def test_09_b_stop_and_restart_clear_the_reports(self) -> None:
         async with self.tree() as root:
             beta, _ = self.build_peer(root, caps={"echo": quick_handler}, clock=time.time)
             await bounded(beta.start(), BOUND, "beta start")
@@ -676,7 +676,7 @@ class ReportTest(ActioTestCase):
             self.assertNotIn("msg", after)
             self.assertEqual(counts(after, "echo"), {"running": 0, "queue": 0})
 
-    async def test_09c_a_report_in_the_grace_stays_out_of_inactive_and_feeds_the_next_start(
+    async def test_09_c_a_report_in_the_grace_stays_out_of_inactive_and_feeds_the_next_start(
         self,
     ) -> None:
         async with self.tree() as root:
