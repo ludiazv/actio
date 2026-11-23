@@ -1,0 +1,6 @@
+{
+  "agentId": "oracle",
+  "actioDir": "~/.actio",
+  "acceptPrompt": ["orchestrator", "worker-1"],
+  "callTimeout": 120
+}

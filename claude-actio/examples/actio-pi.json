@@ -1,0 +1,7 @@
+{
+  "agentId": "worker-1",
+  "actioDir": "~/.actio",
+  "exposePrompt": true,
+  "acceptPrompt": ["orchestrator", "oracle"],
+  "reportActivity": true
+}
