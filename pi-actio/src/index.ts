@@ -33,7 +33,7 @@ export default function (pi: ExtensionAPI): void {
   const activity = new Activity(team.agent, config.exposePrompt);
   let prompt: PromptService | undefined;
   if (config.exposePrompt) {
-    prompt = new PromptService(pi, history, activity);
+    prompt = new PromptService(pi, history, activity, config.cleanContext);
     prompt.register(team.agent, config.acceptPrompt);
   }
 

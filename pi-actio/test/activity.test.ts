@@ -45,6 +45,8 @@ function makeCtx() {
       state.compact = options;
       if (state.autoError) options?.onError?.(new Error("Nothing to compact"));
     },
+    // The cut reads the branch; these tests are about the reports, so the session stays empty.
+    sessionManager: { getBranch: () => [] as never },
   };
   return { state, ctx: ctx as unknown as ExtensionContext };
 }
