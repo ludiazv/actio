@@ -861,6 +861,9 @@ class ReportTest(ActioTestCase):
             await bounded(agent.start(), BOUND, "start")
             with self.assertRaises(RuntimeError):
                 await asyncio.to_thread(cast(Any, agent).report, msg="t")
+            agent.report(load=5)  # a valid publish from the loop must not carry the refused value
+            await wait_for("the valid publish", lambda: doc(status_path(root)).get("load") == 5)
+            self.assertNotIn("msg", doc(status_path(root)))
             await asyncio.sleep(QUIET)
             self.assertNotIn("msg", doc(status_path(root)))
             await bounded(agent.stop(), BOUND, "stop")
