@@ -60,6 +60,19 @@ const cancel = (f: Fake, id: string): Promise<unknown> => f.handlers.get("cancel
 const lastReport = (f: Fake): Report | undefined => f.reports.at(-1);
 const lastWork = (f: Fake): Fake["work"][number] | undefined => f.work.at(-1);
 
+/** Runs `body` with `console.error` captured, and restores it; returns the lines it wrote. */
+async function capturedError(body: () => Promise<void>): Promise<string[]> {
+  const lines: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => void lines.push(args.join(" "));
+  try {
+    await body();
+  } finally {
+    console.error = original;
+  }
+  return lines;
+}
+
 test("an accepted prompt is one running work item, and the answer clears it", async () => {
   const f = fake();
   const service = wired(f);
@@ -145,19 +158,14 @@ test("the prompt text is shown when reportText is true", async () => {
 test("a refused report loses no prompt, no answer and no cancel", async () => {
   const f = fake({ refusing: true });
   const service = wired(f);
-  const lines: string[] = [];
-  const original = console.error;
-  console.error = (...args: unknown[]) => void lines.push(args.join(" "));
-  try {
+  const lines = await capturedError(async () => {
     const id = await prompt(f, "the secret path /home/ldiaz/notes.md");
     assert.match(id, /^[0-9a-f]{8}$/);
     assert.equal(f.events.length, 1);
     assert.equal(service.reply(id, "4"), true);
     const other = await prompt(f, "another question");
     assert.equal(await cancel(f, other), null);
-  } finally {
-    console.error = original;
-  }
+  });
   assert.ok(lines.length > 0, "a refused report was not logged");
   for (const line of lines) {
     assert.match(line, /^claude-actio: report failed: /);
@@ -168,16 +176,19 @@ test("a refused report loses no prompt, no answer and no cancel", async () => {
 test("an actio-ts without report gets no reportWork call either, and the service works", async () => {
   const f = fake({ noReport: true });
   const service = wired(f);
-  const id = await prompt(f, "what is 2+2?");
-  assert.match(id, /^[0-9a-f]{8}$/);
-  assert.deepEqual(f.events, [{ content: "what is 2+2?", meta: { prompt_id: id, from: "orch" } }]);
-  assert.deepEqual((await f.handlers.get("retrieve")!({ prompt_id: id }, ctx)) as object, { status: "running" });
-  assert.equal(service.reply(id, "4"), true);
-  assert.deepEqual((await f.handlers.get("retrieve")!({ prompt_id: id }, ctx)) as object, { status: "done", response: "4" });
-  const other = await prompt(f, "slow one");
-  assert.equal(await cancel(f, other), null);
+  const lines = await capturedError(async () => {
+    const id = await prompt(f, "what is 2+2?");
+    assert.match(id, /^[0-9a-f]{8}$/);
+    assert.deepEqual(f.events, [{ content: "what is 2+2?", meta: { prompt_id: id, from: "orch" } }]);
+    assert.deepEqual((await f.handlers.get("retrieve")!({ prompt_id: id }, ctx)) as object, { status: "running" });
+    assert.equal(service.reply(id, "4"), true);
+    assert.deepEqual((await f.handlers.get("retrieve")!({ prompt_id: id }, ctx)) as object, { status: "done", response: "4" });
+    const other = await prompt(f, "slow one");
+    assert.equal(await cancel(f, other), null);
+  });
   assert.deepEqual(f.reports, []);
   assert.deepEqual(f.work, []);
+  assert.deepEqual(lines, [], "an actio-ts without D-26 was not silent"); // the guard, not the catch
 });
 
 test("reportStatus false reports nothing and still answers", async () => {
