@@ -2,13 +2,13 @@
 // Claude Code (receives the channel event, calls actio_reply); the actio CLI plays the orchestrator.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { ActioAgent } from "actio-ts";
+import { ActioAgent, type AgentView } from "actio-ts";
 import { z } from "zod";
 
 const root = join(import.meta.dirname, "..");
@@ -44,7 +44,9 @@ const call = (cap: string, params: object): Promise<Reply> => callAs("orch", cap
 before(async () => {
   dir = mkdtempSync(join(tmpdir(), "claude-actio-"));
   const file = join(dir, "claude-actio.json");
-  writeFileSync(file, JSON.stringify({ actioDir: dir, acceptPrompt: ["orch"] }));
+  // `echo` is on the accept list so the oracle stays in its view: a peer with nothing usable there
+  // discards the agent (discovery rule 6), and the report tests read the oracle through that view.
+  writeFileSync(file, JSON.stringify({ actioDir: dir, acceptPrompt: ["orch", "echo"] }));
   process.env.ACTIO_DIR = dir; // read by the peer's start()
   peer = new ActioAgent({ id: "echo", description: "echo peer", acceptsCommandsFrom: [] });
   peer.capability(
@@ -145,4 +147,125 @@ test("the session calls a peer; bad targets and params are refused locally", asy
   assert.match((await tool("actio_call", { target: "echo/echo", params: { nope: 1 } }))[1], /invalid params/);
   assert.match((await tool("actio_call", { target: "ghost/echo", params: {} }))[1], /not in the team view/);
   assert.match((await tool("actio_call", { target: "echo", params: {} }))[1], /invalid target/);
+});
+
+// What the team sees while the oracle works (actio-ts D-26): the peer's own view of the real server.
+
+/** The oracle as this peer sees it, from a fresh scan of the tree. */
+async function oracleView(): Promise<AgentView> {
+  const view = (await peer.refresh()).get("oracle");
+  assert.ok(view !== undefined, "the oracle is not in the peer's view");
+  return view;
+}
+
+/** The `prompt` counters the peer reads in the oracle's status. */
+function promptCount(view: AgentView): { name: string; running: number; queue: number } | undefined {
+  return view.status.capability_status.find((c) => c.name === "prompt");
+}
+
+/** Polls `check` every 50 ms until it holds; false once `ms` has passed. */
+async function until(check: () => Promise<boolean>, ms = 5_000): Promise<boolean> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    if (await check()) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+/** What a peer reads of the report: the state, the `prompt` counters, and the reported fields. A
+ * field never reported is absent, as it is from `status.json`. */
+function report(view: AgentView): Record<string, unknown> {
+  const c = promptCount(view);
+  const got: Record<string, unknown> = { status: view.status.status, running: c?.running ?? -1, queue: c?.queue ?? -1 };
+  if (view.status.msg !== undefined) got.msg = view.status.msg;
+  if (view.status.tasks !== undefined) got.tasks = view.status.tasks;
+  return got;
+}
+
+const IDLE: Record<string, unknown> = { status: "idle", running: 0, queue: 0 };
+
+/** Polls until the peer's view of the report is `want`; false once the bound passes. A reported
+ * change that does not flip idle/busy lands within the debounce window (actio-ts D-26). */
+async function untilView(want: Record<string, unknown>, ms = 5_000): Promise<boolean> {
+  return until(async () => {
+    try {
+      assert.deepEqual(report(await oracleView()), want);
+      return true;
+    } catch {
+      return false;
+    }
+  }, ms);
+}
+
+/** The `prompt` counters a peer reads, as a poll. */
+function counts(running: number, queue: number): () => Promise<boolean> {
+  return async () => {
+    const c = promptCount(await oracleView());
+    return c?.running === running && c?.queue === queue;
+  };
+}
+
+/** The oracle's diarium `status` lines in order: the file, because the CLI would spawn a process per read. */
+function statusLines(): string[] {
+  const file = join(dir, "oracle", "diarium.jsonl");
+  if (!existsSync(file)) return [];
+  return readFileSync(file, "utf8")
+    .split("\n")
+    .filter((line) => line !== "")
+    .map((line) => JSON.parse(line) as { event: string; event_data: unknown })
+    .filter((e) => e.event === "status")
+    .map((e) => String(e.event_data));
+}
+
+test("an accepted prompt makes the oracle busy to its peers, and the answer returns it to idle", async () => {
+  assert.ok(await untilView(IDLE), "the oracle was not idle before the prompt");
+  const before = statusLines().length;
+  const { prompt_id } = (await call("prompt", { msg_prompt: "what is the plan?" })).result;
+  const busy: Record<string, unknown> = {
+    status: "busy",
+    running: 1,
+    queue: 0,
+    msg: "answering orch",
+    tasks: [{ capability: "prompt", name: prompt_id, title: prompt_id, status: "running" }],
+  };
+  assert.ok(await untilView(busy), "the peer never saw the prompt as running work");
+  assert.deepEqual(report(await oracleView()), busy);
+  assert.notEqual((await call("retrieve", { prompt_id })).result.status, "done"); // the answer is not in yet
+
+  assert.notEqual((await client.callTool({ name: "actio_reply", arguments: { prompt_id, text: "4" } })).isError, true);
+  assert.ok(await untilView(IDLE), "the oracle never went idle");
+  assert.deepEqual(report(await oracleView()), IDLE);
+  assert.deepEqual(statusLines().slice(before), ["busy", "idle"], "each flip of the state wrote one status line");
+});
+
+test("cancelling the only prompt returns the oracle to idle", async () => {
+  const { prompt_id } = (await call("prompt", { msg_prompt: "slow work" })).result;
+  assert.ok(await until(counts(1, 0)), "the prompt never showed as running work");
+  assert.equal((await call("cancel", { prompt_id })).error, false);
+  assert.ok(await untilView(IDLE), "the oracle stayed busy after the cancel");
+});
+
+test("a retrieve after the answer changes nothing in the peers' view", async () => {
+  const { prompt_id } = (await call("prompt", { msg_prompt: "quick one" })).result;
+  assert.notEqual((await client.callTool({ name: "actio_reply", arguments: { prompt_id, text: "done" } })).isError, true);
+  assert.ok(await untilView(IDLE), "the answer never returned the oracle to idle");
+  assert.deepEqual((await call("retrieve", { prompt_id })).result, { status: "done", response: "done" });
+  assert.equal(await untilView({ status: "busy", running: 1, queue: 0 }, 1_500), false, "a late retrieve changed what the peers see");
+  assert.deepEqual(report(await oracleView()), IDLE);
+});
+
+test("a second prompt reaches the peers' counts within the debounce and writes no diarium line", async () => {
+  assert.ok(await untilView(IDLE), "the oracle was not idle before the prompts");
+  const lines = statusLines().length;
+  const a = (await call("prompt", { msg_prompt: "first question" })).result.prompt_id as string;
+  assert.ok(await until(async () => statusLines().slice(lines).join(",") === "busy"), "the busy flip wrote no single status line");
+  assert.equal((await oracleView()).status.status, "busy");
+  const b = (await call("prompt", { msg_prompt: "second question" })).result.prompt_id as string;
+  assert.ok(await until(counts(1, 1)), "the second prompt never reached the peer's counts");
+  assert.deepEqual(statusLines().slice(lines), ["busy"], "a counts-only change wrote a status line");
+  for (const id of [a, b]) {
+    assert.notEqual((await client.callTool({ name: "actio_reply", arguments: { prompt_id: id, text: "ok" } })).isError, true);
+  }
+  assert.ok(await untilView(IDLE), "the oracle never went idle");
 });
