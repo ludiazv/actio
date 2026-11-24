@@ -36,9 +36,12 @@ const mcp = new Server(
   },
 );
 
-const service = new PromptService(async ({ content, meta }) => {
-  await mcp.notification({ method: "notifications/claude/channel", params: { content, meta } });
-});
+const service = new PromptService(
+  async ({ content, meta }) => {
+    await mcp.notification({ method: "notifications/claude/channel", params: { content, meta } });
+  },
+  { reportStatus: config.reportStatus, reportText: config.reportText },
+);
 
 const text = (t: string, isError = false) => ({ ...(isError ? { isError: true } : {}), content: [{ type: "text" as const, text: t }] });
 const str = { type: "string" };
@@ -102,11 +105,16 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
 const agent = new ActioAgent({
   id,
   description: "Claude Code session (oracle)",
-  acceptsCommandsFrom: [],
+  acceptsCommandsFrom: config.acceptCommands,
   ...(config.namespaces !== undefined ? { namespaces: config.namespaces } : {}),
   ...(config.actioDir !== undefined ? { config: { root: expandHome(config.actioDir) } } : {}),
 });
 service.register(agent, config.acceptPrompt);
+// actio-ts D-26: the `enable` command is observational and a disabled agent cannot be called: say
+// on stderr which way the team set it.
+agent.on("event", (e) => {
+  if (e.event === "enable") console.error(`claude-actio: ${e.enabled ? "enabled" : "disabled"} by the team`);
+});
 
 await mcp.connect(new StdioServerTransport());
 await agent.start();

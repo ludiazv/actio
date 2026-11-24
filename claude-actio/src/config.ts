@@ -9,12 +9,19 @@ export interface Config {
   namespaces?: string[];
   actioDir?: string;
   acceptPrompt: string[];
+  /** Who may send the built-in commands (`enable`, `ping`, `restart`, `stop`). Unlike
+   * `acceptPrompt`, an empty list means **nobody**. */
+  acceptCommands: string[];
   /** Seconds an `actio_call` waits for the answer. */
   callTimeout: number;
+  /** Whether the prompt service reports its outstanding prompts to the team (actio-ts D-26). */
+  reportStatus: boolean;
+  /** Whether the report may carry the prompt text: `msg` and the task titles (actio-ts D-26). */
+  reportText: boolean;
 }
 
 const ID = /^[a-zA-Z0-9_-]{1,32}$/;
-const KEYS = ["agentId", "namespaces", "actioDir", "acceptPrompt", "callTimeout"];
+const KEYS = ["agentId", "namespaces", "actioDir", "acceptPrompt", "acceptCommands", "callTimeout", "reportStatus", "reportText"];
 
 /** `$CLAUDE_ACTIO_CONFIG`, else `actio.json` in Claude Code's config dir (`$CLAUDE_CONFIG_DIR` or `~/.claude`). */
 export function configPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -34,7 +41,9 @@ export function loadConfig(file: string = configPath()): Config {
   try {
     raw = readFileSync(file, "utf8");
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return { agentId: "oracle", acceptPrompt: [], callTimeout: 120 };
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return { agentId: "oracle", acceptPrompt: [], acceptCommands: [], callTimeout: 120, reportStatus: true, reportText: false };
+    }
     throw err;
   }
   let data: unknown;
@@ -60,11 +69,17 @@ export function loadConfig(file: string = configPath()): Config {
   if (d.agentId !== undefined && (typeof d.agentId !== "string" || !ID.test(d.agentId))) fail('"agentId" must match [a-zA-Z0-9_-], 1 to 32 characters');
   if (d.actioDir !== undefined && typeof d.actioDir !== "string") fail('"actioDir" must be a string');
   if (d.callTimeout !== undefined && (typeof d.callTimeout !== "number" || !(d.callTimeout > 0))) fail('"callTimeout" must be a number of seconds above 0');
+  for (const key of ["reportStatus", "reportText"] as const) {
+    if (d[key] !== undefined && typeof d[key] !== "boolean") fail(`"${key}" must be a boolean`);
+  }
   return {
     agentId: (d.agentId as string | undefined) ?? "oracle",
     namespaces: strings("namespaces"),
     actioDir: d.actioDir as string | undefined,
     acceptPrompt: strings("acceptPrompt", ID) ?? [],
+    acceptCommands: strings("acceptCommands", ID) ?? [],
     callTimeout: (d.callTimeout as number | undefined) ?? 120,
+    reportStatus: (d.reportStatus as boolean | undefined) ?? true,
+    reportText: (d.reportText as boolean | undefined) ?? false,
   };
 }
