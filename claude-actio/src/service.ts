@@ -39,7 +39,7 @@ const MSG_POINTS = 80;
 const TITLE_POINTS = 60;
 const MAX_TASKS = 100;
 
-/** The first `n` code points, never half a surrogate pair: D-26 counts code points, not UTF-16 units. */
+/** The first `n` code points, never half a surrogate pair: actio-ts D-26 counts code points, not UTF-16 units. */
 function clip(text: string, n: number): string {
   return Array.from(text).slice(0, n).join("");
 }
@@ -55,7 +55,7 @@ export class PromptService {
 
   /** Registers the three capabilities; `acceptFrom` becomes each `actio.accepts_from`. */
   register(agent: ActioAgent, acceptFrom: string[]): void {
-    this.agent = agent; // the reporter: D-26 needs the agent the capabilities live on
+    this.agent = agent; // the reporter: actio-ts D-26 needs the agent the capabilities live on
     const accepts = acceptFrom.length > 0 ? { accepts_from: acceptFrom } : {};
     const prompt: Capability = {
       name: "prompt",

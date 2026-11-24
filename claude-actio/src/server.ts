@@ -110,8 +110,8 @@ const agent = new ActioAgent({
   ...(config.actioDir !== undefined ? { config: { root: expandHome(config.actioDir) } } : {}),
 });
 service.register(agent, config.acceptPrompt);
-// D-26: the `enable` command is observational and a disabled agent cannot be called: say on stderr
-// which way the team set it.
+// actio-ts D-26: the `enable` command is observational and a disabled agent cannot be called: say
+// on stderr which way the team set it.
 agent.on("event", (e) => {
   if (e.event === "enable") console.error(`claude-actio: ${e.enabled ? "enabled" : "disabled"} by the team`);
 });

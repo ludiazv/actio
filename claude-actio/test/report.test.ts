@@ -138,7 +138,7 @@ test("a prompt whose channel event fails is not left in the report", async () =>
 test("no prompt text reaches the report while reportText is false", async () => {
   const f = fake();
   wired(f, { reportText: false });
-  const id = await prompt(f, "read /home/ldiaz/private/notes.md and answer");
+  const id = await prompt(f, "read ~/private/notes.md and answer");
   const report = lastReport(f)!;
   assert.equal(report.msg, "answering orch");
   assert.deepEqual(report.tasks, [{ capability: "prompt", name: id, title: id, status: "running" }]);
@@ -159,7 +159,7 @@ test("a refused report loses no prompt, no answer and no cancel", async () => {
   const f = fake({ refusing: true });
   const service = wired(f);
   const lines = await capturedError(async () => {
-    const id = await prompt(f, "the secret path /home/ldiaz/notes.md");
+    const id = await prompt(f, "the secret path ~/notes.md");
     assert.match(id, /^[0-9a-f]{8}$/);
     assert.equal(f.events.length, 1);
     assert.equal(service.reply(id, "4"), true);
