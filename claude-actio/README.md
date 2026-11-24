@@ -54,6 +54,7 @@ shows the server as failed in `/mcp`). Fix it and restart the session.
   "namespaces": ["planning"],
   "actioDir": "~/.actio",
   "acceptPrompt": ["orchestrator"],
+  "acceptCommands": ["orchestrator"],
   "callTimeout": 120,
   "reportStatus": true,
   "reportText": false
@@ -65,10 +66,23 @@ shows the server as failed in `/mcp`). Fix it and restart the session.
 | `agentId` | `^[a-zA-Z0-9_-]{1,32}$` | `oracle` | the id this agent joins the team with |
 | `namespaces` | `string[]` | unset (actio-ts's default) | its namespaces; `"*"` means all |
 | `actioDir` | `string` | unset → `$ACTIO_DIR` or `~/.actio` | the actio root; a leading `~` is expanded |
-| `acceptPrompt` | `string[]` of agent ids | `[]` | who may call `prompt`/`retrieve`/`cancel`; `[]` means every agent on the team |
+| `acceptPrompt` | `string[]` of agent ids | `[]` | who may call `prompt`/`retrieve`/`cancel`; `[]` means every agent on the team — the opposite of `acceptCommands` |
+| `acceptCommands` | `string[]` of agent ids | `[]` | who may send the built-in commands; `[]` means **nobody**, and a listed agent gets all four of them (see *Commands*) |
 | `callTimeout` | number > 0 | `120` | seconds an `actio_call` waits for the answer |
 | `reportStatus` | boolean | `true` | whether the prompt service reports its outstanding prompts to the team (actio-ts D-26); `false` reports nothing |
 | `reportText` | boolean | `false` | whether that report may carry the prompt text. With `true`, the first 80 code points of the oldest outstanding prompt reach `msg` and the first 60 of each reach its task title — both in `status.json`, which every peer on the team reads |
+
+**Commands.** A listed agent gets all four built-in commands: actio-ts cannot narrow a sender to one of
+them, and neither can this plugin.
+
+- `enable {enabled}` sets the `disabled` flag in the oracle's `spec.json`. A disabled oracle cannot be
+  called (it still answers commands, so it can be enabled again), and the stderr line of *What the team
+  sees* is written.
+- `ping` refreshes the timestamps of its `spec.json` and `status.json` and re-announces it.
+- `restart` restarts the agent inside this process: the capabilities and the reports survive, and a
+  fresh start clears `disabled`.
+- `stop` takes the oracle off the team. The Claude session and this MCP server keep running until the
+  session is restarted — the team simply stops seeing the agent.
 
 ## What the team sees (actio-ts D-26)
 
@@ -97,17 +111,21 @@ changes — an accept, an answer, a cancel, a delivery that failed.
   logged to stderr as `claude-actio: report failed: <message>` — never with the prompt text — and the
   prompt, the answer and the cancel go on as before.
 - When the team disables or enables the agent, the server writes one line to stderr:
-  `claude-actio: disabled by the team`, or `claude-actio: enabled by the team`.
+  `claude-actio: disabled by the team`, or `claude-actio: enabled by the team`. Only an agent listed in
+  `acceptCommands` can send `enable`, and with the default `[]` this line can never appear.
 
 ## Security
 
-`accepts_from` checks a self-declared `src`; it is a guard, not authentication. Protect the Actio root with
-filesystem permissions, and keep the session's other tools on "ask".
+`accepts_from` (the `acceptPrompt` key) and `accepts_commands_from` (the `acceptCommands` key) check a
+self-declared `src`: they are guards, not authentication. Protect the Actio root with filesystem
+permissions, keep the session's other tools on "ask", and list in `acceptCommands` only agents you
+trust to stop or disable the oracle — one entry there buys `enable`, `ping`, `restart` and `stop`
+together.
 
 ## Test
 
 `npm run check` (type check plus the suite, under real Node — the `node` on `PATH` in this environment
-is often a Bun shim) or `bun test`: 26 tests, both runners. They spawn the server, a stand-in MCP
+is often a Bun shim) or `bun test`: 27 tests, both runners. They spawn the server, a stand-in MCP
 client plays Claude Code, the `actio` CLI plays the orchestrator, and a peer agent reads the oracle's
 `status.json` the way the team does. `test/report.test.ts` puts the prompt service on a fake agent
 that records every report call — including an agent with no `report` at all, and one that refuses
