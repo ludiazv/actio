@@ -105,7 +105,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
 const agent = new ActioAgent({
   id,
   description: "Claude Code session (oracle)",
-  acceptsCommandsFrom: [],
+  acceptsCommandsFrom: config.acceptCommands,
   ...(config.namespaces !== undefined ? { namespaces: config.namespaces } : {}),
   ...(config.actioDir !== undefined ? { config: { root: expandHome(config.actioDir) } } : {}),
 });

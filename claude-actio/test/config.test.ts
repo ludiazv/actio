@@ -13,14 +13,14 @@ const write = (name: string, text: string): string => {
 };
 
 test("a missing file, and {}, mean the defaults", () => {
-  const defaults = { agentId: "oracle", namespaces: undefined, actioDir: undefined, acceptPrompt: [], callTimeout: 120, reportStatus: true, reportText: false };
-  assert.deepEqual(loadConfig(join(dir, "none.json")), { agentId: "oracle", acceptPrompt: [], callTimeout: 120, reportStatus: true, reportText: false });
+  const defaults = { agentId: "oracle", namespaces: undefined, actioDir: undefined, acceptPrompt: [], acceptCommands: [], callTimeout: 120, reportStatus: true, reportText: false };
+  assert.deepEqual(loadConfig(join(dir, "none.json")), { agentId: "oracle", acceptPrompt: [], acceptCommands: [], callTimeout: 120, reportStatus: true, reportText: false });
   assert.deepEqual(loadConfig(write("empty.json", "{}")), defaults);
 });
 
 test("every key is read", () => {
-  const f = write("all.json", JSON.stringify({ agentId: "oracle-1", namespaces: ["planning"], actioDir: "~/.actio", acceptPrompt: ["orch"], callTimeout: 30, reportStatus: false, reportText: true }));
-  assert.deepEqual(loadConfig(f), { agentId: "oracle-1", namespaces: ["planning"], actioDir: "~/.actio", acceptPrompt: ["orch"], callTimeout: 30, reportStatus: false, reportText: true });
+  const f = write("all.json", JSON.stringify({ agentId: "oracle-1", namespaces: ["planning"], actioDir: "~/.actio", acceptPrompt: ["orch"], acceptCommands: ["orch", "worker-1"], callTimeout: 30, reportStatus: false, reportText: true }));
+  assert.deepEqual(loadConfig(f), { agentId: "oracle-1", namespaces: ["planning"], actioDir: "~/.actio", acceptPrompt: ["orch"], acceptCommands: ["orch", "worker-1"], callTimeout: 30, reportStatus: false, reportText: true });
 });
 
 test("an invalid file throws an error that names the file and the first problem", () => {
@@ -30,6 +30,8 @@ test("an invalid file throws an error that names the file and the first problem"
     ['{"agentid":"x"}', /unknown key "agentid"/],
     ['{"agentId":"has space"}', /"agentId" must match/],
     ['{"acceptPrompt":["ok","no/slash"]}', /"acceptPrompt" must be an array of agent ids/],
+    ['{"acceptCommands":"a"}', /"acceptCommands" must be an array of agent ids/],
+    ['{"acceptCommands":["ok","no/slash"]}', /"acceptCommands" must be an array of agent ids/],
     ['{"namespaces":"a"}', /"namespaces" must be an array of strings/],
     ['{"callTimeout":0}', /"callTimeout" must be a number/],
     ['{"reportStatus":"yes"}', /"reportStatus" must be a boolean/],

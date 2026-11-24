@@ -17,6 +17,7 @@ const cli = join(root, "node_modules", "actio-ts", "dist", "cli.js");
 let dir: string;
 let client: Client;
 let peer: ActioAgent;
+let serverErr = ""; // everything the server wrote to stderr, kept for the command test
 const events: { content: string; meta: Record<string, string> }[] = [];
 
 const ChannelNotification = z.object({
@@ -46,7 +47,8 @@ before(async () => {
   const file = join(dir, "claude-actio.json");
   // `echo` is on the accept list so the oracle stays in its view: a peer with nothing usable there
   // discards the agent (discovery rule 6), and the report tests read the oracle through that view.
-  writeFileSync(file, JSON.stringify({ actioDir: dir, acceptPrompt: ["orch", "echo"] }));
+  // `orch` may command the oracle: the command test disables and re-enables it.
+  writeFileSync(file, JSON.stringify({ actioDir: dir, acceptPrompt: ["orch", "echo"], acceptCommands: ["orch"] }));
   process.env.ACTIO_DIR = dir; // read by the peer's start()
   peer = new ActioAgent({ id: "echo", description: "echo peer", acceptsCommandsFrom: [] });
   peer.capability(
@@ -64,13 +66,16 @@ before(async () => {
     const p = ChannelNotification.safeParse(n);
     if (p.success) events.push(p.data.params);
   };
-  await client.connect(
-    new StdioClientTransport({
-      command: tsx,
-      args: [join(root, "src/server.ts")],
-      env: { ...(process.env as Record<string, string>), CLAUDE_ACTIO_CONFIG: file },
-    }),
-  );
+  const transport = new StdioClientTransport({
+    command: tsx,
+    args: [join(root, "src/server.ts")],
+    env: { ...(process.env as Record<string, string>), CLAUDE_ACTIO_CONFIG: file },
+    stderr: "pipe", // the server's stderr carries the enabled line; the test reads it, nothing forwards it
+  });
+  transport.stderr?.on("data", (chunk: Buffer) => {
+    serverErr += chunk.toString();
+  });
+  await client.connect(transport);
 });
 
 after(async () => {
@@ -268,4 +273,55 @@ test("a second prompt reaches the peers' counts within the debounce and writes n
     assert.notEqual((await client.callTool({ name: "actio_reply", arguments: { prompt_id: id, text: "ok" } })).isError, true);
   }
   assert.ok(await untilView(IDLE), "the oracle never went idle");
+});
+
+// The command lane: an agent listed in `acceptCommands` can disable and re-enable the oracle, and the
+// server says on stderr which way the team set it.
+
+const DISABLED = "claude-actio: disabled by the team";
+const ENABLED = "claude-actio: enabled by the team";
+
+/** How many times the server wrote exactly this line to its stderr. */
+function errLines(line: string): number {
+  return serverErr.split("\n").filter((l) => l === line).length;
+}
+
+/** The oracle's published spec.json, as the tree holds it. A disabled agent still answers commands,
+ * so the flag is read from the file rather than from a peer's view. */
+function oracleSpec(): { accepts_commands_from: string[]; disabled?: boolean } {
+  return JSON.parse(readFileSync(join(dir, "oracle", "spec.json"), "utf8")) as { accepts_commands_from: string[]; disabled?: boolean };
+}
+
+/** Runs `actio cmd orch oracle <name> <json>`: a command is delivered, never answered. */
+function commandAs(src: string, name: string, params: unknown): Promise<void> {
+  return new Promise((resolve, reject) => {
+    execFile(tsx, [cli, "--json", "cmd", src, "oracle", name, JSON.stringify(params)], { env: { ...process.env, ACTIO_DIR: dir } }, (err, stdout, stderr) => {
+      if (err !== null) reject(new Error(`cmd ${name} failed (${err.message}): ${stdout}${stderr}`));
+      else resolve();
+    });
+  });
+}
+
+test("an agent in acceptCommands disables and re-enables the oracle, and the server says so", async () => {
+  assert.deepEqual(oracleSpec().accepts_commands_from, ["orch"]); // the configured list, published
+  try {
+    await commandAs("orch", "enable", { enabled: false });
+    assert.ok(
+      await until(async () => errLines(DISABLED) === 1 && oracleSpec().disabled === true),
+      `the oracle was never disabled; the server wrote ${JSON.stringify(serverErr)}`,
+    );
+    assert.equal(errLines(DISABLED), 1);
+    assert.equal(errLines(ENABLED), 0);
+    await commandAs("orch", "enable", { enabled: true });
+    assert.ok(
+      await until(async () => errLines(ENABLED) === 1 && oracleSpec().disabled !== true),
+      `the oracle was never re-enabled; the server wrote ${JSON.stringify(serverErr)}`,
+    );
+    assert.equal(errLines(ENABLED), 1);
+    assert.equal(errLines(DISABLED), 1);
+  } finally {
+    // The other tests call the oracle, so it must be enabled whatever happened above. A second
+    // `enable true` is no change, and the event follows a real change only.
+    await commandAs("orch", "enable", { enabled: true }).catch(() => undefined);
+  }
 });

@@ -9,6 +9,9 @@ export interface Config {
   namespaces?: string[];
   actioDir?: string;
   acceptPrompt: string[];
+  /** Who may send the built-in commands (`enable`, `ping`, `restart`, `stop`). Unlike
+   * `acceptPrompt`, an empty list means **nobody**. */
+  acceptCommands: string[];
   /** Seconds an `actio_call` waits for the answer. */
   callTimeout: number;
   /** Whether the prompt service reports its outstanding prompts to the team (actio-ts D-26). */
@@ -18,7 +21,7 @@ export interface Config {
 }
 
 const ID = /^[a-zA-Z0-9_-]{1,32}$/;
-const KEYS = ["agentId", "namespaces", "actioDir", "acceptPrompt", "callTimeout", "reportStatus", "reportText"];
+const KEYS = ["agentId", "namespaces", "actioDir", "acceptPrompt", "acceptCommands", "callTimeout", "reportStatus", "reportText"];
 
 /** `$CLAUDE_ACTIO_CONFIG`, else `actio.json` in Claude Code's config dir (`$CLAUDE_CONFIG_DIR` or `~/.claude`). */
 export function configPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -39,7 +42,7 @@ export function loadConfig(file: string = configPath()): Config {
     raw = readFileSync(file, "utf8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      return { agentId: "oracle", acceptPrompt: [], callTimeout: 120, reportStatus: true, reportText: false };
+      return { agentId: "oracle", acceptPrompt: [], acceptCommands: [], callTimeout: 120, reportStatus: true, reportText: false };
     }
     throw err;
   }
@@ -74,6 +77,7 @@ export function loadConfig(file: string = configPath()): Config {
     namespaces: strings("namespaces"),
     actioDir: d.actioDir as string | undefined,
     acceptPrompt: strings("acceptPrompt", ID) ?? [],
+    acceptCommands: strings("acceptCommands", ID) ?? [],
     callTimeout: (d.callTimeout as number | undefined) ?? 120,
     reportStatus: (d.reportStatus as boolean | undefined) ?? true,
     reportText: (d.reportText as boolean | undefined) ?? false,
