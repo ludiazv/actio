@@ -149,8 +149,8 @@ filtered to drop our own id (D-8), so the model can never prompt its own session
 
 **`Team` follows the agent (D-27).** actio-ts has no event for an incoming command. What it fans out is
 `{ event: "status", state }` on each change of state, and `{ event: "enable", enabled }` after a real change of
-the `disabled` flag (actio-ts D-26, and it has no diarium line). The constructor subscribes to that stream
-(`team.ts:47`) and reads it (`followAgent`, `team.ts:106-124`):
+the `disabled` flag — the `enable` event is actio-ts D-26, and it is live only, with no diarium line. The
+constructor subscribes to that stream (`team.ts:47`) and reads it (`followAgent`, `team.ts:106-124`):
 
 - an `inactive` while `running()` is true and `Team.stop()` is not in flight → `running()` becomes false and the
   listener gets `stopped`;
