@@ -21,6 +21,8 @@ test("loadConfig: a missing file means all defaults", () => {
     assert.equal(config.actioDir, undefined);
     assert.equal(config.exposePrompt, false);
     assert.deepEqual(config.acceptPrompt, []);
+    // D-27: the default is nobody.
+    assert.deepEqual(config.acceptCommands, []);
     assert.equal(config.disabled, false);
     assert.equal(config.json, false);
     assert.equal(config.reportActivity, false);
@@ -43,6 +45,7 @@ test("loadConfig: a full valid file is returned as written", () => {
         actioDir: "~/actio-test",
         exposePrompt: true,
         acceptPrompt: ["alpha1", "beta"],
+        acceptCommands: ["gamma"],
         disabled: true,
         json: true,
         reportActivity: true,
@@ -56,6 +59,7 @@ test("loadConfig: a full valid file is returned as written", () => {
       actioDir: "~/actio-test",
       exposePrompt: true,
       acceptPrompt: ["alpha1", "beta"],
+      acceptCommands: ["gamma"],
       disabled: true,
       json: true,
       reportActivity: true,
@@ -99,6 +103,45 @@ test("loadConfig: a compactThinking outside pi's levels is an invalid file namin
     assert.throws(
       () => loadConfig(file, cwd),
       (err: Error) => err.message.startsWith(`${file}: `) && err.message.includes("compactThinking"),
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// D-27: who may command this agent. Its empty list means nobody, the opposite of `acceptPrompt`.
+test("loadConfig: acceptCommands defaults to [] (nobody) and an explicit list is kept (D-27)", () => {
+  const { dir, file, cwd } = scratch();
+  try {
+    writeFileSync(file, "{}");
+    assert.deepEqual(loadConfig(file, cwd).acceptCommands, []);
+    writeFileSync(file, JSON.stringify({ agentId: "alpha", acceptCommands: ["tester", "oracle-9c1e"] }));
+    assert.deepEqual(loadConfig(file, cwd).acceptCommands, ["tester", "oracle-9c1e"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("loadConfig: an acceptCommands item outside the id pattern throws naming the path (D-27)", () => {
+  const { dir, file, cwd } = scratch();
+  try {
+    writeFileSync(file, JSON.stringify({ acceptCommands: ["no/slash"] }));
+    assert.throws(
+      () => loadConfig(file, cwd),
+      (err: Error) => err.message.startsWith(`${file}: `) && err.message.includes("acceptCommands"),
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("loadConfig: acceptCommands of the wrong type throws naming the path (D-27)", () => {
+  const { dir, file, cwd } = scratch();
+  try {
+    writeFileSync(file, JSON.stringify({ acceptCommands: "tester" }));
+    assert.throws(
+      () => loadConfig(file, cwd),
+      (err: Error) => err.message.startsWith(`${file}: `) && err.message.includes("acceptCommands"),
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });

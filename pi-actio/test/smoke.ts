@@ -14,8 +14,12 @@ const AGENT_DIR = mkdtempSync(join(tmpdir(), "smoke-agent-"));
 const CWD = mkdtempSync(join(tmpdir(), "smoke-cwd-"));
 
 // 1. A temp agent dir whose actio.json exposes the prompt service (D-1, D-17: acceptPrompt empty
-//    means `accepts_from` is omitted, so every agent may call it).
-writeFileSync(join(AGENT_DIR, "actio.json"), JSON.stringify({ agentId: "pi1", exposePrompt: true }));
+//    means `accepts_from` is omitted, so every agent may call it), and lets the in-process peer
+//    command the agent (D-27).
+writeFileSync(
+  join(AGENT_DIR, "actio.json"),
+  JSON.stringify({ agentId: "pi1", exposePrompt: true, acceptCommands: ["tester"] }),
+);
 
 // 3. pi itself, loaded with the faux provider and this extension. stdin stays open.
 const child = spawn(
@@ -24,7 +28,14 @@ const child = spawn(
     "--provider", "faux", "--model", "echo"],
   { cwd: CWD, env: { ...process.env, PI_CODING_AGENT_DIR: AGENT_DIR, ACTIO_DIR: ROOT }, stdio: ["pipe", "pipe", "pipe"] },
 );
-child.stdout.resume();
+// What pi1 writes to stdout. RPC mode forwards `ctx.ui.notify` there as `extension_ui_request`
+// lines (`@earendil-works/pi-coding-agent/dist/modes/rpc/rpc-mode.js:87`), so the notifications the
+// extension sends are visible to the smoke (D-27).
+let pi1Out = "";
+child.stdout.setEncoding("utf8");
+child.stdout.on("data", (chunk: string) => {
+  pi1Out += chunk;
+});
 child.stderr.resume();
 
 // 3b. A second session for the compaction level (D-24): `compactThinking: "low"` on a faux model
@@ -68,6 +79,18 @@ const step = (name: string, ok: boolean, detail = "") => {
   if (!ok) failed++;
 };
 const body = (o: RequestOutcome) => o.response?.result as Record<string, unknown> | undefined;
+
+/** The `ctx.ui.notify` messages pi1 has sent over its RPC stdout so far. */
+function pi1Notices(): string[] {
+  return pi1Out.split("\n").flatMap((line) => {
+    try {
+      const o = JSON.parse(line) as { type?: string; method?: string; message?: string };
+      return o.type === "extension_ui_request" && o.method === "notify" ? [o.message ?? ""] : [];
+    } catch {
+      return [];
+    }
+  });
+}
 
 // Wait for a prompt_id to reach `done`, then read its answer (D-13, D-14).
 async function answerOf(agent: string, id: string): Promise<string> {
@@ -204,6 +227,43 @@ try {
   }
   step("compactThinking sends the compaction summary at that level (D-24)",
     pi2 !== undefined && compact2.finalStatus === "confirmed" && levelLine !== "", levelLine.slice(0, 60));
+
+  // D-27: `acceptCommands` lets the peer command pi1. `enable` rewrites pi1's own `spec.json`, and
+  // the pi user is notified of both changes. pi1 is left enabled whatever the step finds.
+  const specDisabled = () => {
+    try {
+      return (JSON.parse(readFileSync(join(ROOT, "pi1", "spec.json"), "utf8")) as { disabled?: boolean }).disabled;
+    } catch {
+      return undefined;
+    }
+  };
+  let off = false;
+  let on = false;
+  try {
+    await tester.refresh();
+    await tester.command("pi1", "enable", { enabled: false });
+    for (let i = 0; i < 50 && !off; i++) {
+      off = specDisabled() === true;
+      if (!off) await sleep(100);
+    }
+  } finally {
+    await tester.refresh();
+    await tester.command("pi1", "enable", { enabled: true });
+    for (let i = 0; i < 50 && !on; i++) {
+      on = specDisabled() !== true;
+      if (!on) await sleep(100);
+    }
+  }
+  const notices: string[] = [];
+  for (let i = 0; i < 30; i++) {
+    notices.length = 0;
+    notices.push(...pi1Notices());
+    if (notices.includes("actio: disabled by the team") && notices.includes("actio: enabled by the team")) break;
+    await sleep(100);
+  }
+  step("acceptCommands lets the team command pi1: enable false then true rewrites spec.json and notifies the pi user (D-27)",
+    off && on && notices.includes("actio: disabled by the team") && notices.includes("actio: enabled by the team"),
+    `spec disabled: ${off ? "yes" : "no"} then ${on ? "no" : "yes"} · notices: ${notices.filter((n) => n.startsWith("actio:")).join(" | ") || "none"}`);
 } catch (err) {
   step("smoke run aborted", false, err instanceof Error ? err.message : String(err));
 } finally {

@@ -14,6 +14,7 @@ team, calls other agents' capabilities, and can let the team send prompts into t
 | one tool | `actio`, with three commands: `list-team`, `info`, `call` |
 | one command | `/actio`, the Actio Explorer overlay |
 | optional | the **prompt service**: the capabilities `prompt`, `cancel`, `retrieve`, `compact` |
+| optional | the team may **command** this agent: `enable`, `ping`, `restart`, `stop` (`acceptCommands`) |
 | automatic | the agent **reports its work**: `busy` while pi runs or compacts, and the prompt counts |
 | optional | **activity notifications** (`reportActivity`) |
 | configuration | one JSON file, `actio.json`, read on load and on `/reload` |
@@ -40,9 +41,9 @@ checkout's dependencies first ([internals.md](internals.md) §11).
 
 Location: the pi agent directory — `$PI_CODING_AGENT_DIR/actio.json`, by default `~/.pi/agent/actio.json`.
 
-**Every key is optional**, and those ten keys are the whole language: a file that is not valid JSON, has an
-unknown key, has a wrong type, or has a bad agent id (`agentId` or an `acceptPrompt` item) registers
-**nothing** and shows one notification naming the file and the first error. Fix it and `/reload`.
+**Every key is optional**, and those eleven keys are the whole language: a file that is not valid JSON, has an
+unknown key, has a wrong type, or has a bad agent id (`agentId`, an `acceptPrompt` item, or an `acceptCommands`
+item) registers **nothing** and shows one notification naming the file and the first error. Fix it and `/reload`.
 
 A complete file, every key spelled out:
 
@@ -53,6 +54,7 @@ A complete file, every key spelled out:
   "actioDir": "~/.actio",
   "exposePrompt": true,
   "acceptPrompt": ["oracle-9c1e", "scribe-7b3d"],
+  "acceptCommands": ["oracle-9c1e"],
   "disabled": false,
   "json": false,
   "reportActivity": true,
@@ -67,6 +69,7 @@ What people usually write, leaving the id to the extension and the root to the e
 {
   "exposePrompt": true,
   "acceptPrompt": ["oracle-9c1e", "scribe-7b3d"],
+  "acceptCommands": ["oracle-9c1e"],
   "reportActivity": true
 }
 ```
@@ -83,7 +86,8 @@ and the shortest file there is, which means the same as no file at all:
 | `namespaces` | `string[]` | unset (actio-ts's default) | the namespaces this agent belongs to; `"*"` means all of them |
 | `actioDir` | `string` | unset → `$ACTIO_DIR` or `~/.actio` | the actio root folder; a leading `~` is expanded |
 | `exposePrompt` | boolean | `false` | offer the prompt service (§The prompt service) |
-| `acceptPrompt` | `string[]` of agent ids | `[]` | who may call the prompt service; `[]` means every agent on the team |
+| `acceptPrompt` | `string[]` of agent ids | `[]` | who may call the prompt service; `[]` means every agent on the team — **unlike `acceptCommands`** |
+| `acceptCommands` | `string[]` of agent ids | `[]` | who may send this agent the protocol commands `enable`, `ping`, `restart`, `stop`; `[]` means **nobody**, and a listed agent gets all four (§Commands the team may send) |
 | `disabled` | boolean | `false` | `true`: the extension is fully off — no agent, no tool, no command |
 | `json` | boolean | `false` | `true`: tool results are JSON instead of Markdown |
 | `reportActivity` | boolean | `false` | notify the pi user about received requests and finished calls |
@@ -95,6 +99,29 @@ cut to 27 characters, plus `-` and four random hex characters. It stays the same
 `/fork` in one process, and two pi sessions in the same folder get different ids.
 
 A configuration change takes effect on `/reload`.
+
+### Commands the team may send
+
+`acceptCommands` decides who may send this agent the four protocol commands. They are built into
+[`actio-ts`](https://www.npmjs.com/package/actio-ts), and the extension cannot narrow them: an id listed there
+gets all four.
+
+- **`enable`** sets or clears the `disabled` flag of this agent's `spec.json`. A disabled agent offers its
+  capabilities to nobody — a peer's call to it is refused — and still takes commands, so the team can enable it
+  again.
+- **`ping`** re-announces the agent: a fresh `datetime` in its `spec.json` and `status.json`, and a new announce
+  in the team's `nuntium` folder. Nothing else changes.
+- **`restart`** stops the agent and starts it again in the same pi process, after a delay in seconds (clamped to
+  60). The capabilities survive it; a `disabled` flag set by `enable` does not. A pi session that shuts down
+  **during that delay** cancels the restart, and the agent stays down.
+- **`stop`** takes the agent off the team: its `status.json` becomes `inactive`, and after that it writes
+  nothing more. The `actio` tool answers `the actio agent is not running` from then on. Only a new pi session,
+  or `/reload`, starts it again.
+
+The pi user is notified of each of them, whatever `reportActivity` says: `actio: disabled by the team`,
+`actio: enabled by the team`, `actio: stopped by the team`, `actio: restarted by the team`. A `restart` arrives
+as *stopped* and then *restarted* — actio-ts performs it as a stop followed by a start, and nothing tells the
+two apart until the agent is back.
 
 ## The `actio` tool
 
@@ -160,7 +187,8 @@ Behavior worth knowing:
 - Cancelling a **running** prompt aborts the whole run, so another prompt riding the same run ends with the
   partial answer.
 - A prompt may be answered by a run the local user started, and `prompt` cannot select a model or a mode.
-- The pi agent accepts no protocol **commands**; the prompt service is the only thing it offers.
+- The pi agent takes no protocol **commands** unless `acceptCommands` lists the sender: with the default `[]`
+  the prompt service is the only thing it offers (§Commands the team may send).
 - `acceptPrompt` lists the agent ids allowed to call these capabilities. The default `[]` means every agent on
   the team — and the pi agent publishes no capability at all unless `exposePrompt` is on.
 
@@ -206,7 +234,11 @@ means.
   decides which one wins.
 - A clean prompt's cut is a session boundary, not a filter: nothing a peer can undo, and a cut that had not
   reached its `turn_end` when the session reloaded is lost with the rest of the prompt service's state.
-- No protocol commands, no attachments, no retries.
+- It sends no protocol commands of its own, and there are no attachments and no retries.
+- `acceptPrompt` and `acceptCommands` check the `src` a peer writes in its own envelope: the protocol has no
+  authentication yet, and write access to the shared actio root **is** peer authority. `acceptPrompt` is a
+  guard, not a wall — and `acceptCommands` is stronger still, since a listed agent can stop or disable this
+  session. List in it only agents you trust with that.
 
 ## Where the details are
 

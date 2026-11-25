@@ -11,6 +11,7 @@ const plain: Config = {
   agentId: "pi1",
   exposePrompt: false,
   acceptPrompt: [],
+  acceptCommands: [],
   disabled: false,
   json: false,
   reportActivity: false,

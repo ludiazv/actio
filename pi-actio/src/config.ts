@@ -14,6 +14,13 @@ export interface Config {
   actioDir?: string;
   exposePrompt: boolean;
   acceptPrompt: string[];
+  /**
+   * D-27: the agent ids allowed to send this agent the protocol commands (`enable`, `ping`,
+   * `stop`, `restart`). `[]` means **nobody** — the opposite of `acceptPrompt`, whose `[]` means
+   * every agent on the team (actio-ts discovery rule 5.1 and `receiver.acceptCommand`). A listed
+   * agent gets all four built-in commands; the extension cannot narrow that.
+   */
+  acceptCommands: string[];
   disabled: boolean;
   json: boolean;
   reportActivity: boolean;
@@ -38,6 +45,8 @@ const Schema = Type.Object(
     actioDir: Type.Optional(Type.String()),
     exposePrompt: Type.Optional(Type.Boolean()),
     acceptPrompt: Type.Optional(Type.Array(Type.String({ pattern: "^[a-zA-Z0-9_-]{1,32}$" }))),
+    // D-27: the same id pattern as `acceptPrompt`, but `[]` means nobody here.
+    acceptCommands: Type.Optional(Type.Array(Type.String({ pattern: "^[a-zA-Z0-9_-]{1,32}$" }))),
     disabled: Type.Optional(Type.Boolean()),
     json: Type.Optional(Type.Boolean()),
     reportActivity: Type.Optional(Type.Boolean()),
@@ -99,6 +108,8 @@ export function loadConfig(file?: string, cwd?: string): Config {
         agentId: defaultAgentId(dir),
         exposePrompt: false,
         acceptPrompt: [],
+        // D-27: the default is nobody.
+        acceptCommands: [],
         disabled: false,
         json: false,
         reportActivity: false,
@@ -123,6 +134,7 @@ export function loadConfig(file?: string, cwd?: string): Config {
     actioDir?: string;
     exposePrompt?: boolean;
     acceptPrompt?: string[];
+    acceptCommands?: string[];
     disabled?: boolean;
     json?: boolean;
     reportActivity?: boolean;
@@ -135,6 +147,7 @@ export function loadConfig(file?: string, cwd?: string): Config {
     actioDir: d.actioDir,
     exposePrompt: d.exposePrompt ?? false,
     acceptPrompt: d.acceptPrompt ?? [],
+    acceptCommands: d.acceptCommands ?? [],
     disabled: d.disabled ?? false,
     json: d.json ?? false,
     reportActivity: d.reportActivity ?? false,

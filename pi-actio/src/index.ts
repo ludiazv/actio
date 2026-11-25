@@ -5,6 +5,7 @@ import { Activity } from "./activity.js";
 import { loadConfig } from "./config.js";
 import { registerCompaction } from "./compaction.js";
 import { openExplorer } from "./explorer.js";
+import { teamChangeNotice } from "./format.js";
 import { History, type CallRecord } from "./history.js";
 import { PromptService } from "./prompt.js";
 import { Team } from "./team.js";
@@ -46,6 +47,15 @@ export default function (pi: ExtensionAPI): void {
 
   // The latest context, kept from session_start and agent_settled (D-18).
   let latest: ExtensionContext | undefined;
+
+  // 4b. What the team does to this agent is shown to the pi user (D-27): a disable, an enable, a
+  // stop or a restart. Always on, whatever `reportActivity` says — these are not the activity of a
+  // busy session, they are changes to the agent itself. A team restart arrives as `stopped` then
+  // `restarted`: actio-ts performs it as a stop and a start, and nothing tells them apart earlier.
+  team.onChange((change) => {
+    const notice = teamChangeNotice(change);
+    if (latest?.hasUI) latest.ui.notify(notice.message, notice.type);
+  });
 
   // 5. The activity subscription is the only notifier (D-18).
   if (config.reportActivity) {
