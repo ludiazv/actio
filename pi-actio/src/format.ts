@@ -1,5 +1,24 @@
 // Rendering of tool results: Markdown for humans, JSON for `json: true` (D-20).
 import type { AgentView, Capability, RequestOutcome } from "actio-ts";
+import type { TeamChange } from "./team.js";
+
+/**
+ * What the pi user is told when the team commands this agent (D-27). One line per change, always
+ * shown, whatever `reportActivity` says: a change the user did not ask for is the one worth seeing.
+ */
+export function teamChangeNotice(change: TeamChange): { message: string; type: "info" | "warning" } {
+  switch (change) {
+    case "disabled":
+      return { message: "actio: disabled by the team", type: "warning" };
+    case "enabled":
+      return { message: "actio: enabled by the team", type: "info" };
+    case "stopped":
+      return { message: "actio: stopped by the team", type: "warning" };
+    case "restarted":
+      return { message: "actio: restarted by the team", type: "info" };
+  }
+}
+
 
 /** The capability names of a view, sorted. */
 function capabilityNames(view: AgentView): string[] {
