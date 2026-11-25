@@ -3,7 +3,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AgentView, Capability, RequestOutcome, ResponseBody } from "actio-ts";
-import { formatCall, formatInfo, formatTeam } from "../src/format.js";
+import { formatCall, formatInfo, formatTeam, teamChangeNotice } from "../src/format.js";
+
+// D-27: what the pi user is told when the team commands this agent. `stopped` and `restarted` are
+// the two warnings and infos of the pair, so swapping them must not pass.
+test("teamChangeNotice: one line per change, with its type", () => {
+  assert.deepEqual(teamChangeNotice("disabled"), { message: "actio: disabled by the team", type: "warning" });
+  assert.deepEqual(teamChangeNotice("enabled"), { message: "actio: enabled by the team", type: "info" });
+  assert.deepEqual(teamChangeNotice("stopped"), { message: "actio: stopped by the team", type: "warning" });
+  assert.deepEqual(teamChangeNotice("restarted"), { message: "actio: restarted by the team", type: "info" });
+});
 
 const greet: Capability = {
   name: "greet",
