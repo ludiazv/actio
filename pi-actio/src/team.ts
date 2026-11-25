@@ -71,7 +71,9 @@ export class Team {
    * `stop({ force: true })`: quitting never waits out the grace period (D-7). Asked of the agent
    * whenever it has been started, even when the team already stopped it: a team `restart` may be
    * waiting out its delay, and the caller's `stop` cancels it (actio-ts D-10), so a session that
-   * shuts down cannot have its agent come back. Not a change of the team's doing: nothing is
+   * shuts down during that delay does not have its agent come back. A shutdown that lands in the
+   * restart's start phase is not covered: actio-ts has released the pending restart by then, and
+   * the new run arms its heartbeat behind this stop. Not a change of the team's doing: nothing is
    * notified (D-27).
    */
   async stop(): Promise<void> {

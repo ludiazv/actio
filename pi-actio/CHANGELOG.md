@@ -18,10 +18,17 @@ carries the SHA-256 digests that fix a protocol revision.
   one-line summary `The earlier conversation was cleared for a new prompt.`, so the context stays bounded, pi's
   threshold compaction never fires for messages the model never saw, and a later compaction summarizes only the
   task in hand. `asap: true` with `clean_context: true` is refused with `ActioError 1001`.
-- **Two more configuration keys, ten in all**: `cleanContext` (boolean, default `true`) and `compactThinking`
+- **Two more configuration keys**: `cleanContext` (boolean, default `true`) and `compactThinking`
   (optional — `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`), the thinking level of every compaction
   summary of the session, with the session's own level untouched. `compactThinking` changes nothing for a model
   registered with `reasoning: false`.
+- **`acceptCommands`, one more configuration key — eleven in all**: the agent ids that may send this agent the
+  protocol commands `enable`, `ping`, `restart` and `stop`. The default `[]` means **nobody**, which is the old
+  behaviour: the pi agent took no commands. Note that `acceptPrompt`'s `[]` means the opposite, every agent. A
+  listed id gets all four commands, which come from `actio-ts`. The pi user is notified of each one — `actio:
+  disabled by the team`, `actio: enabled by the team`, `actio: stopped by the team`, `actio: restarted by the
+  team` — whatever `reportActivity` says, and a `restart` shows as *stopped* and then *restarted*. After a team
+  `stop` the `actio` tool answers `the actio agent is not running` until a new session, or `/reload`.
 - **The agent reports its work.** `busy` while pi is in a run — whoever started it, the local user included —
   and while a compaction runs; the `prompt` running and queued counts; and a `msg` naming the oldest running
   prompt (`prompt <id> from <peer>`). Nothing about the content of a run the local user typed is reported.

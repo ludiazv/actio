@@ -11,14 +11,14 @@ document is the map to them.
 
 ## 1. The shape of the code
 
-Ten source modules, about 1 480 lines, seven test files, a fake model provider, and an end-to-end smoke run.
+Ten source modules, about 1 590 lines, eight test files, a fake model provider, and an end-to-end smoke run.
 
 ```
-src/index.ts      115  the extension entry: config, the tool, the command, the prompt service, the reported work, the lifecycle
-src/config.ts     143  one JSON file: its schema, defaults, the computed agent id (D-1…D-5, D-22, D-24)
-src/team.ts       128  the ActioAgent wrapper: lifecycle, the team view without this agent, calls with history
+src/index.ts      125  the extension entry: config, the tool, the command, the prompt service, the reported work, the lifecycle
+src/config.ts     156  one JSON file: its schema, defaults, the computed agent id (D-1…D-5, D-22, D-24, D-27)
+src/team.ts       198  the ActioAgent wrapper: lifecycle, the team view without this agent, calls with history, following the agent (D-27)
 src/tool.ts        67  the single `actio` tool: list-team, info, call — three commands, nothing else
-src/format.ts     113  rendering of tool results: Markdown for humans, JSON for `json: true` (D-20, D-25)
+src/format.ts     132  rendering of tool results: Markdown for humans, JSON for `json: true`; the team-change notice (D-20, D-25, D-27)
 src/activity.ts    96  the reported work: the only module that calls `report` and `reportWork` (D-23, actio-ts D-26)
 src/prompt.ts     406  the prompt service: four capabilities, the queue, the compaction interplay, the clean-context cut (D-22)
 src/compaction.ts  94  compaction summaries at the configured thinking level (D-24)
@@ -57,11 +57,14 @@ The default export receives `ExtensionAPI` and does, in order:
 2. Register the `actio` tool and the `/actio` command (registration is cheap; the agent is not started yet).
 3. Build `Team`, `History`, `Activity` (D-23), and `PromptService` when `exposePrompt` is on — the service
    gets `config.cleanContext` — and register the four prompt capabilities **before** `start()`.
-4. `session_start`: bind the latest `ctx`, then `await team.start()`; a failure is notified and the tool then
+4. `team.onChange(…)`: notify the pi user of what the team did to this agent — a disable, an enable, a stop,
+   a restart (D-27). Registered whatever `reportActivity` says, and the text comes from `teamChangeNotice`
+   (§4, §5).
+5. `session_start`: bind the latest `ctx`, then `await team.start()`; a failure is notified and the tool then
    answers "actio agent is not running" (D-7).
-5. The activity hooks and `registerCompaction(pi, config)` (§6): `agent_start`, `agent_settled`,
+6. The activity hooks and `registerCompaction(pi, config)` (§6): `agent_start`, `agent_settled`,
    `session_before_compact`, `session_compact`, `session_compact_failed`.
-6. `session_shutdown`: `team.stop()` → `agent.stop({ force: true })` — quitting must never wait out actio-ts's
+7. `session_shutdown`: `team.stop()` → `agent.stop({ force: true })` — quitting must never wait out actio-ts's
    30 s grace period. In-flight inbound requests are answered `300`, outbound ones are abandoned (D-7).
 
 The prompt service registers its own hooks in its constructor (`agent_end`, `agent_settled`, `context`,
@@ -112,10 +115,15 @@ One file: `join(getAgentDir(), "actio.json")` (D-1). The original requirements w
 - The shape is a TypeBox schema check, not a `Cast` swallow: an unknown key, a wrong type, or an id
   outside `^[a-zA-Z0-9_-]{1,32}$` throws an error that **names the path** (D-2). With
   `additionalProperties: false`, a typo in a key means a dead extension rather than a silent default — which
-  is why the README spells all ten keys out.
+  is why the README spells all eleven keys out.
 - The config is **stricter than the protocol in one place**: `namespaces` is `string[]` here, while the
   protocol's `spec.schema.json` allows `null` items (`"*"` means all namespaces). Writing
   `"namespaces": [null]` in `actio.json` is a D-2 file, even though it would be a legal spec.
+- `acceptCommands` (D-27): the ids allowed to send this agent the protocol commands, with `acceptPrompt`'s id
+  pattern and the same D-2 error. Its default `[]` means **nobody** — the opposite of `acceptPrompt`, whose `[]`
+  means every agent on the team (actio-ts discovery rule 5.1 and `receiver.acceptCommand`, both of which read an
+  empty list as nobody). `Team` hands the list to `ActioAgent` as `acceptsCommandsFrom`; the four built-in
+  commands are actio-ts's, so a listed id gets all four and the extension cannot narrow that.
 - A missing file, an empty file, or a partial file are all valid and mean defaults.
 - `disabled: true` is the fully-off switch (D-3); it takes effect on `/reload`, like every config change,
   because the file is read as the extension loads.
@@ -135,8 +143,34 @@ One file: `join(getAgentDir(), "actio.json")` (D-1). The original requirements w
 
 ## 4. The team view (`team.ts`)
 
-`Team` owns the `ActioAgent`. `acceptsCommandsFrom: []`: the pi agent accepts no protocol commands (D-6).
-`agmen()` is filtered to drop our own id (D-8), so the model can never prompt its own session.
+`Team` owns the `ActioAgent`. `acceptsCommandsFrom: config.acceptCommands`: the pi agent takes protocol
+commands only from the ids in `acceptCommands`, and `[]` means nobody (D-6 as amended by D-27). `agmen()` is
+filtered to drop our own id (D-8), so the model can never prompt its own session.
+
+**`Team` follows the agent (D-27).** actio-ts has no event for an incoming command. What it fans out is
+`{ event: "status", state }` on each change of state, and `{ event: "enable", enabled }` after a real change of
+the `disabled` flag (actio-ts D-26, and it has no diarium line). The constructor subscribes to that stream
+(`team.ts:47`) and reads it (`followAgent`, `team.ts:106-124`):
+
+- an `inactive` while `running()` is true and `Team.stop()` is not in flight → `running()` becomes false and the
+  listener gets `stopped`;
+- a state other than `inactive` while `running()` is false and no `Team.start()` is in flight → `running()`
+  becomes true and the listener gets `restarted`: that is a team `restart` coming back, and a restart therefore
+  arrives as `stopped` then `restarted`, because nothing tells them apart at the `inactive`;
+- `{ event: "enable", enabled }` → `enabled` or `disabled`;
+- `Team.start()` and `Team.stop()` notify nothing: a session shutdown is not a stop by the team (D-7). The
+  `stopping` flag (`team.ts:113`) is what tells the two apart.
+
+`onChange(listener)` keeps **one** listener — a second call replaces it — and a listener that throws is caught
+(`team.ts:128-135`), because actio-ts's `emit` does not: a notification must never break the agent's own event
+fan-out. `index.ts:55-58` wires it to `ctx.ui.notify` with the text of `teamChangeNotice` (`format.ts:9-19`),
+always, whatever `reportActivity` says.
+
+`Team.stop()` asks the agent to stop **whenever it has been started**, even when the team already stopped it
+(`team.ts:88-91`): a team `restart` may be waiting out its delay, and the caller's `stop` cancels it (actio-ts
+D-10), so a session that shuts down **during that delay** does not have its agent come back. A shutdown that
+lands in the restart's *start* phase is not covered: actio-ts releases the pending restart just before it starts
+again (`agent.ts:883`), so there is nothing left to cancel, and the new run's heartbeat survives the stop.
 
 `list-team` calls `agent.refresh()` for a full scan (D-9); `info`, `call` and the Explorer read the current
 view, which actio-ts keeps fresh on every nuntium event.
@@ -298,6 +332,9 @@ last two (D-18, D-22).
 [<prompt_id>]` per received request, and `actio: <target> → <finalStatus or code>` once a call leaves
 `in-flight`. A `retrieve` that polls a still-running prompt is recorded but silent. No protocol effect.
 
+The four team-change notices (D-27, §4) are not part of that: they are always on, whatever `reportActivity`
+says, their text is `teamChangeNotice` in `format.ts`, and nothing about them is recorded in the history.
+
 ## 8. The Explorer (`explorer.ts`)
 
 A Pi overlay with three tabs (`Team`, `Calls`, `Prompts`) and keys `tab`, `↑↓`, `r`, `esc`; it needs an
@@ -321,7 +358,7 @@ The code cites these numbers in comments. They are recorded here so that the pac
 | D-3 | `disabled: true` turns the extension fully off: no agent, no tool, no command, until `/reload` |
 | D-4 | The default `agentId` is the cwd basename made safe, cut to 27, plus `-` and 4 hex characters, kept per process and cwd |
 | D-5 | `actioDir` (with `~/` expanded) is the root; absent, actio-ts applies `$ACTIO_DIR` or `~/.actio` |
-| D-6 | Identity: description `pi coding agent in <cwd>`, no protocol commands accepted, capabilities only from the prompt service |
+| D-6 | Identity: description `pi coding agent in <cwd>`, capabilities only from the prompt service. *Protocol commands:* as first written, none (`acceptsCommandsFrom: []`); **amended by D-27** — the list comes from `acceptCommands` |
 | D-7 | The agent starts in `session_start` and stops in `session_shutdown` with `force`; a failed start is notified and the tool reports "not running" |
 | D-8 | The team view excludes the agent itself, so the model can never prompt its own session |
 | D-9 | `list-team` scans again; `info`, `call` and the Explorer use the view actio-ts keeps current |
@@ -341,17 +378,20 @@ The code cites these numbers in comments. They are recorded here so that the pac
 | D-23 | The agent reports its work through one module: `busy` for a Pi run, a compaction, a running prompt or the service's deferred compaction; `prompt` running/queue counts; `msg` naming the oldest running prompt. Only a change is reported, and a report that throws changes nothing |
 | D-24 | `compactThinking` makes every compaction summary of the session use that level, by running Pi's own `compact()` from `session_before_compact`; unset registers nothing. No model, a virtual model, failed auth or a failed summary falls back to Pi's default; an abort is rethrown |
 | D-25 | `info` shows a peer's reported work: `capability_status`, and `contention`/`msg` when present, in JSON; one `Work:` line in Markdown, absent when there is nothing to show |
+| D-26 | *Not used:* the number is **actio-ts D-26**, the agent activity API (`report`, `reportWork`), which this package cites by that name — `activity.ts`, `team.ts`, the CHANGELOG |
+| D-27 | `acceptCommands` lists the ids that may send this agent the protocol commands; `[]` means **nobody**, unlike `acceptPrompt`'s every agent. `Team` follows the agent's `status` and `enable` events, so `running()` says what the team did, and one listener tells the pi user: `disabled`, `enabled`, `stopped`, `restarted` by the team — always shown, whatever `reportActivity` says |
 
 ## 10. Tests and development
 
-`npm run check` is `tsc --noEmit` plus `node --import tsx --test "test/*.test.ts"`: **72 tests** — 20 prompt,
-17 format, 12 config, 9 activity, 7 compaction, 4 Explorer, 3 tool. `npm run check:publish` adds
+`npm run check` is `tsc --noEmit` plus `node --import tsx --test "test/*.test.ts"`: **84 tests** — 20 prompt,
+18 format, 15 config, 9 activity, 7 compaction, 4 Explorer, 8 team, 3 tool. `npm run check:publish` adds
 `scripts/pack-smoke.mjs` (§11); that is what the release workflow runs. There is no `npm test` script.
 `npm run smoke` (`test/smoke.ts`) runs the extension inside real pi on the faux model (`test/faux.ts`) beside a
-real `ActioAgent` peer in a temporary actio root: **13 steps** — discovery, `prompt` and `retrieve`, an unknown
+real `ActioAgent` peer in a temporary actio root: **14 steps** — discovery, `prompt` and `retrieve`, an unknown
 id, a peer's tool call round trip, the queue and a cancel, `compact`, the clean context (a clean prompt sees one
 user message and the keep prompt after it sees two; 50 clean prompts and the context stays bounded), the
-reported work as a peer reads it, and the compaction level reaching the model.
+reported work as a peer reads it, the compaction level reaching the model, and a peer's `enable false` then
+`enable true`: the `disabled` flag of `spec.json` follows, and pi is asked for the two notifications.
 
 - **The runner matters.** `node` on PATH here is a Bun shim, and Bun does not hand Node's quoted
   `test/*.test.ts` glob to the test runner. Use the real Node, or `bun test test/` with the glob expanded.
