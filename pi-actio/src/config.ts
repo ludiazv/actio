@@ -113,7 +113,7 @@ export function loadConfig(file?: string, cwd?: string): Config {
         disabled: false,
         json: false,
         reportActivity: false,
-        cleanContext: true,
+        cleanContext: false,
       };
     }
     throw err;
@@ -151,7 +151,7 @@ export function loadConfig(file?: string, cwd?: string): Config {
     disabled: d.disabled ?? false,
     json: d.json ?? false,
     reportActivity: d.reportActivity ?? false,
-    cleanContext: d.cleanContext ?? true,
+    cleanContext: d.cleanContext ?? false,
     compactThinking: d.compactThinking,
   };
 }

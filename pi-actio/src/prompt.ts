@@ -56,7 +56,7 @@ export class PromptService {
    * Set at the send, cleared only by the `turn_end` that writes the boundary. */
   private cut: { mark: string | null } | undefined;
 
-  constructor(pi: PiSurface, history: History, activity?: Activity, cleanContext = true) {
+  constructor(pi: PiSurface, history: History, activity?: Activity, cleanContext = false) {
     this.pi = pi;
     this.history = history;
     this.activity = activity;

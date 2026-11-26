@@ -58,7 +58,7 @@ A complete file, every key spelled out:
   "disabled": false,
   "json": false,
   "reportActivity": true,
-  "cleanContext": true,
+  "cleanContext": false,
   "compactThinking": "low"
 }
 ```
@@ -91,7 +91,7 @@ and the shortest file there is, which means the same as no file at all:
 | `disabled` | boolean | `false` | `true`: the extension is fully off — no agent, no tool, no command |
 | `json` | boolean | `false` | `true`: tool results are JSON instead of Markdown |
 | `reportActivity` | boolean | `false` | notify the pi user about received requests and finished calls |
-| `cleanContext` | boolean | `true` | what a `prompt` without `clean_context` means: `true` starts the run with no earlier conversation (§The prompt service) |
+| `cleanContext` | boolean | `false` | what a `prompt` without `clean_context` means: `true` starts the run with no earlier conversation (§The prompt service) |
 | `compactThinking` | `off` `minimal` `low` `medium` `high` `xhigh` `max` | unset | the thinking level of every compaction summary of the session; unset leaves compaction exactly pi's |
 
 The default `agentId` is the current folder's name, with characters outside `[a-zA-Z0-9_-]` replaced by `_`,

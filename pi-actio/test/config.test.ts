@@ -72,13 +72,13 @@ test("loadConfig: a full valid file is returned as written", () => {
 });
 
 // D-22 and D-24: the two keys of this change, in both states.
-test("loadConfig: cleanContext absent means true, an explicit false is kept (D-22)", () => {
+test("loadConfig: cleanContext absent means false, an explicit false is kept (D-22)", () => {
   const { dir, file, cwd } = scratch();
   try {
     writeFileSync(file, JSON.stringify({ agentId: "alpha" }));
-    assert.equal(loadConfig(file, cwd).cleanContext, true);
-    writeFileSync(file, JSON.stringify({ agentId: "alpha", cleanContext: false }));
     assert.equal(loadConfig(file, cwd).cleanContext, false);
+    writeFileSync(file, JSON.stringify({ agentId: "alpha", cleanContext: true }));
+    assert.equal(loadConfig(file, cwd).cleanContext, true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

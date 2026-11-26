@@ -87,7 +87,8 @@ function makeService(options: { cleanContext?: boolean } = {}) {
   const pi = makePi();
   const { state, ctx } = makeCtx();
   const history = new History();
-  const service = new PromptService(pi.surface, history, undefined, options.cleanContext ?? true);
+  // An absent option takes the constructor's own default.
+  const service = new PromptService(pi.surface, history, undefined, options.cleanContext);
   service.bind(ctx);
   const registered = new Map<string, { cap: Capability; handler: CapabilityHandler }>();
   const agent = {
@@ -243,13 +244,15 @@ test("clean_context false continues the context: no filter, no draft (D-22)", as
   assert.equal(h.pi.turnEnd(), undefined);
 });
 
-test("clean_context absent with cleanContext false continues the context (D-22)", async () => {
-  const h = makeService({ cleanContext: false });
-  h.state.branch = [entry("e1", "user")];
-  await h.call("prompt", { msg_prompt: "keep" });
-  h.state.branch.push(entry("e2", "user"));
-  assert.equal(h.pi.context([umsg("one"), umsg("keep")]), undefined);
-  assert.equal(h.pi.turnEnd(), undefined);
+test("clean_context absent with cleanContext false, or by default, continues the context (D-22)", async () => {
+  for (const options of [{ cleanContext: false }, {}]) {
+    const h = makeService(options);
+    h.state.branch = [entry("e1", "user")];
+    await h.call("prompt", { msg_prompt: "keep" });
+    h.state.branch.push(entry("e2", "user"));
+    assert.equal(h.pi.context([umsg("one"), umsg("keep")]), undefined);
+    assert.equal(h.pi.turnEnd(), undefined);
+  }
 });
 
 test("a clean prompt queued first is clean when the settle sends it (D-22, D-14)", async () => {
@@ -297,11 +300,12 @@ test("asap with clean_context absent is accepted, and is not clean (D-22)", asyn
 });
 
 test("the prompt schema publishes clean_context with the config default (D-22)", () => {
-  const published = (cleanContext: boolean) =>
+  const published = (cleanContext?: boolean) =>
     (makeService({ cleanContext }).cap("prompt").parameters as { properties: Record<string, unknown> })
       .properties.clean_context;
   assert.deepEqual(published(true), { type: "boolean", default: true });
   assert.deepEqual(published(false), { type: "boolean", default: false });
+  assert.deepEqual(published(), { type: "boolean", default: false }); // the constructor's default
 });
 
 test("the filter acts only while a cut is pending, and the draft is written once (D-22)", async () => {
