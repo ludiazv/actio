@@ -7,18 +7,17 @@ The extension speaks **Actio protocol v0.1, core conformance profile**, and hold
 everything protocol-shaped comes from [`actio-ts`](https://www.npmjs.com/package/actio-ts), whose changelog
 carries the SHA-256 digests that fix a protocol revision.
 
-## 0.2.0 — unreleased
+## 0.2.0 — 2026-12-01
 
-- **Behaviour change, read this first.** With the default `cleanContext: true`, a prompt from a peer **no longer
-  sees the earlier conversation**: the run starts from the system prompt and that prompt alone, and the session
-  is cut at that point. A peer that wants the context must send `clean_context: false`. Set `"cleanContext":
-  false` in `actio.json` to keep the old behaviour for every prompt.
+- **`cleanContext` defaults to `false`.** A prompt from a peer keeps the conversation, as it did before: set
+  `"cleanContext": true` in `actio.json` — or send `clean_context: true` with one prompt — to make that run
+  start with no earlier conversation.
 - **`prompt` gains `clean_context`.** `true` starts clean, `false` continues the context since the last cut,
   absent means `cleanContext`. The cut is a session boundary, not a filter: what came before is replaced by the
   one-line summary `The earlier conversation was cleared for a new prompt.`, so the context stays bounded, pi's
   threshold compaction never fires for messages the model never saw, and a later compaction summarizes only the
   task in hand. `asap: true` with `clean_context: true` is refused with `ActioError 1001`.
-- **Two more configuration keys**: `cleanContext` (boolean, default `true`) and `compactThinking`
+- **Two more configuration keys**: `cleanContext` (boolean, default `false`) and `compactThinking`
   (optional — `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`), the thinking level of every compaction
   summary of the session, with the session's own level untouched. `compactThinking` changes nothing for a model
   registered with `reasoning: false`.
@@ -34,11 +33,12 @@ carries the SHA-256 digests that fix a protocol revision.
   prompt (`prompt <id> from <peer>`). Nothing about the content of a run the local user typed is reported.
 - **`info` shows a peer's reported work**: `capability_status`, plus `contention` and `msg` when set, in JSON;
   one `Work:` line in Markdown, absent when there is nothing to show.
-- **Requires an `actio-ts` with the agent activity API (actio-ts D-26)** — `report` and `reportWork`. With the
-  published `actio-ts` 0.1.0 this version still installs and still works, but it reports **nothing**: the
-  missing calls are dropped like any other report error, so `status.json` never shows `busy` and never carries
-  the prompt counts, and nothing announces that. The silence is why the order matters — this version is
-  publishable only once `actio-ts` is released with the activity API and the pin in `package.json` moves.
+- **Requires `actio-ts` 0.1.1** — the release that carries the agent activity API (actio-ts D-26): `report`
+  and `reportWork`. `dependencies` pins it exactly, so an install gets it. Against the older 0.1.0 this version
+  still installs and still works, but it reports **nothing**: the missing calls are dropped like any other
+  report error, so `status.json` never shows `busy` and never carries the prompt counts, and nothing announces
+  that. The silence is why the pin, not a feature guard, carries the requirement — and why the lockfile is
+  rebuilt from the registry right after 0.1.1 is published (see `internals.md`).
 
 
 ## 0.1.1 - 2026-11-16

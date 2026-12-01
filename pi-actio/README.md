@@ -25,7 +25,7 @@ history that survives `/reload`, settings UIs.
 ## Install
 
 ```bash
-pi install npm:pi-actio@0.1.0
+pi install npm:pi-actio@0.2.0
 ```
 
 From a source checkout, install the folder instead — `pi install <absolute path>/pi-actio` — and install the
@@ -160,7 +160,7 @@ Behavior worth knowing:
   system prompt and that prompt, and the session is **cut** at that point — everything before it is replaced by
   the one-line summary `The earlier conversation was cleared for a new prompt.` `clean_context: false` continues
   the context as it is: everything since the last cut. An absent `clean_context` means `cleanContext` from
-  `actio.json` (default `true`), and the `prompt` schema publishes that default, so a peer learns it from
+  `actio.json` (default `false`), and the `prompt` schema publishes that default, so a peer learns it from
   `info`. The cut is a real session boundary, not a filter: the context stays small enough that pi's own
   threshold compaction never fires for messages the model was never sent, and a later compaction summarizes
   only what came after the last cut — never an unrelated task.

@@ -133,7 +133,7 @@ One file: `join(getAgentDir(), "actio.json")` (D-1). The original requirements w
   processes in one folder differ.
 - `actioDir` (D-5): when present, a leading `~/` is expanded and the value becomes `config.root`; when
   absent, `root` is not passed at all, so actio-ts applies `$ACTIO_DIR` or `~/.actio`. Same for `namespaces`.
-- `cleanContext` (D-22): a boolean, default **`true`**, and the meaning of an absent `clean_context` parameter
+- `cleanContext` (D-22): a boolean, default **`false`**, and the meaning of an absent `clean_context` parameter
   (§6). It is also the `default` annotation published in the `prompt` schema, so a peer learns it from `info`.
 - `compactThinking` (D-24): optional, one of Pi's seven thinking levels (`off`, `minimal`, `low`, `medium`,
   `high`, `xhigh`, `max`); any other value is a D-2 file. Absent, no `session_before_compact` handler is
@@ -435,7 +435,7 @@ reported work as a peer reads it, the compaction level reaching the model, and a
 - **`publishConfig.access: "public"`** belongs in the manifest, not in a CI flag: provenance refuses a package
   the registry has never seen otherwise (*"Can't generate provenance for new or private package, you must
   set `access` to public"* — learned the hard way with `actio-ts@0.1.0`).
-- **The `actio-ts` dependency is an exact registry pin**, `"0.1.0"` — no caret, because a wire-format library
+- **The `actio-ts` dependency is an exact registry pin**, `"0.1.1"` — no caret, because a wire-format library
   must not move underneath a project while it is 0.x. The rule is that `pi-actio` is tested against the
   **published** `actio-ts`: the artifact users get must be the one under test. While the development link below
   is in place that is not what the end-to-end step exercises, which is why it is spelled out.
@@ -444,33 +444,33 @@ reported work as a peer reads it, the compaction level reaching the model, and a
   pointed at the sibling directory and CI would have linked it too. Deleting `node_modules` and
   `package-lock.json` first is what produced `resolved: "https://registry.npmjs.org/actio-ts/-/…tgz"`. Check
   for `"link": true` after any such change.
-- **The development link, and what it costs the gate.** `node_modules/actio-ts -> ../../actio-ts` is in place
-  in this working tree:
+- **The development link, and what it cost the gate — gone since 0.1.1.** While `actio-ts` 0.1.1 was
+  unreleased, `node_modules/actio-ts -> ../../actio-ts` stood in for it:
 
   ```bash
   cd actio-ts && npm run build                                   # dist/ is gitignored
   cd ../pi-actio && rm -rf node_modules/actio-ts && ln -s ../../actio-ts node_modules/actio-ts
   ```
 
-  It is there because the reported work (D-23) calls `report` and `reportWork`, and the registry's `actio-ts`
-  (0.1.0) has neither: the library change is merged but not published, and publishing it and moving the pin are
-  release steps, not part of a feature. There is no feature guard in the code — no capability sniffing, no
-  fallback — and what that costs is worth knowing: with the `0.1.0` pin the extension **installs and runs, and
-  reports nothing**. `Activity.safely` (§6) catches the `TypeError` of a missing `report`/`reportWork` and drops
-  it like any other report error, so the tool, the Explorer and the prompt service all keep working while
-  `status.json` never says `busy` and never carries the counts. The failure is silent, and that silence is why
-  the order below is not optional.
-  - **Never `npm install` with the link in place, and never commit a lockfile change.** `package.json` keeps
-    `"actio-ts": "0.1.0"` and `package-lock.json` keeps resolving it from the registry; the link is physical
-    only. After any pin change, grep the lockfile for `"link": true`.
-  - **What the gate does and does not prove with the link in place.** Measured: `npm run check:publish` is
-    green. Its consumer install takes `actio-ts` 0.1.0 from the registry and only checks that
-    `import('actio-ts')` resolves, and its end-to-end step runs `npm run smoke` **in this directory**, against
-    the link. So until the pin moves, the gate says nothing about the actio-ts D-26 calls in the artifact a user
-    gets — and a `0.2.0` published with the `0.1.0` pin would install, run, and report nothing at all, as above.
-    That is the reason for the order below, not a reason to skip the gate.
-  - **Release order:** publish `actio-ts` with the activity API → move this pin to it → rebuild the lockfile
-    from the registry (delete `node_modules` and `package-lock.json` first, as above) → `npm run
+  It was how the unreleased `actio-ts` was exercised: the reported work (D-23) calls `report` and
+  `reportWork`, which the last published `actio-ts` (0.1.0) does not have. With 0.1.1 on the registry the
+  link is gone, `package-lock.json` resolves `0.1.1` from the registry, and the gate runs against the tree a
+  user gets. It is still worth knowing what an install that resolved 0.1.0 does, because nothing in the code
+  guards against it — no capability sniffing, no fallback: the extension **installs and runs, and reports
+  nothing**. `Activity.safely` (§6) catches the `TypeError` of a missing `report`/`reportWork` and drops it
+  like any other report error, so the tool, the Explorer and the prompt service all keep working while
+  `status.json` never says `busy` and never carries the counts. The failure is silent, and that silence is
+  why the pin is exact and why the release order below is not optional.
+  - **Never `npm install` with the link in place, and never commit a link entry.** `package.json` keeps the
+    exact registry pin and `package-lock.json` must resolve it from the registry; the link is physical only.
+    After any pin or lockfile change, grep for `"link": true`.
+  - **What the gate proved with the link in place, and why it did not count.** Its consumer install takes
+    `actio-ts` from the registry and only checks that `import('actio-ts')` resolves, and its end-to-end step
+    runs `npm run smoke` **in this directory**, against the link. So while the link was in place the gate said
+    nothing about the actio-ts D-26 calls in the artifact a user gets. That is the reason for the order below,
+    not a reason to skip the gate.
+  - **Release order:** publish `actio-ts` 0.1.1, which the pin already names → rebuild the lockfile from the
+    registry (delete `node_modules` and `package-lock.json` first, as above) → remove the link → `npm run
     check:publish`, which then runs the smoke against the installed tree → publish `pi-actio 0.2.0`.
 - To develop against the monorepo copy anyway, re-create the link by hand:
   `rm -rf node_modules/actio-ts && ln -s ../../actio-ts node_modules/actio-ts` — and put it back before a
@@ -506,12 +506,13 @@ reported work as a peer reads it, the compaction level reaching the model, and a
   triggered the run: `actio-ts/v0.1.0` first pointed at a commit whose workflow file GitHub rejected, and the
   push produced no run at all. Before pushing a release tag: `git ls-tree --name-only <tag> .github/workflows/`.
 
-**Status: `0.1.0` and `0.1.1` are on the registry; `0.2.0` waits on `actio-ts`.** In place: `private: false`,
-the exact `actio-ts` pin and a lockfile that resolves it from the registry, `keywords`, the `files` allowlist,
+**Status: `0.1.0` and `0.1.1` of `pi-actio` are on the registry; `0.2.0` is the release this document
+describes, ready to tag.** In place: `private: false`, the exact `actio-ts` pin (`"0.1.1"`) resolved from the
+registry by the lockfile, `keywords`, the `files` allowlist,
 `publishConfig.access`, `repository`/`bugs`/`homepage`, `LICENSE` (the same BSD-3-Clause as `actio-ts`),
-`CHANGELOG.md`, the README's npm install line, `scripts/pack-smoke.mjs` (37 checks, 36 where no `pi` binary is
-on PATH) and `publish-pi-actio.yml`. What `0.2.0` needs is the order above: `actio-ts` published with the
-activity API, the pin moved, the lockfile rebuilt from the registry, `check:publish` green against the installed
+`CHANGELOG.md`, the README's npm install line, `scripts/pack-smoke.mjs` and `publish-pi-actio.yml`. What the
+release needs is the order above: `actio-ts` 0.1.1 published, the lockfile rebuilt from the registry, the
+link removed, `check:publish` green against the installed
 tree — then `git tag -a pi-actio/v0.2.0 <commit>` and push, the tag containing the workflow
 (`git ls-tree --name-only <tag> .github/workflows/`). Whether `pi-actio`'s trusted publisher against
 `publish-pi-actio.yml` is configured is worth checking before that push: it can only be configured for a

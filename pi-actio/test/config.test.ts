@@ -27,7 +27,7 @@ test("loadConfig: a missing file means all defaults", () => {
     assert.equal(config.json, false);
     assert.equal(config.reportActivity, false);
     // D-22 and D-24: the two new keys, at their defaults.
-    assert.equal(config.cleanContext, true);
+    assert.equal(config.cleanContext, false);
     assert.equal(config.compactThinking, undefined);
   } finally {
     rmSync(dir, { recursive: true, force: true });

@@ -1,6 +1,6 @@
 {
   "name": "pi-actio",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "pi extension: makes a pi coding agent a member of an Actio team (actio tool, /actio Explorer, prompt service)",
   "license": "BSD-3-Clause",
   "private": false,
@@ -48,7 +48,7 @@
     "prepublishOnly": "npm run check:publish"
   },
   "dependencies": {
-    "actio-ts": "0.1.0"
+    "actio-ts": "0.1.1"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
@@ -57,9 +57,9 @@
     "typebox": "*"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "1.4.0",
-    "@earendil-works/pi-coding-agent": "1.4.0",
-    "@earendil-works/pi-tui": "1.4.0",
+    "@earendil-works/pi-ai": "1.7.0",
+    "@earendil-works/pi-coding-agent": "1.7.0",
+    "@earendil-works/pi-tui": "1.7.0",
     "@types/node": "^24.0.0",
     "tsx": "^4.19.2",
     "typebox": "1.3.27",

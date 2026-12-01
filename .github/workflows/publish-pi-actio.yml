@@ -38,7 +38,7 @@ permissions:
 
 jobs:
   # The gate on both the floor of engines.node and the version the build box uses. For this package the gate is
-  # typecheck + the 35 tests + pack-smoke; there is no `gen:check` (no generated code here) and no build (pi
+  # typecheck + the 84 tests + pack-smoke; there is no `gen:check` (no generated code here) and no build (pi
   # loads src/*.ts through jiti). `npm run smoke` is NOT part of it: it spawns the `pi` binary, which exists on
   # a development box and not on a runner. pack-smoke runs it when a pi binary is present and prints "skip"
   # otherwise, so one command is honest in both places.
