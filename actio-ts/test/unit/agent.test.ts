@@ -518,15 +518,17 @@ test("enable(false)/enable(true): spec.disabled and the re-announce; a disabled 
   await a.agent.start();
   assert.ok(a.agent.agmen().has("beta"), "the initial scan discovers the peer");
   await a.agent.command("beta", "enable", { enabled: false });
-  await waitFor(async () => (await specOf(h.root, "beta")).disabled === true, 6_000);
-  assert.equal((await announceOf(h.root, "beta")).nuntium, "agent beta is disabled");
+  // The announce is the last of the three writes and lands `announceDelay` after the status (rule 2), so
+  // it is the one to wait for: gating on the spec (written first) reads the previous announce.
+  await waitFor(async () => (await announceOf(h.root, "beta")).nuntium === "agent beta is disabled", 6_000);
+  assert.equal((await specOf(h.root, "beta")).disabled, true, "spec.json carries disabled: true");
   assert.deepEqual((await specOf(h.root, "beta")).capabilities.map((c) => c.name), ["echo"], "the rest stands");
   const rejected = await a.agent.request("beta", "echo", { text: "x" });
   assert.equal(rejected.response?.error, true);
   assert.equal((rejected.response?.result as { code: number }).code, 100, "A0: agent_disabled");
   await a.agent.command("beta", "enable", { enabled: true });
-  await waitFor(async () => (await specOf(h.root, "beta")).disabled === false, 6_000);
-  assert.equal((await announceOf(h.root, "beta")).nuntium, "agent beta is enabled");
+  await waitFor(async () => (await announceOf(h.root, "beta")).nuntium === "agent beta is enabled", 6_000);
+  assert.equal((await specOf(h.root, "beta")).disabled, false, "spec.json carries disabled: false");
   const accepted = await a.agent.request("beta", "echo", { text: "again" });
   assert.equal(accepted.response?.error, false);
   assert.deepEqual(accepted.response?.result, { text: "echo: again" });
