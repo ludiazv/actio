@@ -99,6 +99,9 @@ Schemas, and they are used on both sides:
   mismatch throws `ActioResultError` (`finalStatus` is still what the exchange said — the exchange
   completed, the contract did not).
 
+A capability name is unique within its agent — registering the same name twice throws — and it is also
+the name peers call you by.
+
 The handler receives `(params, ctx)`, where `ctx` carries `rid`, `src`, an `AbortSignal` (a cancellation, or
 your own `stop()`), the request's `attachments` as `forum`-relative names (`<rid>.req/<name>`), the same
 files resolved to absolute paths as `attachmentPaths`, and
@@ -109,8 +112,7 @@ returns that forum-relative name. It fails (writing nothing) on a name that brea
 generator runs inside the handler's own time. Return the result, or throw `ActioError(code, msg)`
 for a **capability** error (`code ≥ 1000`); the peer receives it as an error response (`error: true`, the
 `{ code, msg, details }` in `result`) and the exchange still confirms. Any other thrown error is answered the same
-way with its message only. Names must be unique per agent, and
-they are also the names peers call you by.
+way with its message only.
 
 To check a payload against a capability you discovered **before** calling it, use
 `checkParams(capability, params)`: the same check the receiver runs, returning one error string or
@@ -156,18 +158,19 @@ to consume them while they exist; `outcome.attachments` is a record of what was 
 files that are guaranteed to survive.
 
 `outcome.finalStatus` is `"confirmed"`, `"cancelled"` or `"abandoned"`; `response` is present whenever a
-response was received and confirmed; `outcome.attachments` lists the forum-relative names the captured
-response listed (`[]` when it listed none) and `outcome.attachmentsError` carries the callback's error
-when it had one. A peer's failure is not an exception: it arrives as a response with
-`error: true` and the `{ code?, msg, details? }` payload in `result` — an error **answer** is still an
-answer. Two things throw instead:
+response was captured — an `abandoned` exchange keeps the one it captured before the stop — and
+`outcome.attachments` lists the forum-relative names the captured response listed (`[]` when it listed
+none), with `outcome.attachmentsError` carrying the callback's error when it had one. A peer's failure is
+not an exception: it arrives as a response with `error: true` and the `{ code?, msg, details? }` payload in
+`result` — an error **answer** is still an answer. Two things throw instead:
 
 - **`ActioCallError`** — the callability rules refused locally and *nothing was written*: unknown peer,
   outside your namespaces, peer disabled or not accepting you, `error`/`zombie` status…
 - **`ActioResultError`** — the answer arrived but breaks the peer's published `result` schema.
 
 `agent.command(dst, name, params?)` sends a command instead of a request and resolves with the envelope's
-`rid`: commands are never answered and cannot be cancelled. The four built-ins are `ping` (republish),
+`rid`: commands are never answered and cannot be cancelled, and they carry no attachments (their
+`attachments` list is always empty). The four built-ins are `ping` (republish),
 `enable` (`{ enabled }`, which sets or clears `disabled` in `spec.json`), `stop` (`{ force }`) and
 `restart` (`{ delay, force }`, with `delay` in seconds clamped to `0…60` — a commander cannot keep the
 agent down for as long as it likes); a peer you do not list in `acceptsCommandsFrom` cannot send you any of
@@ -243,7 +246,8 @@ append may be in progress). `event_data` arrives as `unknown`, and the event nam
   actio.json                optional team metadata, read-only for agents
   nuntium/<agent_id>.n.json announce signals (any write triggers a scan)
   nuntium/nuntium.json      broadcast signal, written by special tools only
-  forum/                    attachments, addressed by paths relative to it
+  forum/                    attachments, addressed by paths relative to it; the recommended
+                            layout is <rid>.req/ for a request's, <rid>.res/ for a response's
   <agent_id>/
     spec.json               published capabilities (schema-validated)
     status.json             inactive | idle | busy | error + per-capability state
@@ -316,7 +320,8 @@ be started again. `fail(message)` is terminal: it publishes `error` and announce
 
 - **No security at all**, by profile: no keys, no signing, no `issuer_sign`, no codes 200–299. An encrypted
   (base64) body received is ignored and logged, never answered.
-- Code **104** (`version_not_supported`) is not implemented; **105–108** are.
+- Code **104** (`version_not_supported`) is not implemented; **105–108**, and the required **109**
+  (`attachment_unavailable`), are.
 - **No queueing**: at `max_parallel` a request is rejected (107), not held. The `queue` you see in
   `capability_status` is what the agent reports with `reportWork`, not a queue this library keeps.
 - **No CLI binary is published**: the package exports the library only. A diagnostic CLI exists in the

@@ -1,6 +1,6 @@
 {
   "name": "actio-ts",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "TypeScript implementation of the Actio protocol v0.1, core conformance profile",
   "license": "BSD-3-Clause",
   "type": "module",

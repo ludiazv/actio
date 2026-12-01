@@ -4,7 +4,12 @@ Format: keep-a-changelog style. The package implements **Actio protocol v0.1, co
 the protocol revision is fixed by the SHA-256 of the source schemas, listed per release (the full digests
 are in the header of `src/generated/schemas.ts`).
 
-## [Unreleased] — D-25 attachments + D-26 agent activity + upstream fixes
+## 0.1.1 — 2026-12-01
+
+**D-25 attachments** and **D-26 agent activity**, plus the fixes below. Two groups of changes are
+**breaking** for code that already calls the library (see *Changed*): `request()` takes attachment
+**items** and `publishAttachment` takes an item; an `ActioConfig` built by hand must set the new
+required key `reportDebounce`. The protocol revision is unchanged — the same 11 source schemas as 0.1.0.
 
 ### Added
 
@@ -116,6 +121,19 @@ are in the header of `src/generated/schemas.ts`).
 - Known environment failure (not code): `unit:status` *a rejecting tick surfaces to the process* fails
   under this machine's bun node-compat (pending timers are dropped after an unhandled rejection); it
   passes on real Node.
+
+### Release
+
+- **Revision of record**: unchanged from 0.1.0 — SHA-256 (first 12 hex) of each source schema in
+  `doc/schemas/`: `actio` `42878a1f7f68` · `announce` `2691e326edf2` · `cancellation` `cd52565378d6` ·
+  `common` `d63b38915805` · `confirmation` `a4c32d859e58` · `diarium` `6dec1d475331` ·
+  `error` `640695f68cb6` · `request` `41b9fe26797c` · `response` `3dbb69404d03` ·
+  `spec` `51106bc814c3` · `status` `cdc840b01e5b`
+- **Release gate**: `npm run check:publish` = `gen:check` → typecheck → `code-rules` → the full suite →
+  the shared scenario matrix (`node ../actio-common/run.mjs --impl ts`, which covers what the black-box
+  run of 0.1.0 covered and more) → `build` → `scripts/pack-smoke.mjs`.
+- **Published by**: pushing the tag `actio-ts/v0.1.1`; the workflow refuses a tag that does not match
+  `package.json`.
 
 ## 0.1.0 — 2026-11-13
 
