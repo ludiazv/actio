@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 // Claude Code channel + Actio agent in one stdio process. Claude Code spawns it (from .mcp.json)
 // and starts it with `--dangerously-load-development-channels server:actio`.
 // stdout belongs to the MCP protocol: log only with console.error.
@@ -116,10 +117,20 @@ agent.on("event", (e) => {
   if (e.event === "enable") console.error(`claude-actio: ${e.enabled ? "enabled" : "disabled"} by the team`);
 });
 
-await mcp.connect(new StdioServerTransport());
-await agent.start();
-
-const stop = (): void => void agent.stop().then(() => process.exit(0));
+// The shutdown signals are armed before the start, not after: Claude Code can close our stdin while the
+// stores are still settling, and an `end` that arrives before the listener exists is lost for good.
+const stop = (): void => {
+  // Exiting whatever the stop reports: on the way down there is nobody left to tell, and the code never
+  // leaves the process alive because of a failure in its own shutdown.
+  void agent
+    .stop()
+    .catch((e: unknown) => console.error(`claude-actio: stop: ${e instanceof Error ? e.message : String(e)}`))
+    .finally(() => process.exit(0));
+};
 process.on("SIGTERM", stop);
 process.on("SIGINT", stop);
-process.stdin.on("close", stop);
+process.stdin.on("end", stop); // end of input: the client closed the pipe
+process.stdin.on("close", stop); // torn down instead of ended; `agent.stop()` is idempotent
+
+await mcp.connect(new StdioServerTransport());
+await agent.start();

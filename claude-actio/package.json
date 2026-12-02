@@ -1,19 +1,56 @@
 {
   "name": "claude-actio",
   "version": "0.1.0",
-  "private": true,
-  "type": "module",
   "description": "Claude Code channel that makes an established Claude Code session an Actio agent (prompt service: prompt, retrieve, cancel)",
-  "engines": { "node": ">=22" },
+  "license": "BSD-3-Clause",
+  "private": false,
+  "publishConfig": {
+    "access": "public"
+  },
+  "author": "ldiaz",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ludiazv/actio.git",
+    "directory": "claude-actio"
+  },
+  "bugs": {
+    "url": "https://github.com/ludiazv/actio/issues"
+  },
+  "homepage": "https://github.com/ludiazv/actio/tree/master/claude-actio#readme",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "keywords": [
+    "actio",
+    "agent-protocol",
+    "multi-agent",
+    "mcp",
+    "claude-code",
+    "orchestration"
+  ],
+  "bin": {
+    "claude-actio": "dist/server.js"
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
   "scripts": {
     "start": "tsx src/server.ts",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && chmod +x dist/server.js",
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test \"test/*.test.ts\"",
-    "check": "tsc --noEmit && node --import tsx --test \"test/*.test.ts\""
+    "check": "tsc --noEmit && node --import tsx --test \"test/*.test.ts\"",
+    "check:publish": "npm run check && npm run build && node scripts/pack-smoke.mjs",
+    "prepublishOnly": "npm run check:publish"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "actio-ts": "^0.1.0"
+    "actio-ts": "^0.1.1"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

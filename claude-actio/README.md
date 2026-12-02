@@ -18,9 +18,21 @@ session --actio_reply(prompt_id, text)--> server <--retrieve-- orchestrator
 
 ## Use
 
-1. `npm install` here (Node ≥ 22).
-2. Put the server in the `.mcp.json` of the project where you run Claude Code (see [.mcp.json](.mcp.json); use
-   absolute paths for `command`/`args` there).
+1. **Install the package** (Node ≥ 22): `npm install -g claude-actio`, or nothing at all — `npx -y claude-actio`
+   fetches it on demand.
+2. **Put the server in the `.mcp.json`** of the project where you run Claude Code, with absolute paths:
+
+   ```json
+   {
+     "mcpServers": {
+       "actio": { "command": "npx", "args": ["-y", "claude-actio"] }
+     }
+   }
+   ```
+
+   From a checkout of this repository, use `./node_modules/.bin/tsx` and `src/server.ts` instead (that is
+   what the committed [.mcp.json](.mcp.json) does); the published package runs the compiled `dist/server.js`
+   through its `bin` entry.
 3. Allow the tools so an unattended session does not stall: `mcp__actio__actio_reply`, `mcp__actio__actio_list_team`,
    `mcp__actio__actio_info`. Leave `actio_call` on "ask": it is the one that acts on other agents.
 4. Start or resume the session with the channel flag (research preview; cannot attach to a running session):
@@ -28,18 +40,18 @@ session --actio_reply(prompt_id, text)--> server <--retrieve-- orchestrator
    Team/Enterprise accounts need `channelsEnabled` on. If events do not arrive, set
    `MCP_PROTOCOL_NEGOTIATION=legacy` in the server's env.
 
-**The library.** What the team sees (below) needs an actio-ts with the agent activity API
-(actio-ts D-26): `report` and `reportWork` on `ActioAgent`. With the registry's 0.1.0, which has
-neither, the plugin works and reports nothing. In this monorepo, development uses the built sibling
-instead of the registry: `npm run build` in `../actio-ts`, then
+**The library.** What the team sees (below) needs an actio-ts with the agent activity API (actio-ts
+D-26): `report` and `reportWork` on `ActioAgent`, which `actio-ts` 0.1.1 carries — `dependencies` pins
+`^0.1.1` and the lockfile resolves it from the registry. Against 0.1.0 the plugin still works and reports
+nothing. To develop against the monorepo copy instead of the registry, build the sibling and link it:
+`npm run build` in `../actio-ts`, then
 
 ```
 rm -rf node_modules/actio-ts && ln -s ../../actio-ts node_modules/actio-ts
 ```
 
-The link outlives the change: it stays until actio-ts is published with the API and `package.json`
-pins that version. **Never `npm install` with the link in place** — it replaces the link with the
-registry's 0.1.0.
+The link is for unreleased code only. **Never `npm install` with the link in place** — it replaces the
+link with the registry tarball.
 
 ## Configuration (`actio.json`)
 
